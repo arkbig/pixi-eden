@@ -14,21 +14,19 @@ use toml::Value;
 const BLOCK_BEGIN: &str = "# >>> pixi-eden managed direnv >>>";
 const BLOCK_END: &str = "# <<< pixi-eden managed direnv <<<";
 const PIXI_VERSION: &str = "0.87.0";
-const DOCKERFILE_TEMPLATE: &str = include_str!("../../../lib/templates/dockerfile/Dockerfile.tmpl");
-const DOCKERIGNORE_TEMPLATE: &str =
-    include_str!("../../../lib/templates/dockerfile/.dockerignore.tmpl");
+const DOCKERFILE_TEMPLATE: &str = include_str!("../templates/dockerfile/Dockerfile.tmpl");
+const DOCKERIGNORE_TEMPLATE: &str = include_str!("../templates/dockerfile/.dockerignore.tmpl");
 const DEVCONTAINER_DOCKERFILE_TEMPLATE: &str =
-    include_str!("../../../lib/templates/devcontainer/Dockerfile.tmpl");
+    include_str!("../templates/devcontainer/Dockerfile.tmpl");
 const DEVCONTAINER_JSON_TEMPLATE: &str =
-    include_str!("../../../lib/templates/devcontainer/devcontainer.tmpl.json");
-const COMPOSE_TEMPLATE: &str =
-    include_str!("../../../lib/templates/devcontainer/compose.tmpl.yaml");
+    include_str!("../templates/devcontainer/devcontainer.tmpl.json");
+const COMPOSE_TEMPLATE: &str = include_str!("../templates/devcontainer/compose.tmpl.yaml");
 const COMPOSE_OVERRIDE_TEMPLATE: &str =
-    include_str!("../../../lib/templates/devcontainer/compose.override.tmpl.yaml");
+    include_str!("../templates/devcontainer/compose.override.tmpl.yaml");
 const POST_CREATE_TEMPLATE: &str =
-    include_str!("../../../lib/templates/devcontainer/postCreateCommand.tmpl.sh");
+    include_str!("../templates/devcontainer/postCreateCommand.tmpl.sh");
 const DEVCONTAINER_GITIGNORE_TEMPLATE: &str =
-    include_str!("../../../lib/templates/devcontainer/.gitignore.tmpl");
+    include_str!("../templates/devcontainer/.gitignore.tmpl");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Project {

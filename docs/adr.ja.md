@@ -1,6 +1,6 @@
 # 意思決定記録（ADR）
 
-この文書は、PixiEdenの要件を実現するために採用した方針と、検討した不採用案を記録する。受入条件は[US/AC](user-stories.ja.md)、システム境界は[UC](use-cases.ja.md)、目的とスコープは[PRD](prd.ja.md)を参照する。
+この文書は、PixiEden（Rust版: `pixi-eden`および`home-out`）の要件を実現するために採用した方針と、検討した不採用案を記録する。受入条件は[US/AC](user-stories.ja.md)、システム境界は[UC](use-cases.ja.md)、目的とスコープは[PRD](prd.ja.md)を参照する。
 
 ## ADR-001
 
@@ -14,7 +14,7 @@ PixiEden専用のPixi環境を別管理する
 
 ### Decision
 
-Pixi binary、`PIXI_HOME`、cache、Global環境をPixiEden専用の管理領域に配置し、既存のPixi環境から分離する。
+Pixi binary（`0.87.0`）、direnv（`2.38.2`）、`PIXI_HOME`、cache、Global環境をPixiEden専用の管理領域に配置し、既存のPixi環境および旧Bash版（`pixied`）領域から完全に分離する。
 
 ### Rejected alternatives
 
@@ -35,221 +35,236 @@ shell起動時の自動有効化は便利だが、PixiEdenが既存のshell設�
 
 ### Decision
 
-`pixied hook bash`または`pixied hook zsh`はruntime hookをsourceするshell codeを出力するだけとし、設定ファイルへの追加は利用者が行う。生成runtime hookは両shellでsourceでき、対話時のdirenv hookだけ対象shellに合わせる。
+`pixi-eden hook bash`および`pixi-eden hook zsh`は子プロセス内でstateとartifactを検証し、成功時のみ安全にquoteされたshell activation codeをstdoutへ出力する。設定ファイルへの追加は利用者が明示的に行う。
 
 ### Rejected alternatives
 
 - shell設定ファイルを自動編集する案: 既存設定の破壊や意図しない起動処理の追加を避けられない。
-- Bash/zsh以外のshellまで同時に自動設定する案: 対象shellごとの検証範囲が広がり、現在の公開契約を超える。
+- 検証前に親shellへ部分的なexportを出力する案: 障害時に親shellの環境変数が不整合な状態に残る。
 
 **Related**: [US-102](user-stories.ja.md#us-102)、[US-103](user-stories.ja.md#us-103)
 
 ## ADR-003
 
-NFS同期を固定allowlistとaccount authoritativeな一方向同期に限定する
+NFSのdotfiles管理を独立バイナリ`home-out`と`chezmoi`へ分離委譲する
 
-**Status**: Accepted
+**Status**: Accepted (Supersedes legacy Bash sync)
 
 ### Context
 
-NFS modeではaccount homeとmachine-local homeの間で必要なshell設定を同期するが、home全体にはcredentialや利用者固有の設定が含まれる。
+旧Bashプロトタイプでは8ファイルの簡易一方向コピーを自前実装していたが、dotfilesの所有権・差分管理・競合処理とPixi runtime管理が密結合していた。
 
 ### Decision
 
-同期対象を`.bashrc`、`.bash_profile`、`.profile`、`.bash_logout`、`.zshrc`、`.zprofile`、`.zlogin`、`.zlogout`に限定し、account homeを正として存在しないlocal fileのみをaccountからコピーする。local fileが存在する場合は上書きせず、localとaccountで異なる場合は警告のみとする。
+NFSのlocal home初期化とdotfiles管理をPixi非依存の別バイナリ`home-out`へ分離し、dotfiles適用を`chezmoi`（`v2.75.0`）へ委譲する。`home-out init`はaccount homeの8シェル設定ファイルだけを`$XDG_DATA_HOME/home-out/source`へ初回シードし、永続stateとキャッシュはlocal home配下に置く。`pixi-eden`とはCLI子プロセスとreserved `--result-file PATH`のみで連携し、`applied` / `conflict` / `safety-failure` / `external-failure`の構造化結果でdegraded継続と厳格停止を判定する。
 
 ### Rejected alternatives
 
-- home全体を`rsync`する案: credentialや所有範囲外の設定まで変更し、削除・上書きの境界を検証できない。
-- 常に片側を正としてコピーする案: 反対側の変更を黙って失うため。
+- `pixi-eden`内に独自dotfiles同期ロジックを持ち続ける案: 競合解決・状態管理が肥大化し、Pixiとhome管理の責務が分離できない。
+- stderr文字列マッチだけでconflictを判定する案: 実`chezmoi` v2.75.0は`--error-on-conflict=true`時に無出力でexit 1を返すため判定不能になる。
 
-**Related**: [US-106](user-stories.ja.md#us-106)
+**Related**: [US-106](user-stories.ja.md#us-106)、[ADR-013](#adr-013)
 
 ## ADR-004
 
-`pixied shell`は専用runtime内でdirect Bashを開始する
+`pixi-eden shell`は専用runtime内で対話Bashを直接起動する
 
 **Status**: Accepted
 
 ### Context
 
-hookの評価は呼び出し元shellの環境設定に限定し、対話shellの開始は明示的な`pixied shell`に限定する必要がある。`pixied run <command>`は非対話環境でもchild commandを直接実行する。
+hookの評価は呼び出し元shellの環境設定に限定し、対話shellの開始は明示的な`pixi-eden shell`に限定する必要がある。`pixi-eden run <command...>`は非対話環境でもchild commandを引数配列のまま直接実行する。
 
 ### Decision
 
-runtime hookは検証済み環境変数とPATHを設定し、対話時だけ専用direnv hookを評価する。`pixied shell`は専用runtime内で対話Bashを開始し、`pixied run <command>`はchild commandをforegroundで実行する。
+`hook`と`run` / `shell`は共通のPATH優先順位・dedup構築ロジックを使う。`shell`はTTYを要求してネストを拒否し、`run`は引数をシェル再解釈せず実行する。
 
 ### Rejected alternatives
 
-- hookの評価時に対話shellを起動する案: shell設定の評価で予期しない子shellが起動し、CIや非対話shellの実行を妨げる。
-- `pixied shell`から別の常駐runtimeを管理する案: runtimeのlease、終了status、uninstall保護の責務が分散する。
+- hookの評価時に対話shellを起動する案: CIや非対話shellの起動を妨げる。
+- `sh -c`でコマンド文字列を組み立てて実行する案: 空白・引用符・空引数の破損やシェルインジェクションの危険がある。
 
 **Related**: [US-103](user-stories.ja.md#us-103)、[US-104](user-stories.ja.md#us-104)、[US-105](user-stories.ja.md#us-105)
 
 ## ADR-005
 
-child commandを待機して終了statusを返す
+child commandを待機してlease解放と終了status返却を行う
 
 **Status**: Accepted
 
 ### Context
 
-終了statusは呼び出し元へ返す必要がある。childを直接`exec`すると、そのstatusを回収したあとに後処理を実行できない。
+実行中のruntimeを管理操作から保護するにはleaseの取得・解放が必要であり、同時にchildの終了コードとsignal終了（`128 + signal`）を呼び出し元へ正確に返す必要がある。
 
 ### Decision
 
-child commandをforegroundで待機し、終了statusを保持してからstatus返却を行う。NFS同期はruntime開始時の`account→local`の一方向`reconcile`だけであり、終了statusに応じた追加の同期は行わない。
+child commandをforegroundで待機し、終了後にleaseを解放してから終了statusを返却する。child実行中はshort lockを保持しない。
 
 ### Rejected alternatives
 
-- childを直接`exec`する案: 終了statusを回収したあとに後処理を実行できず、status返却の契約を守れない。
+- childを直接`exec`する案: 終了時のlease解放処理を実行できない。
 
-**Related**: [US-104](user-stories.ja.md#us-104)、[US-106](user-stories.ja.md#us-106)、[ADR-011](#adr-011)
+**Related**: [US-104](user-stories.ja.md#us-104)、[ADR-011](#adr-011)
 
 ## ADR-006
 
-stateと所有情報を基準にuninstallする
+state・所有境界・ハッシュ検証とquarantineを基準にuninstallする
 
 **Status**: Accepted
 
 ### Context
 
-複数のmachineが共有resourceを参照する可能性があり、同じpathに利用者が作成した資源が存在する可能性もある。
+複数machineが共有resourceを参照する可能性があり、同じpathに利用者や旧Bash版が作成した資源が存在する可能性もある。
 
 ### Decision
 
-current machineのstate、canonical path、owner、hashを検証し、PixiEdenが所有する資源だけをquarantine経由で整理する。他machineのstateが残る共有resourceは保持する。
+current machineのversion付きJSON state、canonical path、owner UID、SHA-256、generation、lease、Pixi Global exposureを検証し、所有が証明されたファイルだけをquarantine経由で削除する。NFSでは他ホストのvalidなpeer stateを`load_peer`で検証し、peerが存在する限り共有資源を保持する。`.install.lock`解放→空`machines/<host>`削除→last-host共有削除→operation lock解放の順で処理する。
 
 ### Rejected alternatives
 
-- 既定path配下を無条件に削除する案: 利用者の既存環境や他machineのresourceを破壊する。
-- 共有resourceをcurrent machineのuninstallで必ず削除する案: 他machineのruntimeを壊す。
+- 既定path配下を無条件に再帰削除する案: 利用者の既存環境や管理外ファイルを破壊する。
+- peer stateの検証にローカルファイルstatを含む通常`load`を使う案: 別ホストのlocal homeが自ホストに存在せず2ホスト環境で必ず失敗する。
 
-**Related**: [US-107](user-stories.ja.md#us-107)
+**Related**: [US-107](user-stories.ja.md#us-107)、[US-109](user-stories.ja.md#us-109)
 
 ## ADR-007
 
-プロジェクト環境の連携ファイルをPixiEdenが生成する
+バイナリ埋め込みテンプレートとnative `layout pixi`でプロジェクト連携を生成する
 
 **Status**: Accepted
 
 ### Context
 
-グローバルPixi環境だけでは、プロジェクトごとの依存関係をdirenv、DevContainer、Dockerで同じように再現できない。手書き設定は環境差分と初期設定の負担を生む。
+外部テンプレートディレクトリへの依存は単一バイナリ配布と相性が悪く、また独自の`pixi shell-hook`評価ラッパーはdirenv標準のキャッシュ・監視機構から乖離する。
 
 ### Decision
 
-`pixied generate <devcontainer|dockerfile|direnv>`と`pixied generate direnv --print-envrc`を提供する。`direnv`は、生成時のCLI絶対pathまたは`pixied`がPATH上にある場合はそのcommandを使って専用Pixi runtimeからプロジェクトのshell hookを取得する。`--print-envrc`はactivation codeだけをstdoutへ出力し、ファイルは書き込まない。NFS同期やruntime起動は行わず、プロジェクト定義から再現可能なコンテナ定義を生成する。既存ファイルは明示確認なしに上書きしない。
+テンプレートをRustバイナリへ埋め込み、`direnv`はnative `layout pixi`と`watch_file`（manifestおよび`pixi.lock`）を標準経路とする。`generate direnv`は未管理既存`.envrc`を保護して変更せず、`--force`はusage error（終了コード2）とする。`dockerfile` / `devcontainer`は複数ファイルを事前検証後にatomic commitし、既存ファイル変更時はエラー停止、`--force`で一世代`.bak`作成、既存`.bak`衝突時は上書きせず停止する。
 
 ### Rejected alternatives
 
-- グローバルPixi環境へプロジェクト依存関係を常時追加する案: プロジェクト間の依存関係が混ざり、既存環境を変更する。
-- ホストの`pixi`や`PIXI_HOME`を直接使う案: PixiEdenの専用環境とプロジェクト環境の境界を検証できない。
+- 実行時に外部テンプレートディレクトリを要求する案: 単一バイナリ配置やNFS共有リリースで配布ミスが起きやすい。
+- `pixi shell-hook`独自評価を通常経路として残す案: direnvのnative `layout pixi`の承認境界と二重管理になる。
 
-**Related**: [US-108](user-stories.ja.md#us-108)、[ADR-011](#adr-011)
+**Related**: [US-108](user-stories.ja.md#us-108)
 
 ## ADR-008
 
-Release tagをスクリプトでPIXIED_VERSIONと一致させる
+Release versionを`Cargo.toml`の単一ソースから導出し全ゲート通過を必須とする
 
 **Status**: Accepted
 
 ### Context
 
-手動で`git tag v<version>`を作ると、`bin/pixied`の`PIXIED_VERSION`とタグ名が一致しない状態が作れる。バージョン更新を忘れて同じバージョンで再タグすると、既存タグを移動して過去のrelease archiveと矛盾する。
+`pixi-eden`と`home-out`のバージョンやGitタグがずれると、インストーラーのartifact解決とchecksum検証が破綻する。
 
 ### Decision
 
-`scripts/tag-release.sh`だけがrelease tagを作成する。タグ名は`bin/pixied`の`PIXIED_VERSION`から導出し、annotated tagとしてHEADに作成する。既存タグがlocalまたはoriginに存在する場合と、tracked fileに未commitの変更がある場合は失敗し、`bin/pixied`のバージョン更新を促す。pushは`--push`指定時のみ行う。
+Cargo Workspaceの`Cargo.toml`を両バイナリの単一versionソースとし、`scripts/package-release.sh`と`scripts/tag-release.sh`はそこからversionと`v<version>`タグを導出する。`.github/workflows/release.yml`はfast gate、contract/cutover/rollback/fault-injection、Docker/PTY、実NFSv4.1 attestation、WSL2 attestationの全jobがskipなしで成功した場合のみリリースを許可する。
 
 ### Rejected alternatives
 
-- 別管理の`VERSION`ファイルを導入する案: バージョン情報が複数箇所に分かれ、更新漏れで同一バージョンの再リリースが起きる。
-- ドキュメントへの注意書きだけで防ぐ案: 手動手順に依存し、バージョン更新忘れや既存タグの上書きを検出できない。
+- バイナリ別バージョンや手動タグ付けを許す案: バージョン不整合や未検証タグの誤公開を招く。
+
+**Related**: [US-110](user-stories.ja.md#us-110)
 
 ## ADR-009
 
-アクティブruntimeのidentityは検証済みstate fileをsource of truthとする
+アクティブruntimeのidentityは`PIXI_EDEN_STATE_FILE`をsource of truthとする
 
 **Status**: Accepted
 
 ### Context
 
-専用環境を有効化したruntime shellから`pixied install`/`pixied uninstall`を実行するとき、NFS modeでは`$HOME`がmachine-local homeへremapされる。このため`$HOME`や環境変数`PIXIED_STATE_FILE`、`PIXIED_MACHINE_STATE_DIR`からidentityを再計算すると、実際のdeploymentと一致しない別machine/別homeの設定を当てがう事故が起きる。
+NFS modeではruntime有効化後に`$HOME`がmachine-local homeへ切り替わるため、`$HOME`からaccount側のNFS stateを再発見しようとすると失敗する。
 
 ### Decision
 
-アクティブruntime（runtime hookが`PIXIED_RUNTIME_HOOK_ACTIVE=1`と絶対正規化pathの`PIXIED_RUNTIME_STATE_FILE`を両方設定した状態）の管理操作では、runtimeがsourceした検証済みstate fileをidentityのsource of truthとする。`$HOME`、`PIXIED_STATE_FILE`、`PIXIED_MACHINE_STATE_DIR`からはidentityを再計算しない。state fileが不在または検証不能な場合は管理操作を拒否し、identity変更optionを却下する。install/uninstallはstateを更新するだけで現在のruntime shellの環境は変えず、`exit`後に新しいshellを開始したruntimeにのみ反映する。
+hookおよびruntime環境は`PIXI_EDEN_ACTIVE_RUNTIME=1`と絶対パス`PIXI_EDEN_STATE_FILE`を設定する。state解決は`PIXI_EDEN_STATE_FILE`を検証付きで優先し、`status` / `version`などの読み取り操作をruntime内でも安定動作させる。一方、アクティブruntime内からの破壊的管理操作（`uninstall`、`install --reinstall-mode initialize`）は拒否する。
 
 ### Rejected alternatives
 
-- `$HOME`と環境変数からidentityを再計算する案: NFS modeで`$HOME`がremapされるため、誤ったidentityを当てがう。
-- アクティブruntimeの検出を単一の環境変数のみで判定する案: 片方だけの設定（hook漏れや変数の残存）で誤検出し、検証されていないstateをsource of truthとして扱う。
-- アクティブruntimeでもidentity変更optionを許可する案: 実行中runtime shellが保持する環境とstateが一致しなくなり、次回起動時に不整合が残る。
+- runtime起動後も`$HOME`からstateを推測し直す案: NFS modeでlocal home側にstateが存在せず発見に失敗する。
+
+**Related**: [US-103](user-stories.ja.md#us-103)、[US-107](user-stories.ja.md#us-107)
 
 ## ADR-010
 
-NFSのstate registryとruntime payloadを分離する
+NFSの共有registryとhost-local payloadを分離し`load_peer`と`linkat`フォールバックを用いる
 
 **Status**: Accepted
 
 ### Context
 
-account homeはmachine間で共有される一方、Pixiのdata、config、cache、短時間lock、leaseはmachineごとに独立して扱う必要がある。同じlocal home文字列がhostごとに異なるlocal filesystemを指す場合、path文字列の一致だけでは共有resourceと判定できない。
+NFS共有account homeには複数ホストが同時アクセスし、各ホストは異なるlocal homeパスを持つ。またLinux NFSv4.1クライアントでは`renameat2(..., RENAME_NOREPLACE)`が`EINVAL`を返す。
 
 ### Decision
 
-NFSでは`state_dir`とaccount側の`command_bin/pixied`だけを共有領域に置く。state fileは`machines/<machine-id>/state`へ分離し、data/config/専用`PIXI_HOME`と短時間lockとleaseは`PIXIED_LOCAL_HOME`側へ配置する。共有launcherはcurrent machineのstateを読み、そのstateのlocal payloadへdispatchする。peer stateから`local_home`は継承しない。
+共有領域（`~/.local/state/pixi-eden-nfs`）にはmachine別state、lease、immutable release、`current.json`と共有dispatcherだけを置き、payload・`PIXI_HOME`・キャッシュ・`home-out`永続stateはhost-localへ分離する。peer state検査にはpeerのlocal pathを自ホストでstatしない`load_peer`を使う。また`eden-core::atomic`は`RENAME_NOREPLACE`が`EINVAL` / `ENOSYS` / `EOPNOTSUPP`を返した場合に`linkat` + inode再検証 + `unlinkat`へフォールバックし、NFSv4.1でも無上書きの原子移動を保証する。
 
 ### Rejected alternatives
 
-- account homeのdata/configを共有し続ける案: machine間のruntime payloadとlockが同じ実体になり、独立性を保証できない。
-- stateとpayloadを同じ共有directoryに置く案: lock競合とlocal filesystemの性能問題をruntimeから分離できない。
-- peerの`local_home`を既定値として継承する案: 別hostのlocal filesystemを誤って参照する。
+- `renameat2(..., RENAME_NOREPLACE)`のみに依存する案: 実NFSv4.1で常に`EINVAL`になり動作しない。
+- `rename(2)`による無条件上書きへ後退する案: 既存ファイル・バックアップの上書き保護を失う。
 
-**Related**: [ADR-011](#adr-011)
+**Related**: [US-106](user-stories.ja.md#us-106)、[US-110](user-stories.ja.md#us-110)
 
 ## ADR-011
 
-leaseでruntime生存を分離し`--force`を警告降格に限定する
+PID・boot ID・process start timeによるlease分類と単一stale lease明示復旧を採用する
 
 **Status**: Accepted
 
 ### Context
 
-短時間`lock`はinstall/uninstallのstate書込みとruntime開始時の`reconcile`だけが保持し、実行中runtimeは`lock`を保持しない。実行中runtimeの有無を`lock`残存で判定すると、staleな`lock`と実行中runtimeを区別できない。
+PIDのみの生存判定はPID再利用や他ホスト（別boot ID）のleaseを誤ってstale扱いし、稼働中runtimeのファイルを削除する危険がある。
 
 ### Decision
 
-実行中runtimeの生存は`leases/`配下のlease fileで表し、短時間`lock`から分離する。`shell`/`run`は開始時にleaseを取得し、終了時に解放する。`install`/`uninstall`は`lease`を`sweep`し、staleなleaseは警告付きで自動除去する。他runtimeの生存中leaseがある場合、`install`は警告して継続し、`uninstall`は拒否する。`uninstall --force`は生存中leaseの拒否を警告へ降格するだけで、`--yes`とは独立に最終確認を求める。
+leaseにmachine ID、PID、Linux boot ID、`/proc/$pid/stat`のstart time、generationを記録し、`live` / `stale` / `unknown` / `pid-reuse-suspected`へ分類する。自動回収せず、`--force-stale-lease LEASE_ID`（確認または非対話`--yes`併用）でverified `stale` leaseを1件だけ明示復旧できる契約とする。`unknown`や`pid-reuse-suspected`は回収を拒否する。
 
 ### Rejected alternatives
 
-- 長時間`lock`でruntimeを排他する案: 複数runtimeの共存を妨げ、staleな`lock`の手動除去が必要になる。
-- `uninstall --force`で確認も省略する案: 実行中runtimeが使うfileを削除する危険な操作から利用者を守れない。
+- `--force`で全leaseを一括無視して削除する案: 稼働中runtimeや他ホストの資産を破壊する。
 
-**Related**: [US-107](user-stories.ja.md#us-107)、[ADR-005](#adr-005)、[ADR-007](#adr-007)、[ADR-010](#adr-010)
+**Related**: [US-107](user-stories.ja.md#us-107)
 
 ## ADR-012
 
-version付きimmutableなReleaseとatomicな`current`選択を採用する
+version付きimmutableなNFS Release、atomic `current.json`、およびstable dispatcherを採用する
 
 **Status**: Accepted
 
 ### Context
 
-NFS共有ホームでは、公開Releaseを一台でdownload・検証した後、別hostが同じarchiveをnetworkから取得せずにlocal runtimeを更新できる必要がある。一方でshared filesystem上の可変なsourceをruntimeが直接読むと、Release更新やpruneが実行中runtimeのsourceを壊し、host間のpayloadやcacheも混ざる。
+NFS共有ホームでホストAが新リリースをpublishしても、ホストBは自動更新せず自身の検証済みlocal payloadで稼働を継続でき、かつホストBのdispatcher検証が壊れてはならない。
 
 ### Decision
 
-共有state rootの下にversionごとのimmutableなRelease tree、`current` pointer、publish lock、version別release leaseを置く。Releaseはallowlist、mode、owner、manifest、SHA-256を検証してから同一filesystem内でstageからpromoteする。同じversionの既存treeはmanifestが完全一致する場合だけ再利用する。
-
-`current`はversionとmanifest hashを持つregular fileとしてtemporary fileからatomicに置き換える。NFS stable dispatcherは管理commandだけを検証済み`current`へ振り分け、`shell`、`run`、hook、generateなどのruntime経路はcurrent machineのlocal payloadを使う。別hostの`pixied install`は検証済みshared`current`をsourceにしてlocal payloadを更新し、shared Release treeをruntime sourceとして直接実行しない。
+shared root外のoperation lockとpublish lockで直列化し、`releases/<version>-<sha256>/`へimmutable releaseをpromoteして`current.json`をatomic更新する。account側の`~/.local/bin/pixi-eden`はstable dispatcherとして既存verifiedバイナリを維持し、他ホストのstateハッシュを壊さない。2台目以降の`install`は`current.json`のverified releaseを再利用してlocal payloadを作成・更新する。
 
 ### Rejected alternatives
 
-- shared Release treeを同じpathへ上書きする案: 実行中の管理commandや別hostの検証中sourceを変更し、同じversionの内容差分も検出できない。
-- shared Release treeをruntimeから直接sourceする案: host-local runtime、cache、leaseの分離を壊し、別hostの更新・pruneと競合する。
-- 各hostが通常のruntime commandでdownload・自動更新する案: network依存と予期しないpayload変更を増やし、version不一致時に利用者が選択できない。
+- リリース更新のたびに共有launcherを別ハッシュで上書きする案: 未更新ピアの`state.launcher`ハッシュ検証が失敗し全ピアのruntimeが即座に停止する。
 
-**Related**: [US-106](user-stories.ja.md#us-106)、[US-107](user-stories.ja.md#us-107)、[US-110](user-stories.ja.md#us-110)
+**Related**: [US-110](user-stories.ja.md#us-110)
+
+## ADR-013
+
+Rust単一Cargo Workspaceへ完全移行し旧Bashプロトタイプを撤去する
+
+**Status**: Accepted
+
+### Context
+
+Rust実装（`pixi-eden`および`home-out`）がlocal / WSL2 / Docker / PTY / 実NFSv4.1 2-client E2E / cutover・rollback / fault-injectionの全検証ゲートを通過した。旧Bash版（`bin/pixied`, `lib/*.sh`, `install-local.sh`, 旧`release.yml`）をリポジトリ内に残すと、インストーラー・ドキュメント・CIが2系統並存して利用者と開発者の混乱およびリリース誤発火の原因となる。
+
+### Decision
+
+旧Bash本体・テスト・旧インストーラー・旧リリースワークフローをリポジトリから撤去し、`install.sh`、`scripts/`、`.github/workflows/{ci,release}.yml`、`README*`、`docs/*`をRust版へ完全一本化する。旧Bash導入済み環境からの安全な切替・ロールバック保護（旧`pixied` namespaceの非変更検出）はRust本体と`scripts/verify-cutover-rollback.sh`で継続保証し、過去のBash版コード自体はGit履歴および過去タグで参照可能とする。
+
+### Rejected alternatives
+
+- 旧Bash実装とRust実装を`main`上に長期並存させる案: `install.sh` / `install-rust.sh`やドキュメントの二重管理が続き、利用者と開発者がどちらを使うべきか判別できない。
+
+**Related**: [US-101](user-stories.ja.md#us-101)、[US-106](user-stories.ja.md#us-106)

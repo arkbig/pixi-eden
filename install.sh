@@ -1,152 +1,149 @@
 #!/usr/bin/env bash
-# Download the latest PixiEden release and delegate deployment to its installer.
 
 set -Eeuo pipefail
 umask 022
 
-readonly PIXIED_RELEASE_URL="${PIXIED_RELEASE_URL:-https://github.com/arkbig/pixied/releases/latest/download/pixied.tar.gz}"
-PIXIED_INSTALL_TEMPORARY_DIR=""
-
-# @description Print the release installer usage and available installation options.
-# @stdout The installer help message.
-# @exitcode 0 Always.
-print_help() {
-    cat <<'USAGE'
-Usage: install.sh [OPTIONS]
-
-Download the latest PixiEden release and install it locally.
-
-Options:
-    --help                         Show this help.
-    --yes                          Skip interactive confirmation prompts.
-    --home-mode local|nfs          Select the account home mode.
-    --local-home PATH              Set the machine-local home used by NFS mode.
-    --machine-id ID                Set the machine-specific state identifier.
-
-The same installation options can be passed to `pixied install`.
-USAGE
-}
+readonly PIXI_EDEN_VERSION="${PIXI_EDEN_VERSION:-${PIXIED_RUST_VERSION:-0.10.0}}"
+readonly PIXI_EDEN_RELEASE_BASE="${PIXI_EDEN_RELEASE_BASE:-${PIXIED_RUST_RELEASE_BASE:-https://github.com/arkbig/pixied/releases/download/v${PIXI_EDEN_VERSION}}}"
+readonly PIXI_EDEN_TEMP_ROOT="${TMPDIR:-/tmp}/pixi-eden-install.$$"
+PIXI_EDEN_ARCH="$(uname -m)"
+readonly PIXI_EDEN_ARCH
+INSTALL_COMPLETE=0
+INSTALL_STAGE=()
+INSTALL_PROMOTED=()
+INSTALL_PROMOTED_INODES=()
 
 # @description Print an installer error and terminate.
-# @arg $@ string The error message.
-# @stderr The error message.
+# @arg $1 string The error message.
+# @stderr The formatted installer error.
 # @exitcode 1 Always.
-fail() {
-    printf '[pixied/install] ERROR: %s\n' "$*" >&2
+install_die() {
+    printf '[pixi-eden-install] ERROR %s\n' "$1" >&2
     exit 1
 }
 
-# @description Download the configured PixiEden release archive.
-# @arg $1 string The destination archive path.
-# @exitcode 0 When the archive is downloaded.
-# @exitcode 1 When no supported downloader is available or the download fails.
-download_release() {
-    local destination=$1 url=${2:-$PIXIED_RELEASE_URL}
-    if command -v curl >/dev/null 2>&1; then
-        curl --fail --silent --show-error --location \
-            --proto '=https' --tlsv1.2 \
-            --output "$destination" "$url"
-    elif command -v wget >/dev/null 2>&1; then
-        wget --quiet --https-only --output-document="$destination" \
-            "$url"
-    else
-        fail 'curl or wget is required'
+# @description Download a release artifact with curl.
+# @arg $1 string The artifact name.
+# @stdout The downloaded file path.
+# @exitcode 0 When the download succeeds.
+# @exitcode 1 When curl fails.
+install_download() {
+    local name=$1 destination="$PIXI_EDEN_TEMP_ROOT/$1"
+    curl -fsSL \
+        "${PIXI_EDEN_RELEASE_BASE}/${name}" \
+        -o "$destination"
+    printf '%s\n' "$destination"
+}
+
+# @description Verify an artifact against its release checksum file.
+# @arg $1 string The artifact path.
+# @arg $2 string The checksum file path.
+# @exitcode 0 When the checksum matches.
+# @exitcode 1 When verification fails.
+install_verify_checksum() {
+    local artifact=$1 checksum=$2
+    (
+        cd "$(dirname "$artifact")"
+        sha256sum -c "$checksum"
+    )
+}
+
+# @description Stage a verified binary in the managed bin directory.
+# @arg $1 string The verified source path.
+# @arg $2 string The final destination path.
+# @set INSTALL_STAGE Adds the staged path.
+# @exitcode 0 When staging succeeds.
+# @exitcode 1 When the destination cannot be safely staged.
+install_stage() {
+    local source=$1 destination=$2 temporary
+    if [ -e "$destination" ] || [ -L "$destination" ]; then
+        install_die "destination already exists: $destination"
     fi
+    temporary="${destination}.tmp.$$"
+    cp "$source" "$temporary"
+    chmod 0755 "$temporary"
+    INSTALL_STAGE+=("$temporary")
 }
 
-# @description Verify a downloaded release archive against its checksum asset.
-# @arg $1 string The downloaded archive path.
-# @arg $2 string The downloaded checksum path.
-# @exitcode 0 When the checksum is valid and matches the archive.
-# @exitcode 1 When the checksum is malformed or does not match.
-verify_release_checksum() {
-    local archive=$1 checksum_file=$2 expected_name expected_digest checksum_line checksum_line_count
-    expected_name=${PIXIED_RELEASE_URL##*/}
-    checksum_line_count=$(awk 'END { print NR }' "$checksum_file")
-    [ "$checksum_line_count" -eq 1 ] || fail 'release checksum is malformed'
-    checksum_line=$(sed -n \
-        's/^\([0-9a-fA-F]\{64\}\)[[:space:]][[:space:]]*\([^[:space:]]*\)$/\1 \2/p' \
-        "$checksum_file")
-    [ -n "$checksum_line" ] ||
-        fail 'release checksum is malformed'
-    expected_digest=${checksum_line%% *}
-    checksum_name=${checksum_line#* }
-    [ "$checksum_name" = "$expected_name" ] ||
-        fail 'release checksum names a different archive'
-    actual_digest=$(sha256sum "$archive" | sed -n 's/^\([0-9a-fA-F]\{64\}\).*/\1/p')
-    [ "${actual_digest,,}" = "${expected_digest,,}" ] ||
-        fail 'release archive checksum mismatch'
+# @description Atomically publish one staged binary and track its inode for rollback.
+# @arg $1 string The staged source path.
+# @arg $2 string The destination path.
+# @set INSTALL_PROMOTED Adds the promoted destination path.
+# @set INSTALL_PROMOTED_INODES Adds the promoted inode identifier.
+# @exitcode 0 When publication succeeds.
+# @exitcode 1 When the destination cannot be safely published.
+install_promote() {
+    local source=$1 destination=$2 inode
+    inode=$(stat -c '%d:%i' "$source")
+    ln -- "$source" "$destination"
+    INSTALL_PROMOTED+=("$destination")
+    INSTALL_PROMOTED_INODES+=("$inode")
+    [ "$(stat -c '%d:%i' "$destination")" = "$inode" ] ||
+        install_die "destination inode changed during promotion: $destination"
 }
 
-# @description Locate the local installer inside an extracted release archive.
-# @arg $1 string The extraction directory.
-# @stdout The absolute path to install-local.sh.
-# @exitcode 0 When the installer is found.
-# @exitcode 1 When the archive does not contain the installer.
-find_release_installer() {
-    local extraction_dir=$1
-    local installer="$extraction_dir/pixied/install-local.sh"
-    [ -f "$installer" ] || fail 'release archive does not contain pixied/install-local.sh'
-    printf '%s\n' "$installer"
+# @description Determine the release target tuple for the current host.
+# @stdout The target tuple.
+# @exitcode 0 On supported x86_64 Linux.
+# @exitcode 1 On an unsupported OS or CPU.
+install_target() {
+    [ "$(uname -s)" = Linux ] ||
+        install_die "only x86_64 Linux is supported"
+    case "$PIXI_EDEN_ARCH" in
+    x86_64 | amd64) printf 'x86_64-unknown-linux-gnu\n' ;;
+    *) install_die "unsupported CPU: $PIXI_EDEN_ARCH" ;;
+    esac
 }
 
-# @description Validate the packaged payload manifest after extraction.
-# The release library is loaded from the extracted archive so the archive's
-# allowlist and manifest rules are the same rules used by local publishing.
-#
-# @arg $1 string The extraction directory.
-# @exitcode 0 When the extracted release is complete and verified.
-# @exitcode 1 When the archive payload or manifest is invalid.
-verify_release_manifest() {
-    local extraction_dir=$1
-    local root="$extraction_dir/pixied"
-    [ -f "$root/lib/common.sh" ] || fail 'release archive is missing pixied/lib/common.sh'
-    [ -f "$root/lib/release.sh" ] || fail 'release archive is missing pixied/lib/release.sh'
-    if ! (
-        export LC_ALL=C
-        . "$root/lib/common.sh"
-        . "$root/lib/release.sh"
-        pixied_release_validate_tree "$root" "$root/release-manifest" archive
-    ); then
-        fail 'release archive manifest validation failed'
+# @description Roll back promoted files on failure and remove temporary staging files.
+# @exitcode 0 Always after cleanup is attempted.
+install_cleanup() {
+    local index destination inode
+    if [ "$INSTALL_COMPLETE" -ne 1 ]; then
+        for ((index = 0; index < ${#INSTALL_PROMOTED[@]}; index++)); do
+            destination=${INSTALL_PROMOTED[$index]}
+            inode=${INSTALL_PROMOTED_INODES[$index]}
+            if [ "$(stat -c '%d:%i' "$destination" 2>/dev/null || true)" = "$inode" ]; then
+                rm -f -- "$destination"
+            fi
+        done
     fi
+    for destination in "${INSTALL_STAGE[@]}"; do
+        rm -f -- "$destination"
+    done
+    rm -rf -- "$PIXI_EDEN_TEMP_ROOT"
 }
 
-# @description Remove the temporary release extraction directory.
-# @exitcode 0 Always.
-cleanup() {
-    [ -n "$PIXIED_INSTALL_TEMPORARY_DIR" ] || return 0
-    rm -rf -- "$PIXIED_INSTALL_TEMPORARY_DIR"
-}
+trap install_cleanup EXIT
 
-# @description Download, extract, and run the PixiEden release installer.
-# @arg $@ string Installation options forwarded to install-local.sh.
-# @exitcode The release installer status.
-main() {
-    if [ "$#" -eq 1 ] && [ "$1" = '--help' ]; then
-        print_help
-        return 0
-    fi
+account_home=${HOME:-}
+[ -n "$account_home" ] ||
+    install_die 'HOME is not set'
+command_bin=${XDG_BIN_HOME:-$account_home/.local/bin}
+target=$(install_target)
+mkdir -p -- "$PIXI_EDEN_TEMP_ROOT" "$command_bin"
 
-    local archive checksum_file extraction_dir installer
-    command -v mktemp >/dev/null 2>&1 || fail 'mktemp is required'
-    command -v tar >/dev/null 2>&1 || fail 'tar is required'
+downloads=()
+staged=()
+destinations=()
+for binary in pixi-eden home-out; do
+    artifact="${binary}-${target}"
+    downloaded=$(install_download "$artifact")
+    checksum=$(install_download "${artifact}.sha256")
+    install_verify_checksum "$downloaded" "$checksum"
+    downloads+=("$downloaded")
+    destinations+=("$command_bin/$binary")
+done
 
-    PIXIED_INSTALL_TEMPORARY_DIR=$(mktemp -d)
-    trap cleanup EXIT
+for index in "${!downloads[@]}"; do
+    install_stage "${downloads[$index]}" "${destinations[$index]}"
+    staged+=("${INSTALL_STAGE[-1]}")
+done
 
-    archive="$PIXIED_INSTALL_TEMPORARY_DIR/pixied.tar.gz"
-    checksum_file="$PIXIED_INSTALL_TEMPORARY_DIR/pixied.tar.gz.sha256"
-    extraction_dir="$PIXIED_INSTALL_TEMPORARY_DIR/extracted"
-    mkdir -p "$extraction_dir"
-    printf '[pixied/install] Downloading release\n' >&2
-    download_release "$archive"
-    download_release "$checksum_file" "$PIXIED_RELEASE_URL.sha256"
-    verify_release_checksum "$archive" "$checksum_file"
-    tar -xzf "$archive" -C "$extraction_dir"
-    installer=$(find_release_installer "$extraction_dir")
-    verify_release_manifest "$extraction_dir"
-    bash "$installer" "$@"
-}
+for index in "${!staged[@]}"; do
+    install_promote "${staged[$index]}" "${destinations[$index]}"
+done
 
-main "$@"
+INSTALL_COMPLETE=1
+printf 'Installed pixi-eden and home-out %s into %s\n' \
+    "$PIXI_EDEN_VERSION" "$command_bin"

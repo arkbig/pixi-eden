@@ -8,19 +8,19 @@ readonly ROOT
 
 MODE=fast
 
-# @description Print usage for the Rust release gate runner.
+# @description Print usage for the release gate runner.
 # @stdout Usage instructions.
 # @exitcode 0 Always.
 gate_usage() {
     cat <<'USAGE'
-Usage: scripts/verify-rust-release-gate.sh [--mode fast|full]
+Usage: scripts/verify-release-gate.sh [--mode fast|full]
 
-Run the Rust release verification gate. Any skipped or failed check causes a
-non-zero exit so releases cannot proceed on partial evidence.
+Run the PixiEden release verification gate. Any skipped or failed check causes
+a non-zero exit so releases cannot proceed on partial evidence.
 
 Modes:
     fast  Run fmt, clippy, workspace tests, shell lint, and release packaging.
-    full  Run fast checks plus contract adapter, cutover/rollback, and fault injection.
+    full  Run fast checks plus contract, cutover/rollback, and fault injection.
 USAGE
 }
 
@@ -40,7 +40,7 @@ gate_shell_lint() {
     local scripts=()
     command -v shellcheck >/dev/null 2>&1 || gate_fail "shellcheck is required"
     command -v shfmt >/dev/null 2>&1 || gate_fail "shfmt is required"
-    mapfile -d '' scripts < <(git -C "$ROOT" ls-files -z '*.sh' bin/pixied)
+    mapfile -d '' scripts < <(git -C "$ROOT" ls-files -z '*.sh')
     [ "${#scripts[@]}" -gt 0 ] || gate_fail "no shell scripts discovered"
     (
         cd "$ROOT"
@@ -55,9 +55,9 @@ gate_shell_lint() {
 # @exitcode 1 When packaging or verification fails.
 gate_artifact_smoke() {
     local target="${CARGO_BUILD_TARGET:-x86_64-unknown-linux-gnu}"
-    bash "$ROOT/scripts/package-rust-release.sh"
+    bash "$ROOT/scripts/package-release.sh"
     (
-        cd "$ROOT/dist/rust"
+        cd "$ROOT/dist"
         sha256sum -c "pixi-eden-${target}.sha256"
         sha256sum -c "home-out-${target}.sha256"
         "./pixi-eden-${target}" version >/dev/null
@@ -97,8 +97,8 @@ gate_artifact_smoke
 printf '[release-gate] PASS fast gate\n'
 
 if [ "$MODE" = full ]; then
-    bash "$ROOT/scripts/verify-rust-contract-adapter.sh"
-    bash "$ROOT/scripts/verify-rust-cutover-rollback.sh"
-    bash "$ROOT/scripts/verify-rust-fault-injection.sh"
+    bash "$ROOT/scripts/verify-contract.sh"
+    bash "$ROOT/scripts/verify-cutover-rollback.sh"
+    bash "$ROOT/scripts/verify-fault-injection.sh"
     printf '[release-gate] PASS full gate\n'
 fi

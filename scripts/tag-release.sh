@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
-# Create the release git tag from the PixiEden version in the CLI source.
-# The tag name is derived from PIXIED_VERSION in bin/pixied so that the git
-# tag and the packaged version cannot drift.
+# Create the release git tag from the workspace version in Cargo.toml.
 
 set -Eeuo pipefail
 umask 022
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 readonly REPO_ROOT
-readonly VERSION_SOURCE="$REPO_ROOT/bin/pixied"
+readonly VERSION_SOURCE="$REPO_ROOT/Cargo.toml"
 readonly VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
 
 DRY_RUN=0
@@ -36,9 +34,9 @@ usage() {
     cat <<'USAGE'
 Usage: scripts/tag-release.sh [--dry-run] [--push]
 
-Create the annotated release tag v<version> from PIXIED_VERSION in bin/pixied.
-Fails when the working tree has uncommitted changes or the derived tag already
-exists, so an already released version is never re-tagged.
+Create the annotated release tag v<version> from the workspace version in
+Cargo.toml. Fails when the working tree has uncommitted changes or the derived
+tag already exists, so an already released version is never re-tagged.
 
 Options:
     --dry-run  Validate the version, the working tree, and the tag only.
@@ -47,12 +45,12 @@ Options:
 USAGE
 }
 
-# @description Resolve the version from the CLI entry point.
-# @stdout The version string.
+# @description Resolve the workspace version from Cargo.toml.
+# @stdout The semantic version string.
 # @exitcode 1 When the version cannot be resolved to a semantic version.
 get_version() {
     local version
-    version=$(awk -F'"' '/^PIXIED_VERSION=/{print $2; exit}' "$VERSION_SOURCE")
+    version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$VERSION_SOURCE" | head -n 1)
     if [[ "$version" =~ $VERSION_RE ]]; then
         printf '%s\n' "$version"
     else
@@ -61,8 +59,6 @@ get_version() {
 }
 
 # @description Verify that no tracked files have uncommitted changes.
-# Untracked files are ignored because release inputs such as plan.md and
-# tasks.md are intentionally not managed by git.
 # @exitcode 1 When tracked files are modified, staged, or deleted.
 assert_clean_tree() {
     local status
@@ -74,19 +70,18 @@ assert_clean_tree() {
 
 # @description Verify that the derived tag does not exist locally or on origin.
 # @arg $1 string The tag name to verify.
-# @exitcode 1 When the tag already exists locally.
-# @exitcode 1 When the tag already exists on origin and push was requested.
+# @exitcode 1 When the tag already exists locally or on origin.
 assert_tag_absent() {
     local tag=$1 remote
     if git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-        fail "tag $tag already exists locally; bump PIXIED_VERSION in bin/pixied"
+        fail "tag $tag already exists locally; bump version in Cargo.toml"
     fi
     if [ "$PUSH" -eq 1 ]; then
         if ! remote=$(git -C "$REPO_ROOT" ls-remote --tags origin "$tag" 2>&1); then
             fail "could not query origin for tag $tag: $remote"
         fi
         if [ -n "$remote" ]; then
-            fail "tag $tag already exists on origin; bump PIXIED_VERSION in bin/pixied"
+            fail "tag $tag already exists on origin; bump version in Cargo.toml"
         fi
     fi
 }

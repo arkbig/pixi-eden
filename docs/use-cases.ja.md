@@ -1,26 +1,25 @@
 # ユースケース（UC）
 
-この文書は、PixiEdenのシステム境界、アクター、主要ゴール、通常利用時のフローを定義する。背景と成功定義は[PRD](prd.ja.md)、価値と検証条件は[US/AC](user-stories.ja.md)、設計判断は[ADR](adr.ja.md)を参照する。
+この文書は、PixiEden（`pixi-eden`および`home-out`）のシステム境界、アクター、主要ゴール、通常利用時のフローを定義する。背景と成功定義は[PRD](prd.ja.md)、価値と検証条件は[US/AC](user-stories.ja.md)、設計判断は[ADR](adr.ja.md)を参照する。
 
 ## システム境界
-
-Mermaidの標準`flowchart`で、利用者とBashシェルを外部アクター、PixiEdenをシステム境界として表現する。NFSホームや永続セッションは、選択した設定に応じた通常フローである。個別のエラー復旧や管理者向け操作は、この図の対象外とする。
 
 ```mermaid
 flowchart LR
     user((利用者))
-    bash((Bashシェル))
+    shell((Bash/zshシェル))
 
-    subgraph pixied[PixiEden]
-        uc01([UC-01 環境をインストールする])
-        uc02([UC-02 Bash/zsh hookを設定する])
-        uc03([UC-03 起動時に専用環境を有効化する])
-        uc04([UC-04 専用環境でcommandを実行する])
-        uc05([UC-05 開発セッションを開始または再開する])
-        uc06([UC-06 NFSホームで開発する])
-        uc07([UC-07 環境をアンインストールする])
-        uc08([UC-08 プロジェクト環境を生成する])
-        uc11([UC-11 NFS共有Releaseを更新・整理する])
+    subgraph pixieden["PixiEden (pixi-eden + home-out)"]
+        uc01(["UC-01 環境をインストールする"])
+        uc02(["UC-02 Bash/zsh hookを設定する"])
+        uc03(["UC-03 起動時に専用環境を有効化する"])
+        uc04(["UC-04 専用環境でcommandを実行する"])
+        uc05(["UC-05 対話shellを開始する"])
+        uc06(["UC-06 NFSホームとhome-outで開発する"])
+        uc07(["UC-07 環境をアンインストールする"])
+        uc08(["UC-08 プロジェクト連携を生成する"])
+        uc09(["UC-09 Pixi Globalコマンドを公開・解除する"])
+        uc10(["UC-10 状態診断とNFS共有リリース管理を行う"])
     end
 
     user --> uc01
@@ -30,27 +29,28 @@ flowchart LR
     user --> uc06
     user --> uc07
     user --> uc08
-    user --> uc11
-    bash --> uc03
+    user --> uc09
+    user --> uc10
+    shell --> uc03
 
-    uc03 -.->|条件付き自動起動| uc05
-    uc06 -.->|NFS mode| uc04
-    uc06 -.->|NFS mode| uc05
+    uc06 -.->|"NFS mode"| uc04
+    uc06 -.->|"NFS mode"| uc05
 ```
 
 ## 主要ユースケース
 
 | ID | ゴール | 主アクター | 代表的な操作 | 関連US |
 | --- | --- | --- | --- | --- |
-| UC-01 | PixiEden環境を準備する | 利用者 | `pixied install` | [US-101](user-stories.ja.md#us-101) |
-| UC-02 | Bash/zsh起動時のhookを設定する | 利用者 | `pixied hook bash`または`pixied hook zsh`の出力をshell設定へ追加する | [US-102](user-stories.ja.md#us-102) |
-| UC-03 | 起動時に専用環境を有効化する | Bash/zshシェル | shell起動時にhookを評価する | [US-103](user-stories.ja.md#us-103) |
-| UC-04 | 専用環境でcommandを実行する | 利用者 | `pixied run <command>` | [US-104](user-stories.ja.md#us-104) |
-| UC-05 | 対話shellを開始する | 利用者 | `pixied shell` | [US-105](user-stories.ja.md#us-105) |
-| UC-06 | NFSホームで開発する | 利用者 | `pixied install --home-mode nfs` | [US-106](user-stories.ja.md#us-106) |
-| UC-07 | PixiEden環境を整理する | 利用者 | `pixied uninstall` | [US-107](user-stories.ja.md#us-107) |
-| UC-08 | プロジェクトPixi環境を生成する | 利用者 | `pixied generate <devcontainer\|dockerfile\|direnv>` | [US-108](user-stories.ja.md#us-108) |
-| UC-11 | NFS共有Releaseを更新・整理する | 利用者 | `pixied install`、`pixied version`、`pixied prune` | [US-110](user-stories.ja.md#us-110) |
+| UC-01 | 専用runtimeを準備する | 利用者 | `install.sh`、`pixi-eden install` | [US-101](user-stories.ja.md#us-101) |
+| UC-02 | Bash/zsh起動時のhookを設定する | 利用者 | `pixi-eden hook bash` / `hook zsh` | [US-102](user-stories.ja.md#us-102) |
+| UC-03 | 起動時に専用環境を有効化する | Bash/zshシェル | shell起動時にhook出力を評価 | [US-103](user-stories.ja.md#us-103) |
+| UC-04 | 専用環境でcommandを実行する | 利用者 | `pixi-eden run <command...>` | [US-104](user-stories.ja.md#us-104) |
+| UC-05 | 対話shellを開始する | 利用者 | `pixi-eden shell`（または引数なし） | [US-105](user-stories.ja.md#us-105) |
+| UC-06 | NFSホームと`home-out`で開発する | 利用者 | `pixi-eden install --home-mode nfs --local-home ...`、`home-out init` | [US-106](user-stories.ja.md#us-106) |
+| UC-07 | 管理資源を安全にアンインストールする | 利用者 | `pixi-eden uninstall` | [US-107](user-stories.ja.md#us-107) |
+| UC-08 | プロジェクト連携ファイルを生成する | 利用者 | `pixi-eden generate direnv\|devcontainer\|dockerfile` | [US-108](user-stories.ja.md#us-108) |
+| UC-09 | Pixi Globalコマンドを公開・解除する | 利用者 | `pixi-eden expose` / `pixi-eden unexpose` | [US-109](user-stories.ja.md#us-109) |
+| UC-10 | 状態診断とNFS共有リリース管理を行う | 利用者 | `pixi-eden status`、`pixi-eden version`、`pixi-eden prune` | [US-110](user-stories.ja.md#us-110) |
 
 ## 通常フロー
 
@@ -58,92 +58,84 @@ flowchart LR
 
 環境をインストールする。
 
-1. 利用者がhome modeとlocal homeを指定してinstallを実行する。
-2. PixiEdenが専用Pixi環境、runtime hook、launcher、stateを準備する。
-3. 利用者がBashまたはzsh hookを設定すると、以後のshell起動からUC-03を利用できる。
+1. 利用者が`install.sh`でSHA-256検証済みの`pixi-eden`と`home-out`を配置する。
+2. 利用者が`pixi-eden install`を実行する。
+3. PixiEdenが専用Pixi（`0.87.0`）とdirenv（`2.38.2`）をSHA-256検証付きで導入し、runtime artifactとversion付き`state.json`をatomic transactionで確定する。
+4. 旧Bash版（`pixied`）を検出した場合は警告のみを出し、旧ファイルは一切変更しない。
 
 ### UC-02
 
 Bash/zsh起動時のhookを設定する。
 
-1. 利用者が`pixied hook bash`または`pixied hook zsh`を実行する。
-2. PixiEdenが生成済みruntime hookをsourceするshell codeを出力する。
-3. 利用者が出力をshell設定へ明示的に追加する。
+1. 利用者が`pixi-eden hook bash`または`pixi-eden hook zsh`を実行する。
+2. PixiEdenがstateと全artifactを検証し、成功時のみ環境変数exportと対話時direnv hook評価コードをstdoutへ出力する。
+3. 利用者が自身の`~/.bashrc`または`~/.zshrc`へ明示的に追加する。
 
 ### UC-03
 
 起動時に専用環境を有効化する。
 
-1. Bashシェルが設定されたhookを評価する。
-2. PixiEdenがstateとruntime artifactを検証する。
-3. 専用の`HOME`、`PIXI_HOME`、`PATH`をshellへ設定する。
-4. 対話shellでは専用direnv hookを評価する。
+1. シェルがhook出力を評価する。
+2. `HOME`、`PIXI_HOME`、`PIXI_CACHE_DIR`、`PIXI_NO_PATH_UPDATE=1`、`PATH`、`PIXI_EDEN_ACTIVE_RUNTIME=1`、`PIXI_EDEN_STATE_FILE`が設定される。
+3. 対話シェルかつ`direnv`が利用可能な場合、`direnv hook bash|zsh`が評価される。
+4. state検証に失敗した場合はstdoutへ何も出さず非0終了し、親シェルを部分変更しない。
 
 ### UC-04
 
 専用環境でcommandを実行する。
 
-1. 利用者が`pixied run <command>`を実行する。
-2. PixiEdenが専用runtimeでcommandをforeground実行する。
-3. commandの終了statusを利用者へ返す。
+1. 利用者が`pixi-eden run <command...>`を実行する。
+2. NFS modeでは`home-out apply --result-file`を一度実行し、結果ファイルで継続可否を判定する。
+3. runtime leaseを登録したうえで、引数をシェル再解釈せず直接実行し、終了status（signal終了は`128 + signal`）を返してleaseを解放する。
 
 ### UC-05
 
 対話shellを開始する。
 
-1. 利用者が対話TTY上で`pixied shell`を実行する。
-2. PixiEdenが専用runtimeを準備し、その中で対話Bashを起動する。
+1. 利用者がTTY上で`pixi-eden shell`（または引数なし`pixi-eden`）を実行する。
+2. TTY不在または既にアクティブruntime（`PIXI_EDEN_ACTIVE_RUNTIME=1`）の場合はネストを拒否する。
+3. NFS modeの`home-out apply`とlease登録後に、専用環境で対話Bashを起動する。
 
 ### UC-06
 
-NFSホームで開発する。
+NFSホームと`home-out`で開発する。
 
-1. 利用者がNFS modeとmachine-localなlocal homeを選択する。
-2. PixiEdenがdata、config、専用`PIXI_HOME`、短時間lockとleaseをlocal home側へ配置し、state registryとshared dispatcherをaccount home側へ配置する。
-3. shared dispatcherがcurrent machineのstateからlocal payloadへdispatchする。
-4. UC-04またはUC-05の開始時にallowlistを`account→local`の一方向`reconcile`だけを行う。
+1. 利用者がmachine-localディレクトリを事前作成し、`pixi-eden install --home-mode nfs --local-home <PATH>`を実行する。
+2. PixiEdenがhost-local payload・`PIXI_HOME`・キャッシュをlocal home側へ、machine state・shared immutable release・`current.json`・stable dispatcherをaccount home側へ分離配置する。
+3. 利用者が`home-out init --local-home <PATH>`を実行し、account homeの既存シェル設定8ファイルを`$XDG_DATA_HOME/home-out/source`へ初回シードする。`init.json`、`chezmoi`永続state、キャッシュはlocal home配下に置く。
+4. `pixi-eden shell` / `run`開始時に`home-out apply`が実行され、dotfilesがlocal homeへ反映される。
 
 ### UC-07
 
 環境をアンインストールする。
 
-1. 利用者が`pixied uninstall`を実行する。
-2. PixiEdenがstate、path、owner、hashを検証する。
-3. 現在のmachineが所有するlocal資源を整理し、他machineが参照するshared dispatcherとRelease storeは保持する。
-4. 最後のvalidなmachine stateを整理するときだけ、shared distributionの所有情報を検証して整理する。
+1. 利用者が`pixi-eden uninstall`を実行する（アクティブruntime内からは拒否）。
+2. PixiEdenがstate・canonical path・owner・hash・generation・lease・Pixi Global exposureを検証する。
+3. 検証済み管理ファイルだけをquarantine経由で削除する。中断しても再実行で安全に再開できる。
+4. NFS modeでは`load_peer`で他ホストのpeer stateを検証し、peerが残る場合は共有資源を保持し、最後のvalidホストだけが共有dispatcherと`pixi-eden-nfs`を整理する。
 
 ### UC-08
 
-プロジェクトPixi環境の連携ファイルを生成する。
+プロジェクト連携ファイルを生成する。
 
-1. 利用者がPixiプロジェクトのrootで生成形式を指定する。
-2. PixiEdenがプロジェクト定義を検証し、既存ファイルの状態を確認する。
-3. `direnv`は既存`.envrc`へ重複なくブロックを挿入する。`devcontainer`/`dockerfile`は既定で既存ファイルを上書きせずエラーで終了し、`--force`指定時に上書きして直前のファイルを`<name>.bak`へ1世代backupする。
-4. 生成物はPixiEdenの専用Pixi runtimeを土台にし、プロジェクト外やホストの既存Pixi環境へ影響を与えない。生成`.envrc`は`pixied generate direnv --print-envrc`形式で評価し、`pixied`がPATHにない生成時はCLIの絶対pathを使う。`--print-envrc`はファイルを書き込まない。生成`.envrc`の評価だけではNFS同期やsession起動を行わない。
+1. 利用者がPixiプロジェクト（`pixi.toml`優先、なければ`pyproject.toml`）で`pixi-eden generate <direnv|devcontainer|dockerfile>`を実行する。
+2. `direnv`はnative `layout pixi`と`watch_file`を含む`.envrc`を生成し、未管理既存`.envrc`は変更せず保護する。`--force`はusage error（終了コード2）。
+3. `devcontainer` / `dockerfile`はバイナリ埋め込みテンプレートから一括検証・atomic commitする。既存ファイル変更時はエラー停止、`--force`で一世代`.bak`作成、既存`.bak`衝突時は上書きせず停止する。
 
 ### UC-09
 
-アクティブruntime内から再インストールする。
+Pixi Globalコマンドを公開・解除する。
 
-1. 利用者が専用環境を有効化したruntime shellから`pixied install`を実行する。
-2. PixiEdenが`PIXIED_RUNTIME_HOOK_ACTIVE=1`と`PIXIED_RUNTIME_STATE_FILE`の両方を検証し、アクティブruntimeと判定する。
-3. PixiEdenが検証済みstate fileをidentityのsource of truthとして読み込み、指定されたidentity変更option（`--home-mode`、`--local-home`、`--machine-id`、`--pixi-home`）を却下する。
-4. それ以外のオプションで設定を更新し、stateを書き込む。現在のruntime shellが保持する環境は変えず、`exit`後に新しいshellを開始したruntimeにのみ反映する。
+1. 利用者が`pixi-eden expose <cmd> --to <PATH>`または`--docker`を実行する。
+2. PixiEdenが`pixi global list --json`で検証済み実行ファイルを解決し、NFS modeではaccount home・symlink経由・NFS上の宛先を拒否してhost-local代替先を案内する。
+3. symlinkと所有権レコード（`.NAME.pixi-eden-exposure`）をatomicに作成する。
+4. `pixi-eden unexpose <PATH>`は所有権・target hash・symlink先が未変更のexposureだけを削除し、Pixiパッケージは残す。
 
 ### UC-10
 
-アクティブruntime内からアンインストールする。
+状態診断とNFS共有リリース管理を行う。
 
-1. 利用者が専用環境を有効化したruntime shellから`pixied uninstall`を実行する。
-2. PixiEdenがアクティブruntimeかつ検証済みstate fileをsource of truthとしてidentityを解決する（`$HOME`からは再計算しない）。
-3. PixiEdenが所有資源を整理してstateを更新する。現在のruntime shellが保持する環境は変えず、`exit`後に新しいshellを開始したruntimeにのみ反映する。
-
-### UC-11
-
-NFS共有Releaseを更新・整理する。
-
-1. 利用者が一台で公開installerを実行し、checksumを検証したReleaseをshared state rootへpublishする。
-2. PixiEdenがimmutableなversioned Releaseを保存し、`current`をatomicに選択して、実行hostのlocal payloadを更新する。
-3. 別hostの利用者が`pixied version`を実行すると、shared Releaseとlocal payloadのversionを確認できる。
-4. 別hostの利用者が`pixied install`を実行すると、network downloadなしでshared`current`からlocal payloadを更新できる。version不一致中のruntime commandは自動更新せず、local payloadを続行する。
-5. 利用者が`pixied prune --keep N`を実行すると、`current`、保持数、liveなrelease leaseを保護したうえで、検証済みReleaseだけを整理する。
+1. 利用者が`pixi-eden status`および`pixi-eden version`でstate健全性、artifactハッシュ、外部ツールversion、lease分類、shared/localリリースとdrift、および`home-out`状態を読み取り専用で確認する。
+2. 2台目のNFSホストは`pixi-eden install`で検証済みshared `current`を再利用してlocal payloadを構築する。
+3. shared release更新後、未更新ホストは自動更新せずdrift警告付きで検証済みlocal payloadを継続利用し、明示的な`install`で更新する。
+4. 利用者が`pixi-eden prune --keep N --yes`を実行すると、`current`、保持数、live peer leaseを保護したうえで未使用immutableリリースをquarantine削除する。

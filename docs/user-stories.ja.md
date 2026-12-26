@@ -4,27 +4,27 @@
 
 ## US-101
 
-### PixiEden環境をインストールする
+### 専用PixiEden環境をインストールする
 
 ### User Story
 
-非特権の開発者として、ローカルLinux、WSL2、NFSホストのどこでも専用のPixiEden環境を使いたい。
+非特権の開発者として、ローカルLinux、WSL2、NFSホストのどこでも既存Pixi環境を壊さずに専用のPixiEden環境を使いたい。
 
 **関連UC**: [UC-01](use-cases.ja.md#uc-01)
 
-**関連ADR**: [ADR-001](adr.ja.md#adr-001)
+**関連ADR**: [ADR-001](adr.ja.md#adr-001)、[ADR-013](adr.ja.md#adr-013)
 
 ### Acceptance Criteria
 
-1. **Given**対応するLinux環境と利用者の権限がある
-   **When**`pixied install`を実行する
-   **Then**専用Pixi binary、direnv、runtime hook、launcher、stateが準備される。
-2. **Given**利用者が既存のPixi環境を持っている
-   **When**PixiEdenをインストールする
-   **Then**既存のPixi binary、`PIXI_HOME`、Pixi Global環境は参照または上書きされない。
-3. **Given**PixiEdenがインストール済みである
-   **When**同じ設定でinstallを再実行する
-   **Then**検証済みstateを使って環境を維持または修復できる。
+1. **Given** x86_64 Linux環境と非特権ユーザー権限がある
+   **When** `install.sh`の後に`pixi-eden install`を実行する
+   **Then** SHA-256検証済みの専用Pixi（`0.87.0`）、direnv（`2.38.2`）、runtime artifact、stateがatomic transactionで導入される。
+2. **Given** 利用者が既存のPixi環境または旧Bash版（`pixied`）を持っている
+   **When** `pixi-eden install`を実行する
+   **Then** 既存Pixi環境および旧`pixied`ファイルは変更されず、旧Bash検出時のみ警告が表示される。
+3. **Given** 既にRust版が導入済みである
+   **When** 非対話で再installを実行する
+   **Then** `--reinstall-mode merge|initialize`の明示指定が必要であり、`--yes`単独では`initialize`されず、`initialize`には別途`--confirm-initialize`を要する。
 
 ## US-102
 
@@ -32,7 +32,7 @@
 
 ### User Story
 
-開発者として、`pixied hook bash`または`pixied hook zsh`の出力を自分のshell設定へ追加し、次回以降のshell起動で専用環境を使いたい。
+開発者として、`pixi-eden hook bash`または`pixi-eden hook zsh`の出力を自分のshell設定へ追加し、次回以降のshell起動で専用環境を使いたい。
 
 **関連UC**: [UC-02](use-cases.ja.md#uc-02)
 
@@ -40,15 +40,12 @@
 
 ### Acceptance Criteria
 
-1. **Given**PixiEdenのruntime hookが生成済みである
-   **When**`pixied hook bash`または`pixied hook zsh`を実行する
-   **Then**runtime hookをsourceするshell codeだけがstdoutへ出力される。
-2. **Given**利用者がhookの出力をshell設定へ追加している
-   **When**新しいBash、zsh、またはSSHセッションを開始する
-   **Then**runtime hookが評価される。
-3. **Given**利用者が既存のshell設定を管理している
-   **When**hookを生成または評価する
-   **Then**PixiEdenはshell設定ファイルを自動編集しない。
+1. **Given** 検証済みstateとartifactがある
+   **When** `pixi-eden hook bash`または`pixi-eden hook zsh`を実行する
+   **Then** 安全にquoteされた環境変数exportと対話時direnv hook評価コードだけがstdoutへ出力される。
+2. **Given** 利用者が既存のshell設定を持っている
+   **When** `hook`を生成または評価する
+   **Then** PixiEdenはshell設定ファイルを自動編集せず、NFS modeでも`home-out apply`を実行しない。
 
 ## US-103
 
@@ -56,23 +53,20 @@
 
 ### User Story
 
-開発者として、Bashを起動した時点で専用のhomeとtoolを使い、対話shellではプロジェクト用のdirenv hookも使いたい。
+開発者として、シェル起動時に専用のhomeとtoolを使い、対話shellではプロジェクト用のdirenv hookも使いたい。
 
 **関連UC**: [UC-03](use-cases.ja.md#uc-03)
 
-**関連ADR**: [ADR-002](adr.ja.md#adr-002)、[ADR-004](adr.ja.md#adr-004)
+**関連ADR**: [ADR-002](adr.ja.md#adr-002)、[ADR-004](adr.ja.md#adr-004)、[ADR-009](adr.ja.md#adr-009)
 
 ### Acceptance Criteria
 
-1. **Given**有効なstateとruntime artifactがある
-   **When**shell設定からhookを評価する
-   **Then**専用の`HOME`、`PIXI_HOME`、`PATH`がshellへ設定される。
-2. **Given**shellが対話TTY上にある
-   **When**hookを評価する
-   **Then**専用runtimeのdirenv hookが対象shellに設定される。
-3. **Given**stateまたはruntime artifactを検証できない
-   **When**hookを評価する
-   **Then**親shellの環境を変更せず、installが必要であることを示して終了する。
+1. **Given** 有効なstateとartifactがある
+   **When** hook出力をBashまたはzshで評価する
+   **Then** `HOME`、`PIXI_HOME`、`PIXI_CACHE_DIR`、`PIXI_NO_PATH_UPDATE=1`、`PATH`、`PIXI_EDEN_ACTIVE_RUNTIME=1`、`PIXI_EDEN_STATE_FILE`が`pixi-eden run`と同一規則で設定される。
+2. **Given** stateまたはartifactが不正・破損している
+   **When** `pixi-eden hook bash|zsh`を実行する
+   **Then** stdoutへ何も出力せず非0で終了し、親shellを部分変更しない。
 
 ## US-104
 
@@ -80,7 +74,7 @@
 
 ### User Story
 
-開発者またはCIとして、`pixied run <command>`を実行し、専用環境でのcommand結果をそのまま受け取りたい。
+開発者またはCIとして、`pixi-eden run <command...>`を実行し、引数の再解釈なしに専用環境での終了結果をそのまま受け取りたい。
 
 **関連UC**: [UC-04](use-cases.ja.md#uc-04)
 
@@ -88,15 +82,12 @@
 
 ### Acceptance Criteria
 
-1. **Given**PixiEdenがインストール済みである
-   **When**`pixied run <command>`を実行する
-   **Then**専用runtimeでcommandを一度だけ実行する。
-2. **Given**呼び出し元にTTYがない
-   **When**`pixied run <command>`を実行する
-   **Then**commandを実行できる。
-3. **Given**commandが成功、失敗、またはsignal終了する
-   **When**commandが終了する
-   **Then**対応する終了statusが呼び出し元へ返される。
+1. **Given** PixiEdenがインストール済みである
+   **When** 空白・空文字・引用符を含む引数で`pixi-eden run`を実行する
+   **Then** 引数配列がそのまま渡され、TTYなしでも実行でき、子プロセスの終了コードまたは`128 + signal`が返される。
+2. **Given** `pixi-eden run`が実行中である
+   **When** leaseディレクトリを確認する
+   **Then** 実行中のみlive leaseが登録され、終了時に解放される。
 
 ## US-105
 
@@ -104,7 +95,7 @@
 
 ### User Story
 
-開発者として、`pixied shell`で専用runtimeの対話Bashを開始したい。
+開発者として、`pixi-eden shell`で専用runtimeの対話Bashを開始したい。
 
 **関連UC**: [UC-05](use-cases.ja.md#uc-05)
 
@@ -112,83 +103,68 @@
 
 ### Acceptance Criteria
 
-1. **Given**利用者が対話TTY上にいる
-   **When**`pixied shell`を実行する
-   **Then**専用runtimeの対話Bashが起動する。
+1. **Given** 対話TTY上かつ非アクティブ状態である
+   **When** `pixi-eden shell`（または引数なし`pixi-eden`）を実行する
+   **Then** 専用runtimeの対話Bashが起動する。
+2. **Given** 非TTYまたは既に`PIXI_EDEN_ACTIVE_RUNTIME=1`である
+   **When** `pixi-eden shell`を実行する
+   **Then** 起動を拒否し非0終了する。
 
 ## US-106
 
-### NFSホームで開発する
+### NFSホームと`home-out`で開発する
 
 ### User Story
 
-NFSホームを使う開発者として、必要なshell設定だけをmachine-local homeと同期し、他のファイルを変更せずに開発したい。
+NFSホームを使う開発者として、高I/Oデータをhost-localへ隔離し、dotfilesは`home-out`と`chezmoi`で安全に適用したい。
 
 **関連UC**: [UC-06](use-cases.ja.md#uc-06)
 
-**関連ADR**: [ADR-003](adr.ja.md#adr-003)
+**関連ADR**: [ADR-003](adr.ja.md#adr-003)、[ADR-010](adr.ja.md#adr-010)、[ADR-013](adr.ja.md#adr-013)
 
 ### Acceptance Criteria
 
-1. **Given**利用者が`nfs` modeと有効なmachine-local homeを選択している
-   **When**installを実行する
-   **Then**runtimeのdata、config、専用`PIXI_HOME`、短時間lock、lease、local payloadがmachine-local領域に配置され、state registry、stable dispatcher、shared Release storeはaccount側に配置される。
-2. **Given**NFS modeでUC-04またはUC-05を開始する
-   **When**runtimeを開始する
-   **Then**`.bashrc`、`.bash_profile`、`.profile`、`.bash_logout`、`.zshrc`、`.zprofile`、`.zlogin`、`.zlogout`だけが`account→local`の一方向`reconcile`で同期される。
-3. **Given**child commandまたはsessionが終了する
-   **When**runtimeを終了する
-   **Then**account homeへ書き戻さず、終了statusにかかわらず追加の同期を行わない。
-4. **Given**account側とlocal側の双方に異なる変更がある
-   **When**同期を実行する
-   **Then**片側を黙って上書きせず、利用者が確認できる状態を保つ。
-5. **Given**別hostが新しいshared`current`を選択している
-   **When**current machineで`pixied version`、`pixied shell`、`pixied run`を実行する
-   **Then**shared/localの不一致を表示または標準エラーへ一度だけ通知し、network downloadや自動payload更新をせずlocal payloadを使う。
-6. **Given**shared`current`が検証可能でcurrent machineのlocal homeが準備済みである
-   **When**current machineで`pixied install`を実行する
-   **Then**shared Releaseをnetworkから再取得せずlocal payloadを更新し、Release versionとmanifest hashをstateへ記録する。
+1. **Given** NFS modeで`home-out`が未導入である
+   **When** `pixi-eden install --home-mode nfs --local-home <PATH>`を実行する
+   **Then** partial installは成功し導入手順を警告表示するが、`shell` / `run`は`home-out`導入・初期化まで失敗する。
+2. **Given** `home-out init --local-home <PATH>`を実行する
+   **When** account homeにシェル設定ファイルが存在する
+   **Then** 8対象ファイルのみが`$XDG_DATA_HOME/home-out/source`へシードされ、`init.json`、`chezmoi`永続state、キャッシュはlocal home外（NFS側）へ配置されない。symlinkやspecial fileは拒否される。
+3. **Given** `pixi-eden run` / `shell`をNFS modeで実行する
+   **When** `home-out apply --result-file`が`conflict`を返す
+   **Then** 警告を出して前回適用済みdotfilesでruntimeを継続する。一方`safety-failure`や`chezmoi`破損（`external-failure`）ではruntimeを開始せず停止する。
 
 ## US-107
 
-### PixiEden環境をアンインストールする
+### 管理資源を安全にアンインストールする
 
 ### User Story
 
-環境を廃止する利用者として、PixiEdenが管理した資源だけを削除し、既存のPixi環境や他のmachineの共有資源へ影響を与えたくない。
+環境を廃止する利用者として、PixiEdenが管理した資源だけを確実に削除し、既存Pixi・他ホスト共有資源・改変済みファイルを守りたい。
 
 **関連UC**: [UC-07](use-cases.ja.md#uc-07)
 
-**関連ADR**: [ADR-006](adr.ja.md#adr-006)
+**関連ADR**: [ADR-006](adr.ja.md#adr-006)、[ADR-011](adr.ja.md#adr-011)
 
 ### Acceptance Criteria
 
-1. **Given**current machineのPixiEden stateがある
-   **When**`pixied uninstall`を実行する
-   **Then**state、path、owner、hashを検証してから管理対象を整理する。
-2. **Given**共有resourceを他のmachine stateが参照している
-   **When**current machineをuninstallする
-   **Then**共有resourceを保持する。
-3. **Given**利用者が作成した既存のPixi環境、共有resource、local home本体がある
-   **When**uninstallを実行する
-   **Then**それらを削除しない。
-4. **Given**uninstallが中断または一部完了している
-   **When**uninstallを再実行する
-   **Then**管理対象外へ範囲を広げず、残ったstateと所有情報に基づいて処理を続行できる。
-5. **Given**NFSのvalidなpeer stateが残っている
-   **When**current machineをuninstallする
-   **Then**stable dispatcher、shared`current`、Release storeを保持し、current machineのlocal payload、Pixi home、stateだけを整理する。
-6. **Given**最後のvalidなNFS machine stateをuninstallする
-   **When**shared distributionを整理する
-   **Then**publish lock、owner、canonical path、manifest、live leaseを検証し、未管理または所有外のentryを削除せずに停止する。
+1. **Given** 改変済みartifact、live lease、unknown lease、PID再利用疑いlease、またはアクティブruntimeがある
+   **When** `pixi-eden uninstall --yes`を実行する
+   **Then** 削除を拒否し、対象ファイルを変更しない。verified stale leaseのみ`--force-stale-lease LEASE_ID`と確認（非対話時は`--yes`併用）で単一復旧できる。
+2. **Given** NFSにvalidなpeerホストが残っている
+   **When** 1台目で`pixi-eden uninstall --yes`を実行する
+   **Then** 自ホストのlocal payloadと`machines/<host>`だけを削除し、共有launcher・リリース・peerの稼働を保持する。
+3. **Given** 最後のvalidなNFSホストである
+   **When** `pixi-eden uninstall --yes`を実行する
+   **Then** local payload、共有launcher、および検証済み`pixi-eden-nfs`をすべて安全に整理する。
 
 ## US-108
 
-### プロジェクトPixi環境を生成する
+### プロジェクト連携ファイルを生成する
 
 ### User Story
 
-開発者として、PixiEdenの専用runtimeを土台に、プロジェクトへ移動したときだけプロジェクトのPixi環境を有効化したい。また、同じ環境をDevContainerやDockerでも利用したい。
+開発者として、Pixiプロジェクトの`direnv`、DevContainer、Dockerfileを安全に生成し、ホストPixiを汚さずに再現したい。
 
 **関連UC**: [UC-08](use-cases.ja.md#uc-08)
 
@@ -196,75 +172,63 @@ NFSホームを使う開発者として、必要なshell設定だけをmachine-l
 
 ### Acceptance Criteria
 
-1. **Given**PixiEdenの専用グローバル環境とPixiプロジェクトがある
-   **When**`pixied generate direnv`をプロジェクトrootで実行する
-   **Then**既存ファイルを無断で上書きせず、専用Pixi runtimeからshell hookを取得してプロジェクトPixi環境を有効化する`.envrc`を生成できる。`pixied`がPATHにある場合は`pixied generate direnv --print-envrc`を使い、ない場合は生成時のCLI絶対pathを使う。hookの評価でNFS同期やsession起動は行わない。
-2. **Given**生成済み`.envrc`がある
-   **When**利用者がプロジェクトディレクトリへ移動する
-   **Then**プロジェクトのPixi環境が有効になり、プロジェクト外では有効にならない。
-3. **Given**Pixiプロジェクトがある
-   **When**`pixied generate devcontainer`または`pixied generate dockerfile`を実行する
-   **Then**プロジェクト定義から再現可能なコンテナ定義を生成できる。`generate devcontainer`は`pixi.toml`または`pyproject.toml`のいずれでも動作し、`generate dockerfile`は`pixi.toml`を必須とする（pyproject.tomlのみは非対応）。
-4. **Given**対象の生成ファイルが既に存在する
-   **When**`pixied generate`を実行する
-   **Then**`generate devcontainer`/`generate dockerfile`は既定で上書きせずエラーで終了し、`--force`で上書き(直前のファイルを`<name>.bak`へ1世代backup)する。`generate direnv`は既存`.envrc`へ重複なくブロックを挿入するため、`--force`を指定しても無視して同じ結果になる。
-5. **Given**生成されたコンテナ定義を利用する
-   **When**DevContainerまたはDockerでプロジェクトを起動する
-   **Then**グローバルPixiの前提とプロジェクトPixiの依存関係が分離され、ホストのPixi環境を変更しない。DevContainerでは`compose.yaml`で定義した`app`サービスを使い、`postCreateCommand.sh`が`pixi.toml`を優先してmanifestを解決し、プロジェクト環境のinstallと`~/.bashrc`へのshell hook追加を行い、`.pixi`がuserごとのnamed volumeにisolationされるためhostの`.pixi`を変更しない。各ユーザーローカルのマウント追加やコンテナ調整は`compose.override.yaml`(生成時は設定例をコメントアウトして提供)で行い、`.env`と`compose.override.yaml`は生成される`.gitignore`でバージョン管理外とする。プロジェクト固有の追加処理は任意の`postCreateCommand.local.sh`で実行でき、生成をやり直しても残される。
+1. **Given** `pixi.toml`または`pyproject.toml`がある
+   **When** `pixi-eden generate direnv`を実行する
+   **Then** native `layout pixi`と`watch_file`を含む`.envrc`を生成し、`pixi.lock`欠落時は`pixi lock`と手動`direnv allow`手順をstderrへ案内する。未管理既存`.envrc`は変更せず拒否し、`--force`は終了コード2とする。
+2. **Given** `generate dockerfile`または`generate devcontainer`を実行する
+   **When** 既存ファイルが変更されている
+   **Then** `--force`なしではエラー停止し、`--force`で一世代`.bak`を作成し、既存`.bak`がある場合は上書きせず停止する。複数ファイル生成の途中失敗時は全ファイルをrollbackする。
+3. **Given** 生成されたDockerfileまたはDevContainerがある
+   **When** 実Dockerでビルド・実行する
+   **Then** プロジェクトタスクが実行でき、生成スクリプトは`bash -n`、`shellcheck`、`shfmt`を通過する。
 
 ## US-109
 
-### アクティブruntime内から設定を変えずに管理する
+### Pixi Globalコマンドを公開・解除する
 
 ### User Story
 
-運用者として、専用環境を有効化したruntime shellの中から再インストールやアンインストールを実行するとき、検証済みstateに記録されたidentityをそのまま引き継ぎ、誤って別machineや別homeの設定を当てがわれる事故を避けたい。
+開発者として、専用Pixi Globalに導入したコマンドやDocker CLIプラグインを安全に公開し、不要時に未変更分だけを解除したい。
 
-**関連UC**: [UC-07](use-cases.ja.md#uc-07)、[UC-09](use-cases.ja.md#uc-09)、[UC-10](use-cases.ja.md#uc-10)
+**関連UC**: [UC-09](use-cases.ja.md#uc-09)
 
-**関連ADR**: [ADR-009](adr.ja.md#adr-009)
+**関連ADR**: [ADR-006](adr.ja.md#adr-006)
 
 ### Acceptance Criteria
 
-1. **Given**検証済みstate fileをsourceしたアクティブruntime shellがある
-   **When**その中から`pixied install`または`pixied uninstall`を実行する
-   **Then**`$HOME`、`PIXIED_STATE_FILE`、`PIXIED_MACHINE_STATE_DIR`からidentityを再計算せず、検証済みstate fileをsource of truthとして扱う。
-2. **Given**`PIXIED_RUNTIME_HOOK_ACTIVE`だけ、または`PIXIED_RUNTIME_STATE_FILE`だけが設定されたshellがある
-   **When**その中から管理操作を実行する
-   **Then**アクティブruntimeとして検出せず、state fileをsource of truthとは扱わない。
-3. **Given**アクティブruntime shellがある
-   **When**`--home-mode`、`--local-home`、`--machine-id`、`--pixi-home`のいずれかを指定する
-   **Then**`active runtime rejects identity-changing option: --<option> '<指定値>' (verified state uses '<検証済み値>')`を出力して却下する。
-4. **Given**アクティブruntime shellでinstall/uninstallを実行した
-   **When**stateが更新されたあと`exit`でruntime shellを抜け、新しいshellを開始する
-   **Then**現在のruntime shellが保持していた環境は変えず、新しいshellを開始したruntimeにのみ新しい設定が反映される。
+1. **Given** 検証済みPixi Globalコマンドがある
+   **When** `pixi-eden expose`を実行する
+   **Then** 既存ファイルを上書きせずsymlinkと所有権レコードを作成する。Docker CLIプラグインでは`docker-cli-plugin-metadata`の`Version`とversion応答をPixiパッケージversionへ整合させる。
+2. **Given** NFS modeである
+   **When** account home配下、symlink経由のaccount home、または共有`DOCKER_CONFIG`（NFS上）へ`expose`しようとする
+   **Then** 既存ファイルを変更せず拒否し、当該ホストの`local_home`配下を使うよう案内する。
+3. **Given** `pixi-eden unexpose`を実行する
+   **When** symlink先・target hash・所有権レコードが未変更である
+   **Then** exposureとレコードだけを削除し、Pixiパッケージは保持する。改変済みや未管理ファイルは残す。
 
 ## US-110
 
-### NFS共有Releaseをpublishしてhost-local payloadを更新する
+### 状態診断とNFS共有リリース管理を行う
 
 ### User Story
 
-NFS共有ホームを使う開発者として、一台で検証した公開Releaseを共有し、各hostのlocal runtimeをnetwork downloadなしで同じversionへ更新したい。
+NFS共有ホームを使う開発者として、2台目以降が共有リリースを再利用してlocal payloadを作り、drift把握と安全な`prune`を行いたい。
 
-**関連UC**: [UC-06](use-cases.ja.md#uc-06)、[UC-11](use-cases.ja.md#uc-11)
+**関連UC**: [UC-10](use-cases.ja.md#uc-10)
 
-**関連ADR**: [ADR-010](adr.ja.md#adr-010)、[ADR-012](adr.ja.md#adr-012)
+**関連ADR**: [ADR-008](adr.ja.md#adr-008)、[ADR-010](adr.ja.md#adr-010)、[ADR-012](adr.ja.md#adr-012)
 
 ### Acceptance Criteria
 
-1. **Given**公開Release archiveとそのchecksumがある
-   **When**一台でNFS installを実行する
-   **Then**archive、allowlist、manifestを検証してimmutableなversioned Releaseをpublishし、`current`をatomicに選択して実行hostのlocal payloadも更新する。
-2. **Given**shared`current`が選択済みで別hostのlocal homeが準備済みである
-   **When**別hostで`pixied install`を実行する
-   **Then**network downloadなしでshared`current`を検証してlocal payloadへdeployし、stateへpayload versionとmanifest hashを記録する。
-3. **Given**shared Releaseとcurrent machineのlocal payloadが異なる
-   **When**`pixied version`、`pixied shell`、`pixied run`を実行する
-   **Then**shared/localの状態を表示または警告し、local payloadを実行する。runtime commandは自動installしない。
-4. **Given**複数versionのshared Releaseがあり、live leaseを持つReleaseがある
-   **When**`pixied prune --keep 0 --yes`を実行する
-   **Then**`current`とlive leaseのReleaseを保持し、manifestとownerを再検証した他のReleaseだけをquarantine経由で整理する。
-5. **Given**package scriptでRelease archiveを作成する
-   **When**remote installerがarchiveを展開する
-   **Then**`install-local.sh`、`bin/pixied`、全`lib/*.sh`、README、docs、release manifestを含み、checksumとmanifest検証後にだけinstallを開始する。
+1. **Given** ホストAがNFS共有リリースをpublish済みである
+   **When** ホストBが異なる`local_home`で共有launcherから`install`を実行する
+   **Then** 検証済みimmutableリリースを再利用してlocal payloadを構築し、stable dispatcherを壊さない。
+2. **Given** shared `current`が新しいversionへ更新されている
+   **When** 未更新ホストで`version`、`status`、`run`を実行する
+   **Then** shared/localの不一致を表示・警告し、自動更新せず検証済みlocal payloadで稼働を続ける。
+3. **Given** 別ホストが旧リリースでlive leaseを保持している
+   **When** `pixi-eden prune --keep 0 --yes`を実行する
+   **Then** peerのlocal pathを自ホストでstatせずにpeer stateを検証し、live lease使用中のリリースを保護する。lease解放後はquarantine経由で削除する。
+4. **Given** クロスホストlock競合またはNFS通信断が発生している
+   **When** `prune`や`uninstall`を実行する
+   **Then** fail-closedで停止し、共有・ローカル資源を誤削除しない。

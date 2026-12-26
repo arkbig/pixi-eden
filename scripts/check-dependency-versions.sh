@@ -7,7 +7,7 @@ set -Eeuo pipefail
 # @stdout The latest release tag.
 # @exitcode 0 When GitHub reports a release.
 # @exitcode 1 When the query fails.
-rust_version_latest() {
+dep_version_latest() {
     gh release view --repo "$1" --json tagName --jq .tagName
 }
 
@@ -18,12 +18,12 @@ rust_version_latest() {
 # @stdout The comparison record.
 # @exitcode 0 When the latest release is available.
 # @exitcode 1 When the query fails.
-rust_version_report() {
+dep_version_report() {
     local tool=$1 pinned=$2 repository=$3 latest
-    latest=$(rust_version_latest "$repository")
+    latest=$(dep_version_latest "$repository")
     printf '%-8s pinned=%-10s latest=%s\n' "$tool" "$pinned" "$latest"
 }
 
-rust_version_report Pixi 0.87.0 prefix-dev/pixi
-rust_version_report direnv 2.38.2 direnv/direnv
-rust_version_report chezmoi 2.75.0 twpayne/chezmoi
+dep_version_report Pixi 0.87.0 prefix-dev/pixi
+dep_version_report direnv 2.38.2 direnv/direnv
+dep_version_report chezmoi 2.75.0 twpayne/chezmoi

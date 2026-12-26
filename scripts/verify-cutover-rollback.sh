@@ -5,7 +5,7 @@ umask 022
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 readonly ROOT
-WORK_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pixied-cutover-rollback.XXXXXX")
+WORK_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pixi-eden-cutover-rollback.XXXXXX")
 readonly WORK_ROOT
 
 # @description Clean up temporary workspaces created by cutover and rollback verification.
@@ -24,20 +24,19 @@ cutover_fail() {
     exit 1
 }
 
-# Build fresh release artifacts if not already built for this run.
-bash "$ROOT/scripts/package-rust-release.sh" >/dev/null
-readonly DIST="$ROOT/dist/rust"
+bash "$ROOT/scripts/package-release.sh" >/dev/null
+readonly DIST="$ROOT/dist"
 
-# --- Part A: Clean fresh install via install-rust.sh ---
+# Part A: Clean fresh install via install.sh
 clean_home="$WORK_ROOT/clean-home"
 mkdir -p "$clean_home"
 env -i \
     HOME="$clean_home" \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    PIXIED_RUST_RELEASE_BASE="file://$DIST" \
-    bash "$ROOT/install-rust.sh"
+    PIXI_EDEN_RELEASE_BASE="file://$DIST" \
+    bash "$ROOT/install.sh"
 if [ ! -x "$clean_home/.local/bin/pixi-eden" ] || [ ! -x "$clean_home/.local/bin/home-out" ]; then
-    cutover_fail "install-rust.sh did not promote both binaries into clean home"
+    cutover_fail "install.sh did not promote both binaries into clean home"
 fi
 
 env -i \
@@ -60,15 +59,17 @@ env -i \
     cutover_fail "clean home uninstall left state.json behind"
 printf '[cutover-rollback] PASS Part A: clean home fresh install & uninstall\n'
 
-# --- Part B: Old Bash installation cutover without modifying Bash resources ---
+# Part B: Legacy Bash installation fixture cutover without modifying legacy resources
 cut_home="$WORK_ROOT/cutover-home"
 mkdir -p \
     "$cut_home/.local/bin" \
     "$cut_home/.local/share/pixied" \
     "$cut_home/.config/pixied" \
     "$cut_home/.local/state/pixied/release-store"
-cp "$ROOT/bin/pixied" "$cut_home/.local/bin/pixied"
-cp -r "$ROOT/lib" "$cut_home/.local/lib"
+cat >"$cut_home/.local/bin/pixied" <<'EOF'
+#!/usr/bin/env bash
+printf 'pixied 0.9.0-legacy\n'
+EOF
 chmod 0755 "$cut_home/.local/bin/pixied"
 printf 'legacy-data\n' >"$cut_home/.local/share/pixied/marker"
 printf 'legacy-config\n' >"$cut_home/.config/pixied/runtime-hook.bash"
@@ -95,8 +96,8 @@ sha256sum \
 env -i \
     HOME="$cut_home" \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    PIXIED_RUST_RELEASE_BASE="file://$DIST" \
-    bash "$ROOT/install-rust.sh"
+    PIXI_EDEN_RELEASE_BASE="file://$DIST" \
+    bash "$ROOT/install.sh"
 
 env -i \
     HOME="$cut_home" \
@@ -107,11 +108,9 @@ grep -q "old Bash installation detected" "$WORK_ROOT/cutover-install.err" ||
 grep -q "old Bash launcher remains" "$WORK_ROOT/cutover-install.err" ||
     cutover_fail "expected old Bash launcher warning on stderr"
 
-# Verify installer did not modify ANY old Bash resource or .bashrc
 sha256sum -c "$WORK_ROOT/old-bash.sha256" >/dev/null ||
-    cutover_fail "Rust install modified an old Bash resource or .bashrc"
+    cutover_fail "Rust install modified a legacy Bash resource or .bashrc"
 
-# User performs documented cutover in .bashrc and verifies Rust runtime
 cat >"$cut_home/.bashrc" <<'EOF'
 # cutover to Rust PixiEden
 if [ -x "$HOME/.local/bin/pixi-eden" ]; then
@@ -126,9 +125,9 @@ env -i \
     HOME="$cut_home" \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     bash -c "$bash_hook; pixi --version" | grep -q "pixi 0.87.0"
-printf '[cutover-rollback] PASS Part B: old Bash cutover preserves all legacy resources\n'
+printf '[cutover-rollback] PASS Part B: legacy Bash cutover preserves all legacy resources\n'
 
-# --- Part C: Rollback to old Bash installation ---
+# Part C: Rollback to legacy Bash installation
 cp "$WORK_ROOT/bashrc.before-cutover" "$cut_home/.bashrc"
 env -i \
     HOME="$cut_home" \
@@ -139,14 +138,11 @@ env -i \
 [ ! -e "$cut_home/.local/state/pixi-eden" ] ||
     cutover_fail "Rust uninstall did not clean pixi-eden state root"
 
-# All old Bash resources and restored .bashrc must match original hashes identically
 sha256sum -c "$WORK_ROOT/old-bash.sha256" >/dev/null ||
-    cutover_fail "rollback verification failed: old Bash resources changed"
+    cutover_fail "rollback verification failed: legacy Bash resources changed"
 
-# Old Bash CLI remains executable and functional
 env -i \
     HOME="$cut_home" \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    PIXIED_WSL=0 \
     "$cut_home/.local/bin/pixied" version | grep -q "pixied"
-printf '[cutover-rollback] PASS Part C: rollback restores Bash hook and preserves Bash state\n'
+printf '[cutover-rollback] PASS Part C: rollback restores legacy hook and preserves legacy state\n'

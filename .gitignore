@@ -1,5 +1,6 @@
 # output artifacts
 /dist/
+/target/
 
 # temporary files
 /tmp/

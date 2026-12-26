@@ -1,14 +1,25 @@
 use crate::Shell;
+use eden_core::atomic::remove_verified_regular;
 use eden_core::lease::{LeaseKind, LeaseRegistry};
-use eden_core::safe_fs::ensure_owned_directory;
-use eden_core::state::{State, load};
+use eden_core::safe_fs::{ensure_owned_directory, validate_owned_regular_file};
+use eden_core::state::{State, load, sha256_file};
 use eden_core::{AppError, AppResult, ErrorKind, child_exit_code};
+use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HomeOutApplyResult {
+    result_version: u32,
+    outcome: String,
+    exit_code: i32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeEnvironment {
@@ -116,8 +127,21 @@ fn prepare_nfs_home(state: &State) -> AppResult {
             );
         }
     }
+    let result_dir = ensure_owned_directory(&state.data_dir.join("tmp")).map_err(AppError::from)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let result_file = result_dir.join(format!(
+        "home-out-apply-{}-{stamp}.json",
+        std::process::id()
+    ));
     let output = Command::new(&home_out)
         .arg("apply")
+        .arg("--local-home")
+        .arg(&state.local_home)
+        .arg("--result-file")
+        .arg(&result_file)
         .env("HOME", &state.local_home)
         .output()
         .map_err(|error| {
@@ -132,19 +156,69 @@ fn prepare_nfs_home(state: &State) -> AppResult {
     if !output.stderr.is_empty() {
         eprint!("{}", String::from_utf8_lossy(&output.stderr));
     }
-    if output.status.success() {
-        Ok(())
-    } else if String::from_utf8_lossy(&output.stderr)
-        .to_ascii_lowercase()
-        .contains("conflict")
-    {
-        eprintln!(
-            "[pixi-eden] WARN home-out apply conflict; continuing with last successfully applied dotfiles"
-        );
-        Ok(())
-    } else {
-        Err(AppError::external("home-out apply", output.status))
+    let recorded = read_and_cleanup_home_out_result(&result_file)?;
+    match recorded.as_ref().map(|record| record.outcome.as_str()) {
+        Some("applied") if output.status.success() => Ok(()),
+        Some("conflict") => {
+            eprintln!(
+                "[pixi-eden] WARN home-out apply conflict; continuing with last successfully applied dotfiles"
+            );
+            Ok(())
+        }
+        Some("safety-failure") => Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "home-out apply failed local home safety check (exit {})",
+                recorded.map_or(child_exit_code(output.status), |record| record.exit_code)
+            ),
+        )),
+        Some("external-failure") => Err(AppError::external("home-out apply", output.status)),
+        Some(other) => Err(AppError::new(
+            ErrorKind::External,
+            format!("home-out apply reported an unknown outcome: {other}"),
+        )),
+        None => {
+            if output.status.success() {
+                Err(AppError::new(
+                    ErrorKind::External,
+                    "home-out apply did not write its structured result file",
+                ))
+            } else {
+                Err(AppError::external("home-out apply", output.status))
+            }
+        }
     }
+}
+
+fn read_and_cleanup_home_out_result(path: &Path) -> AppResult<Option<HomeOutApplyResult>> {
+    if !path.exists() && std::fs::symlink_metadata(path).is_err() {
+        return Ok(None);
+    }
+    validate_owned_regular_file(path).map_err(AppError::from)?;
+    let hash = sha256_file(path).map_err(AppError::from)?;
+    let serialized = std::fs::read(path).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not read home-out result {}: {error}", path.display()),
+        )
+    })?;
+    remove_verified_regular(path, &hash).map_err(AppError::from)?;
+    let parsed: HomeOutApplyResult = serde_json::from_slice(&serialized).map_err(|error| {
+        AppError::new(
+            ErrorKind::External,
+            format!("invalid home-out apply result: {error}"),
+        )
+    })?;
+    if parsed.result_version != 1 {
+        return Err(AppError::new(
+            ErrorKind::External,
+            format!(
+                "unsupported home-out apply result version: {}",
+                parsed.result_version
+            ),
+        ));
+    }
+    Ok(Some(parsed))
 }
 
 fn shell_preflight(has_tty: bool, active_runtime: bool) -> AppResult {
@@ -310,6 +384,12 @@ fn explicit_state_location(state_file: PathBuf) -> AppResult<(PathBuf, PathBuf, 
 
 pub fn try_dispatch_local_payload() -> Option<i32> {
     if env::var_os("PIXI_EDEN_PAYLOAD_DISPATCH").is_some() {
+        return None;
+    }
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|argument| argument == OsStr::new("install"))
+    {
         return None;
     }
     let state = state_from_environment().ok()?;
@@ -769,10 +849,15 @@ find "$(dirname "$PIXI_EDEN_STATE_FILE")/leases" \
         assert!(missing.to_string().contains("home-out is required"));
 
         let script = r#"
-if [ "$1" = apply ]; then
-  printf 'conflict while applying\n' >&2
-  exit 1
-fi
+result_file=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --result-file) result_file=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '{"result_version":1,"outcome":"conflict","exit_code":1}\n' > "$result_file"
+exit 1
 "#;
         std::fs::write(
             launcher_dir.join("home-out"),
@@ -787,6 +872,24 @@ fi
             permissions.set_mode(0o755);
             std::fs::set_permissions(launcher_dir.join("home-out"), permissions).unwrap();
         }
+        prepare_nfs_home(&state).unwrap();
+
+        let applied_script = r#"
+result_file=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --result-file) result_file=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '{"result_version":1,"outcome":"applied","exit_code":0}\n' > "$result_file"
+exit 0
+"#;
+        std::fs::write(
+            launcher_dir.join("home-out"),
+            format!("#!/usr/bin/env bash\nset -eu\n{applied_script}\n"),
+        )
+        .unwrap();
         prepare_nfs_home(&state).unwrap();
 
         std::fs::write(

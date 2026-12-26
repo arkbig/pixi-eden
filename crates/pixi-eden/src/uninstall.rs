@@ -196,7 +196,7 @@ fn manifest_from_state(state: &State) -> AppResult<UninstallManifest> {
     };
     let peer_count = shared_release_root
         .as_deref()
-        .map(|root| valid_peer_count(root, &state.machine_id))
+        .map(|root| valid_peer_count(root, &state.machine_id, &state.account_home))
         .transpose()?
         .unwrap_or(0);
     let last_nfs_host = shared_release_root.is_some() && peer_count == 0;
@@ -226,7 +226,11 @@ fn manifest_from_state(state: &State) -> AppResult<UninstallManifest> {
     })
 }
 
-fn valid_peer_count(shared_root: &Path, current_machine: &str) -> AppResult<usize> {
+fn valid_peer_count(
+    shared_root: &Path,
+    current_machine: &str,
+    account_home: &Path,
+) -> AppResult<usize> {
     let machines = shared_root.join("machines");
     if !machines.exists() {
         return Err(AppError::new(
@@ -247,7 +251,8 @@ fn valid_peer_count(shared_root: &Path, current_machine: &str) -> AppResult<usiz
                 format!("could not read NFS peer entry: {error}"),
             )
         })?;
-        if entry.file_name().to_string_lossy() == current_machine {
+        let peer_machine = entry.file_name().to_string_lossy().into_owned();
+        if peer_machine == current_machine {
             continue;
         }
         let state_file = entry.path().join("state.json");
@@ -257,13 +262,9 @@ fn valid_peer_count(shared_root: &Path, current_machine: &str) -> AppResult<usiz
                 format!("unknown NFS peer state entry: {}", entry.path().display()),
             ));
         }
-        let peer = eden_core::state::load(&state_file, &entry.path()).map_err(AppError::from)?;
-        if peer.home_mode != eden_core::state::HomeMode::Nfs {
-            return Err(AppError::new(
-                ErrorKind::User,
-                format!("peer state is not NFS mode: {}", entry.path().display()),
-            ));
-        }
+        let _peer =
+            eden_core::state::load_peer(&state_file, &entry.path(), account_home, &peer_machine)
+                .map_err(AppError::from)?;
         peers += 1;
     }
     Ok(peers)

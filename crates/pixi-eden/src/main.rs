@@ -244,6 +244,7 @@ fn run() -> AppResult {
             }
             let removed = nfs::prune(
                 &state.account_home.join(".local/state/pixi-eden-nfs"),
+                &state.account_home,
                 args.keep,
             )?;
             println!("Quarantined {} NFS release(s)", removed.len());

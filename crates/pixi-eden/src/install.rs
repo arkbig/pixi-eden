@@ -365,10 +365,65 @@ fn install_with_locked(
             "reinstall mode requires an existing Rust installation",
         ));
     }
-    let launcher_shared_verified = request.home_mode == StateHomeMode::Nfs
-        && paths.launcher_path.exists()
-        && eden_core::state::sha256_file(&paths.launcher_path).map_err(AppError::from)?
-            == sha256_bytes(cli);
+    let shared_release = if request.home_mode == StateHomeMode::Nfs {
+        let shared_root = paths
+            .shared_release_root
+            .as_deref()
+            .expect("NFS paths contain a shared release root");
+        Some(resolve_nfs_shared_release(
+            shared_root,
+            env!("CARGO_PKG_VERSION"),
+            cli,
+        )?)
+    } else {
+        None
+    };
+    let (payload_cli, payload_version) = match &shared_release {
+        Some(release) => {
+            let release_binary = release.release_dir.join("pixi-eden");
+            let bytes = fs::read(&release_binary).map_err(|error| {
+                AppError::new(
+                    ErrorKind::System,
+                    format!(
+                        "could not read verified shared release {}: {error}",
+                        release_binary.display()
+                    ),
+                )
+            })?;
+            (bytes, release.current_version.clone())
+        }
+        None => (cli.to_vec(), env!("CARGO_PKG_VERSION").to_owned()),
+    };
+    let launcher_shared_verified =
+        if request.home_mode == StateHomeMode::Nfs && paths.launcher_path.exists() {
+            let launcher_hash =
+                eden_core::state::sha256_file(&paths.launcher_path).map_err(AppError::from)?;
+            let shared_root = paths
+                .shared_release_root
+                .as_deref()
+                .expect("NFS paths contain a shared release root");
+            launcher_hash == sha256_bytes(cli)
+                || launcher_hash == sha256_bytes(&payload_cli)
+                || existing
+                    .as_ref()
+                    .is_some_and(|state| state.launcher.sha256 == launcher_hash)
+                || nfs::known_release_has_binary(shared_root, &launcher_hash)?
+        } else {
+            false
+        };
+    let launcher_bytes = if launcher_shared_verified {
+        fs::read(&paths.launcher_path).map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!(
+                    "could not read verified shared launcher {}: {error}",
+                    paths.launcher_path.display()
+                ),
+            )
+        })?
+    } else {
+        payload_cli.clone()
+    };
     for path in [
         &paths.binary_path,
         &paths.launcher_path,
@@ -395,18 +450,6 @@ fn install_with_locked(
     let pixi = extract_pixi(&pixi_archive)?;
     let direnv = downloader.fetch(spec.direnv_url)?;
     verify_sha256("direnv binary", &direnv, &spec.direnv_sha256)?;
-    let shared_release = if request.home_mode == StateHomeMode::Nfs {
-        Some(nfs::publish_under_operation_lock(
-            paths
-                .shared_release_root
-                .as_deref()
-                .expect("NFS paths contain a shared release root"),
-            env!("CARGO_PKG_VERSION"),
-            cli,
-        )?)
-    } else {
-        None
-    };
 
     ensure_owned_directory(&paths.data_dir).map_err(AppError::from)?;
     ensure_owned_directory(&paths.config_dir).map_err(AppError::from)?;
@@ -442,8 +485,8 @@ fn install_with_locked(
         config_dir: paths.config_dir.clone(),
         state_dir: paths.state_dir.clone(),
         pixi_home: paths.pixi_home.clone(),
-        binary: artifact(&paths.binary_path, cli),
-        launcher: artifact(&paths.launcher_path, cli),
+        binary: artifact(&paths.binary_path, &payload_cli),
+        launcher: artifact(&paths.launcher_path, &launcher_bytes),
         runtime_artifact: artifact(&paths.runtime_path, &runtime_bytes),
         pixi: artifact(&paths.pixi_path, &pixi),
         direnv: artifact(&paths.direnv_path, &direnv),
@@ -452,7 +495,7 @@ fn install_with_locked(
             shared_release_version: shared_release
                 .as_ref()
                 .map(|release| release.current_version.clone()),
-            local_payload_version: env!("CARGO_PKG_VERSION").to_owned(),
+            local_payload_version: payload_version,
         }),
         managed_roots: vec![
             paths.data_dir.clone(),
@@ -469,9 +512,13 @@ fn install_with_locked(
         )
     })?;
     let mut writes = Vec::with_capacity(6);
-    writes.push(AtomicWrite::new(&paths.binary_path, cli, 0o755));
+    writes.push(AtomicWrite::new(&paths.binary_path, &payload_cli, 0o755));
     if !launcher_shared_verified {
-        writes.push(AtomicWrite::new(&paths.launcher_path, cli, 0o755));
+        writes.push(AtomicWrite::new(
+            &paths.launcher_path,
+            &launcher_bytes,
+            0o755,
+        ));
     }
     writes.push(AtomicWrite::new(&paths.runtime_path, &runtime_bytes, 0o600));
     writes.push(AtomicWrite::new(&paths.pixi_path, &pixi, 0o755));
@@ -483,7 +530,7 @@ fn install_with_locked(
         InstallTransactionPayload {
             state: &state_bytes,
             runtime: &runtime_bytes,
-            cli,
+            cli: &payload_cli,
             pixi: &pixi,
             direnv: &direnv,
             include_launcher: !launcher_shared_verified,
@@ -579,6 +626,38 @@ pub(crate) fn acquire_installer_lock(path: &Path) -> AppResult<ShortLock> {
             ShortLock::acquire(path, LockKind::State, "installer").map_err(AppError::from)
         }
         Err(error) => Err(AppError::from(error)),
+    }
+}
+
+fn resolve_nfs_shared_release(
+    shared_root: &Path,
+    cli_version: &str,
+    cli: &[u8],
+) -> AppResult<nfs::SharedRelease> {
+    let current_path = shared_root.join("current.json");
+    if current_path.exists() || fs::symlink_metadata(&current_path).is_ok() {
+        let current = nfs::read_current(shared_root)?;
+        if compare_semver(cli_version, &current.current_version) == std::cmp::Ordering::Less {
+            return Ok(current);
+        }
+    }
+    nfs::publish_under_operation_lock(shared_root, cli_version, cli)
+}
+
+fn compare_semver(left: &str, right: &str) -> std::cmp::Ordering {
+    let parse = |value: &str| -> Option<(u64, u64, u64)> {
+        let mut parts = value.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        let patch = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((major, minor, patch))
+    };
+    match (parse(left), parse(right)) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        _ => left.cmp(right),
     }
 }
 

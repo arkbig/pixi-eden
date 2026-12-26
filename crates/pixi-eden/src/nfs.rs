@@ -195,13 +195,13 @@ pub fn read_current(shared_root: &Path) -> AppResult<SharedRelease> {
     Ok(selected)
 }
 
-pub fn prune(shared_root: &Path, keep: usize) -> AppResult<Vec<PathBuf>> {
+pub fn prune(shared_root: &Path, account_home: &Path, keep: usize) -> AppResult<Vec<PathBuf>> {
     let operation_lock = acquire_operation_lock(shared_root)?;
     let result = (|| {
         let release_store = shared_root.join("releases");
         let current = read_current(shared_root)?;
         let publish_lock = acquire_publish_lock(&shared_root.join(".publish.lock"))?;
-        let result = prune_locked(shared_root, &release_store, &current, keep);
+        let result = prune_locked(shared_root, account_home, &release_store, &current, keep);
         match (result, publish_lock.release()) {
             (Ok(result), Ok(())) => Ok(result),
             (Err(original), Ok(())) => Err(original),
@@ -227,6 +227,36 @@ pub fn prune(shared_root: &Path, keep: usize) -> AppResult<Vec<PathBuf>> {
             format!("{original}; NFS operation lock release also failed: {release}"),
         )),
     }
+}
+
+pub fn known_release_has_binary(shared_root: &Path, expected_sha256: &str) -> AppResult<bool> {
+    let release_store = shared_root.join("releases");
+    if !release_store.exists() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(&release_store).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not inspect NFS release store: {error}"),
+        )
+    })? {
+        let entry = entry.map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!("could not read NFS release entry: {error}"),
+            )
+        })?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let binary = entry.path().join("pixi-eden");
+        if validate_release_binary(&entry.path(), &binary).is_ok()
+            && sha256_file(&binary).map_err(AppError::from)? == expected_sha256
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn remove_last_shared(shared_root: &Path) -> AppResult {
@@ -279,14 +309,20 @@ pub fn remove_last_shared(shared_root: &Path) -> AppResult {
             })?;
         }
     }
-    for path in [
-        shared_root.join("current.json"),
-        shared_root.join(".publish.lock"),
-    ] {
-        if path.exists() {
-            let hash = sha256_file(&path).map_err(AppError::from)?;
-            eden_core::atomic::remove_verified_regular(&path, &hash).map_err(AppError::from)?;
-        }
+    let publish_lock = shared_root.join(".publish.lock");
+    if publish_lock.exists() || fs::symlink_metadata(&publish_lock).is_ok() {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "refusing to remove shared NFS root while publish lock exists: {}",
+                publish_lock.display()
+            ),
+        ));
+    }
+    let current_path = shared_root.join("current.json");
+    if current_path.exists() {
+        let hash = sha256_file(&current_path).map_err(AppError::from)?;
+        eden_core::atomic::remove_verified_regular(&current_path, &hash).map_err(AppError::from)?;
     }
     let release_store = shared_root.join("releases");
     if release_store.exists() {
@@ -334,6 +370,7 @@ pub fn remove_last_shared(shared_root: &Path) -> AppResult {
 
 fn prune_locked(
     shared_root: &Path,
+    account_home: &Path,
     release_store: &Path,
     current: &SharedRelease,
     keep: usize,
@@ -345,7 +382,7 @@ fn prune_locked(
             "NFS current release changed during prune",
         ));
     }
-    let live_releases = live_release_versions(shared_root)?;
+    let live_releases = live_release_versions(shared_root, account_home)?;
     let mut entries: Vec<_> = fs::read_dir(release_store)
         .map_err(|error| {
             AppError::new(
@@ -425,7 +462,7 @@ fn prune_locked(
     Ok(removed)
 }
 
-fn live_release_versions(shared_root: &Path) -> AppResult<Vec<String>> {
+fn live_release_versions(shared_root: &Path, account_home: &Path) -> AppResult<Vec<String>> {
     let machines = shared_root.join("machines");
     if !machines.exists() {
         return Ok(Vec::new());
@@ -443,6 +480,7 @@ fn live_release_versions(shared_root: &Path) -> AppResult<Vec<String>> {
                 format!("could not read machine registry entry: {error}"),
             )
         })?;
+        let machine_id = entry.file_name().to_string_lossy().into_owned();
         let state_file = entry.path().join("state.json");
         if !state_file.exists() {
             return Err(AppError::new(
@@ -450,9 +488,11 @@ fn live_release_versions(shared_root: &Path) -> AppResult<Vec<String>> {
                 format!("unknown peer state entry: {}", entry.path().display()),
             ));
         }
-        let state = eden_core::state::load(&state_file, &entry.path()).map_err(AppError::from)?;
+        let state =
+            eden_core::state::load_peer(&state_file, &entry.path(), account_home, &machine_id)
+                .map_err(AppError::from)?;
         let lease_dir = entry.path().join("leases");
-        if lease_dir.exists()
+        let has_active_lease = lease_dir.exists()
             && fs::read_dir(&lease_dir)
                 .map_err(|error| {
                     AppError::new(
@@ -460,15 +500,19 @@ fn live_release_versions(shared_root: &Path) -> AppResult<Vec<String>> {
                         format!("could not inspect peer leases: {error}"),
                     )
                 })?
-                .next()
-                .is_some()
-        {
-            if let Some(release) = state
-                .release
-                .as_ref()
-                .and_then(|release| release.shared_release_version.as_ref())
-            {
-                versions.push(release.clone());
+                .filter_map(Result::ok)
+                .any(|item| {
+                    let name = item.file_name();
+                    let name = name.to_string_lossy();
+                    (name.starts_with("lease-") && name.ends_with(".json"))
+                        || name == ".deleting.json"
+                });
+        if has_active_lease {
+            if let Some(release) = state.release.as_ref() {
+                if let Some(shared_version) = release.shared_release_version.as_ref() {
+                    versions.push(shared_version.clone());
+                }
+                versions.push(release.local_payload_version.clone());
             }
         }
     }
@@ -623,7 +667,7 @@ mod tests {
         let middle = publish(&shared, "0.9.0", b"middle").unwrap();
         let current = publish(&shared, "0.10.0", b"current").unwrap();
 
-        let removed = prune(&shared, 1).unwrap();
+        let removed = prune(&shared, context.home(), 1).unwrap();
 
         assert_eq!(removed.len(), 1);
         assert!(middle.release_dir.exists());
@@ -639,6 +683,67 @@ mod tests {
         publish(&shared, "0.10.0", b"current").unwrap();
         std::fs::create_dir_all(shared.join("machines/unknown")).unwrap();
 
-        assert!(prune(&shared, 0).is_err());
+        assert!(prune(&shared, context.home(), 0).is_err());
+    }
+
+    #[test]
+    fn prune_protects_remote_peer_live_lease_without_touching_peer_local_home() {
+        let context = TestContext::new();
+        let shared = context.root().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let old = publish(&shared, "0.9.0", b"old-binary").unwrap();
+        let current = publish(&shared, "0.10.0", b"current-binary").unwrap();
+        let peer_dir = shared.join("machines/peer-b");
+        std::fs::create_dir_all(peer_dir.join("leases")).unwrap();
+        let peer_local = PathBuf::from("/remote-host-only-local-home");
+        let peer_data = peer_local.join(".local/share/pixi-eden");
+        let peer_config = peer_local.join(".local/config/pixi-eden");
+        let peer_pixi = peer_data.join("pixi");
+        let hash = "b".repeat(64);
+        let mk = |path: PathBuf| eden_core::state::Artifact {
+            path,
+            sha256: hash.clone(),
+            owner_uid: eden_core::safe_fs::current_uid(),
+        };
+        let peer_state = eden_core::state::State {
+            state_version: eden_core::state::STATE_VERSION,
+            machine_id: "peer-b".to_owned(),
+            home_mode: eden_core::state::HomeMode::Nfs,
+            account_home: context.home().to_path_buf(),
+            local_home: peer_local.clone(),
+            data_dir: peer_data.clone(),
+            config_dir: peer_config.clone(),
+            state_dir: peer_dir.clone(),
+            pixi_home: peer_pixi.clone(),
+            binary: mk(peer_data.join("bin/pixi-eden")),
+            launcher: mk(context.home().join(".local/bin/pixi-eden")),
+            runtime_artifact: mk(peer_config.join("runtime.json")),
+            pixi: mk(peer_pixi.join("bin/pixi")),
+            direnv: mk(peer_pixi.join("bin/direnv")),
+            generation: 1,
+            release: Some(eden_core::state::ReleaseMetadata {
+                shared_release_version: Some("0.9.0".to_owned()),
+                local_payload_version: "0.9.0".to_owned(),
+            }),
+            managed_roots: vec![
+                peer_data,
+                peer_config,
+                peer_dir.clone(),
+                peer_pixi,
+                context.home().join(".local/bin"),
+            ],
+        };
+        std::fs::write(
+            peer_dir.join("state.json"),
+            serde_json::to_vec_pretty(&peer_state).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(peer_dir.join("leases/lease-peer-1.json"), b"{}").unwrap();
+
+        let removed = prune(&shared, context.home(), 0).unwrap();
+
+        assert!(removed.is_empty());
+        assert!(old.release_dir.exists());
+        assert!(current.release_dir.exists());
     }
 }

@@ -46,6 +46,9 @@ struct ApplyArgs {
     /// Override the local home recorded during initialization.
     #[arg(long, value_name = "PATH", hide = true)]
     local_home: Option<PathBuf>,
+    /// Atomically record the structured apply result for pixi-eden integration.
+    #[arg(long, value_name = "PATH", hide = true)]
+    result_file: Option<PathBuf>,
     /// Replace files that conflict with managed state.
     #[arg(long)]
     force: bool,
@@ -72,7 +75,12 @@ fn run() -> AppResult {
         Some(Command::Apply(args)) => {
             println!(
                 "{}",
-                home::apply_from_environment(args.local_home.as_deref(), args.force, args.dry_run)?
+                home::apply_from_environment(
+                    args.local_home.as_deref(),
+                    args.result_file.as_deref(),
+                    args.force,
+                    args.dry_run,
+                )?
             );
             Ok(())
         }

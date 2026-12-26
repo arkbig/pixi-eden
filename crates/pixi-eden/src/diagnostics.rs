@@ -30,7 +30,18 @@ fn version_from_state_file(state_file: &Path, state_dir: &Path) -> AppResult<Str
                 .as_ref()
                 .map(|release| release.local_payload_version.as_str())
                 .unwrap_or("legacy");
-            Ok(format!("{cli}\nlocal payload: {payload}"))
+            if state.home_mode == eden_core::state::HomeMode::Nfs {
+                let shared_root = state.account_home.join(".local/state/pixi-eden-nfs");
+                let shared = match crate::nfs::read_current(&shared_root) {
+                    Ok(shared) => shared.current_version,
+                    Err(error) => format!("unavailable ({error})"),
+                };
+                Ok(format!(
+                    "{cli}\nshared release: {shared}\nlocal payload: {payload}"
+                ))
+            } else {
+                Ok(format!("{cli}\nlocal payload: {payload}"))
+            }
         }
         Err(error) => Ok(format!("{cli}\nlocal payload: invalid ({error})")),
     }

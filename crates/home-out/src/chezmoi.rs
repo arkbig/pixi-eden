@@ -17,6 +17,12 @@ pub struct ChezmoiInspection {
     pub changes: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyFailureKind {
+    Conflict,
+    External,
+}
+
 impl Chezmoi {
     pub fn from_path() -> Self {
         Self::new("chezmoi")
@@ -54,8 +60,21 @@ impl Chezmoi {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn apply(&self, state: &InitState, force: bool, dry_run: bool) -> AppResult {
-        self.verify_version()?;
+        self.apply_classified(state, force, dry_run)
+            .map_err(|(_, error)| error)
+    }
+
+    pub fn apply_classified(
+        &self,
+        state: &InitState,
+        force: bool,
+        dry_run: bool,
+    ) -> Result<(), (ApplyFailureKind, AppError)> {
+        if let Err(error) = self.verify_version() {
+            return Err((ApplyFailureKind::External, error));
+        }
         let status = Command::new(&self.program)
             .args(build_apply_arguments(state, force, dry_run))
             .env("HOME", &state.local_home)
@@ -64,16 +83,35 @@ impl Chezmoi {
             .stderr(Stdio::inherit())
             .status()
             .map_err(|error| {
-                AppError::new(
-                    ErrorKind::External,
-                    format!("could not execute chezmoi apply: {error}"),
+                (
+                    ApplyFailureKind::External,
+                    AppError::new(
+                        ErrorKind::External,
+                        format!("could not execute chezmoi apply: {error}"),
+                    ),
                 )
             })?;
         if status.success() {
             Ok(())
         } else {
-            Err(AppError::external("chezmoi apply", status))
+            let error = AppError::external("chezmoi apply", status);
+            let kind =
+                if !force && error.exit_code() == 1 && self.detect_destination_conflict(state) {
+                    ApplyFailureKind::Conflict
+                } else {
+                    ApplyFailureKind::External
+                };
+            Err((kind, error))
         }
+    }
+
+    fn detect_destination_conflict(&self, state: &InitState) -> bool {
+        let Ok(status_output) = self.read_only_command(state, &["status"], "chezmoi status") else {
+            return false;
+        };
+        status_output
+            .lines()
+            .any(|line| line.as_bytes().first().is_some_and(|byte| *byte != b' '))
     }
 
     pub fn inspect(&self, state: &InitState) -> AppResult<ChezmoiInspection> {

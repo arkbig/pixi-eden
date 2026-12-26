@@ -183,11 +183,126 @@ impl State {
         }
         Ok(())
     }
+
+    /// Validate a peer machine's NFS state without touching the peer's host-local filesystem.
+    pub fn validate_peer(
+        &self,
+        expected_state_dir: &Path,
+        expected_account_home: &Path,
+        expected_machine_id: &str,
+    ) -> Result<(), StateError> {
+        if self.state_version != STATE_VERSION {
+            return Err(StateError::UnknownVersion(self.state_version));
+        }
+        if self.generation == 0 {
+            return Err(StateError::Invalid("generation must be positive"));
+        }
+        if !machine_id_is_safe(&self.machine_id) || self.machine_id != expected_machine_id {
+            return Err(StateError::Invalid(
+                "peer machine ID does not match registry entry",
+            ));
+        }
+        if self.home_mode != HomeMode::Nfs {
+            return Err(StateError::Invalid("peer state is not NFS mode"));
+        }
+        validate_owned_directory(expected_state_dir)?;
+        validate_canonical_equal(&self.state_dir, expected_state_dir, "state_dir")?;
+        validate_canonical_equal(&self.account_home, expected_account_home, "account_home")?;
+
+        for path in [
+            &self.local_home,
+            &self.data_dir,
+            &self.config_dir,
+            &self.pixi_home,
+        ] {
+            validate_absolute_path(path)?;
+        }
+        if self.account_home == self.local_home {
+            return Err(StateError::Invalid(
+                "NFS local home must differ from account home",
+            ));
+        }
+        if self.managed_roots.is_empty() {
+            return Err(StateError::Invalid("managed_roots is empty"));
+        }
+        for root in &self.managed_roots {
+            validate_absolute_path(root)?;
+        }
+        for artifact in [
+            &self.binary,
+            &self.launcher,
+            &self.runtime_artifact,
+            &self.pixi,
+            &self.direnv,
+        ] {
+            validate_absolute_path(&artifact.path)?;
+            if !self
+                .managed_roots
+                .iter()
+                .any(|root| artifact.path.starts_with(root))
+            {
+                return Err(StateError::OutsideManagedRoot {
+                    path: artifact.path.clone(),
+                });
+            }
+            if artifact.owner_uid != current_uid() {
+                return Err(StateError::Filesystem(SafeFsError::WrongOwner {
+                    path: artifact.path.clone(),
+                    expected: current_uid(),
+                    actual: artifact.owner_uid,
+                }));
+            }
+            if artifact.sha256.len() != 64
+                || !artifact
+                    .sha256
+                    .bytes()
+                    .all(|character| character.is_ascii_hexdigit())
+            {
+                return Err(StateError::Invalid("artifact SHA-256 is malformed"));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn parse(serialized: &[u8], expected_state_dir: &Path) -> Result<State, StateError> {
     let state: State = serde_json::from_slice(serialized).map_err(StateError::Decode)?;
     state.validate(expected_state_dir)?;
+    Ok(state)
+}
+
+pub fn load_peer(
+    state_file: &Path,
+    expected_state_dir: &Path,
+    expected_account_home: &Path,
+    expected_machine_id: &str,
+) -> Result<State, StateError> {
+    validate_canonical_equal(
+        state_file
+            .parent()
+            .ok_or(StateError::Invalid("state file path has no parent"))?,
+        expected_state_dir,
+        "state parent directory",
+    )?;
+    validate_owned_regular_file(state_file)?;
+    let (parent, file_name) = split_file(state_file)?;
+    let handle = DirectoryHandle::open(parent)?;
+    let mut file: File = handle
+        .open_regular_file(file_name)
+        .map_err(StateError::Filesystem)?;
+    let mut serialized = Vec::new();
+    file.read_to_end(&mut serialized)
+        .map_err(|source| StateError::Io {
+            action: "read",
+            path: state_file.to_path_buf(),
+            source,
+        })?;
+    let state: State = serde_json::from_slice(&serialized).map_err(StateError::Decode)?;
+    state.validate_peer(
+        expected_state_dir,
+        expected_account_home,
+        expected_machine_id,
+    )?;
     Ok(state)
 }
 
@@ -479,5 +594,59 @@ mod tests {
             state.validate(&state.state_dir),
             Err(StateError::OutsideManagedRoot { .. })
         ));
+    }
+
+    #[test]
+    fn loads_peer_nfs_state_whose_local_paths_do_not_exist_locally() {
+        let context = TestContext::new();
+        let account_home = context.home().to_path_buf();
+        let peer_state_dir = context.root().join("shared/machines/peer-host");
+        std::fs::create_dir_all(&peer_state_dir).unwrap();
+        let peer_local = PathBuf::from("/nonexistent-peer-host-local-home");
+        let peer_data = peer_local.join(".local/share/pixi-eden");
+        let peer_config = peer_local.join(".local/config/pixi-eden");
+        let peer_pixi = peer_data.join("pixi");
+        let peer_bin = account_home.join(".local/bin");
+        let hash = "a".repeat(64);
+        let peer_artifact = |path: PathBuf| Artifact {
+            path,
+            sha256: hash.clone(),
+            owner_uid: current_uid(),
+        };
+        let state = State {
+            state_version: STATE_VERSION,
+            machine_id: "peer-host".to_owned(),
+            home_mode: HomeMode::Nfs,
+            account_home: account_home.clone(),
+            local_home: peer_local.clone(),
+            data_dir: peer_data.clone(),
+            config_dir: peer_config.clone(),
+            state_dir: peer_state_dir.clone(),
+            pixi_home: peer_pixi.clone(),
+            binary: peer_artifact(peer_data.join("bin/pixi-eden")),
+            launcher: peer_artifact(peer_bin.join("pixi-eden")),
+            runtime_artifact: peer_artifact(peer_config.join("runtime.json")),
+            pixi: peer_artifact(peer_pixi.join("bin/pixi")),
+            direnv: peer_artifact(peer_pixi.join("bin/direnv")),
+            generation: 1,
+            release: Some(ReleaseMetadata {
+                shared_release_version: Some("0.10.0".to_owned()),
+                local_payload_version: "0.10.0".to_owned(),
+            }),
+            managed_roots: vec![
+                peer_data,
+                peer_config,
+                peer_state_dir.clone(),
+                peer_pixi,
+                peer_bin,
+            ],
+        };
+        let state_file = peer_state_dir.join("state.json");
+        std::fs::write(&state_file, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+
+        let loaded = load_peer(&state_file, &peer_state_dir, &account_home, "peer-host").unwrap();
+        assert_eq!(loaded, state);
+        assert!(load(&state_file, &peer_state_dir).is_err());
+        assert!(load_peer(&state_file, &peer_state_dir, &account_home, "other-host").is_err());
     }
 }

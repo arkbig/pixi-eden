@@ -1,10 +1,10 @@
-use crate::chezmoi::Chezmoi;
+use crate::chezmoi::{ApplyFailureKind, Chezmoi};
 use eden_core::atomic::remove_verified_regular;
 use eden_core::atomic::{AtomicWrite, atomic_write, atomic_write_many};
 use eden_core::lock::{LockKind, ShortLock};
 use eden_core::safe_fs::{
-    DirectoryHandle, ensure_owned_directory, validate_canonical_path, validate_nfs_local_home,
-    validate_owned_directory, validate_owned_regular_file,
+    DirectoryHandle, ensure_owned_directory, validate_absolute_path, validate_canonical_path,
+    validate_nfs_local_home, validate_owned_directory, validate_owned_regular_file,
 };
 use eden_core::{AppError, AppResult, ErrorKind};
 use serde::{Deserialize, Serialize};
@@ -164,30 +164,74 @@ pub fn init(account_home: &Path, xdg_data_home: &Path, local_home: &Path) -> App
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplyResultRecord {
+    result_version: u32,
+    outcome: String,
+    exit_code: i32,
+}
+
 pub fn apply_from_environment(
     local_home_override: Option<&Path>,
+    result_file: Option<&Path>,
     force: bool,
     dry_run: bool,
 ) -> AppResult<String> {
+    if let Some(path) = result_file {
+        validate_result_file_path(path)?;
+    }
     let local_home = match local_home_override {
         Some(path) => path.to_path_buf(),
-        None => environment_path("HOME", None)?,
+        None => match environment_path("HOME", None) {
+            Ok(path) => path,
+            Err(error) => {
+                record_apply_result(result_file, "safety-failure", error.exit_code())?;
+                return Err(error);
+            }
+        },
     };
-    let local_home = validate_owned_directory(&local_home).map_err(AppError::from)?;
+    let local_home = match validate_owned_directory(&local_home).map_err(AppError::from) {
+        Ok(path) => path,
+        Err(error) => {
+            record_apply_result(result_file, "safety-failure", error.exit_code())?;
+            return Err(error);
+        }
+    };
     let state_file = local_home.join(".local/state/home-out/init.json");
-    let state = load_state(&state_file)?;
-    validate_apply_state(&state, &local_home)?;
-    apply_with_chezmoi(&state, &local_home, &Chezmoi::from_path(), force, dry_run)
+    let state = match load_state(&state_file) {
+        Ok(state) => state,
+        Err(error) => {
+            record_apply_result(result_file, "safety-failure", error.exit_code())?;
+            return Err(error);
+        }
+    };
+    if let Err(error) = validate_apply_state(&state, &local_home) {
+        record_apply_result(result_file, "safety-failure", error.exit_code())?;
+        return Err(error);
+    }
+    apply_with_chezmoi(
+        &state,
+        &local_home,
+        &Chezmoi::from_path(),
+        result_file,
+        force,
+        dry_run,
+    )
 }
 
 fn apply_with_chezmoi(
     state: &InitState,
     local_home: &Path,
     chezmoi: &Chezmoi,
+    result_file: Option<&Path>,
     force: bool,
     dry_run: bool,
 ) -> AppResult<String> {
-    validate_apply_state(state, local_home)?;
+    if let Err(error) = validate_apply_state(state, local_home) {
+        record_apply_result(result_file, "safety-failure", error.exit_code())?;
+        return Err(error);
+    }
     let state_file = local_home.join(".local/state/home-out/init.json");
     let lock_path = state_file
         .parent()
@@ -199,28 +243,92 @@ fn apply_with_chezmoi(
             status: eden_core::lock::LockStatus::Stale,
             ..
         }) => {
-            eden_core::lock::recover_stale_lock(&lock_path).map_err(AppError::from)?;
-            ShortLock::acquire(&lock_path, LockKind::Apply, "home-out").map_err(AppError::from)?
+            if let Err(error) =
+                eden_core::lock::recover_stale_lock(&lock_path).map_err(AppError::from)
+            {
+                record_apply_result(result_file, "safety-failure", error.exit_code())?;
+                return Err(error);
+            }
+            match ShortLock::acquire(&lock_path, LockKind::Apply, "home-out")
+                .map_err(AppError::from)
+            {
+                Ok(lock) => lock,
+                Err(error) => {
+                    record_apply_result(result_file, "safety-failure", error.exit_code())?;
+                    return Err(error);
+                }
+            }
         }
-        Err(error) => return Err(AppError::from(error)),
+        Err(error) => {
+            let error = AppError::from(error);
+            record_apply_result(result_file, "safety-failure", error.exit_code())?;
+            return Err(error);
+        }
     };
-    let apply = chezmoi.apply(state, force, dry_run);
+    let apply = chezmoi.apply_classified(state, force, dry_run);
     match (apply, lock.release()) {
-        (Ok(()), Ok(())) => Ok(if dry_run {
-            "home-out apply dry-run completed".to_owned()
-        } else {
-            "home-out apply completed".to_owned()
-        }),
-        (Err(original), Ok(())) => Err(original),
-        (Ok(()), Err(release)) => Err(AppError::new(
-            ErrorKind::System,
-            format!("home-out apply completed but apply lock release failed: {release}"),
-        )),
-        (Err(original), Err(release)) => Err(AppError::new(
-            ErrorKind::System,
-            format!("{original}; apply lock release also failed: {release}"),
-        )),
+        (Ok(()), Ok(())) => {
+            record_apply_result(result_file, "applied", 0)?;
+            Ok(if dry_run {
+                "home-out apply dry-run completed".to_owned()
+            } else {
+                "home-out apply completed".to_owned()
+            })
+        }
+        (Err((kind, original)), Ok(())) => {
+            let outcome = match kind {
+                ApplyFailureKind::Conflict => "conflict",
+                ApplyFailureKind::External => "external-failure",
+            };
+            record_apply_result(result_file, outcome, original.exit_code())?;
+            Err(original)
+        }
+        (Ok(()), Err(release)) => {
+            let error = AppError::new(
+                ErrorKind::System,
+                format!("home-out apply completed but apply lock release failed: {release}"),
+            );
+            record_apply_result(result_file, "safety-failure", error.exit_code())?;
+            Err(error)
+        }
+        (Err((_, original)), Err(release)) => {
+            let error = AppError::new(
+                ErrorKind::System,
+                format!("{original}; apply lock release also failed: {release}"),
+            );
+            record_apply_result(result_file, "external-failure", error.exit_code())?;
+            Err(error)
+        }
     }
+}
+
+fn validate_result_file_path(path: &Path) -> AppResult {
+    validate_absolute_path(path).map_err(AppError::from)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::usage("result file path must have a parent directory"))?;
+    validate_owned_directory(parent).map_err(AppError::from)?;
+    Ok(())
+}
+
+fn record_apply_result(path: Option<&Path>, outcome: &str, exit_code: i32) -> AppResult {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    validate_result_file_path(path)?;
+    let record = ApplyResultRecord {
+        result_version: 1,
+        outcome: outcome.to_owned(),
+        exit_code,
+    };
+    let serialized = serde_json::to_vec_pretty(&record).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not encode apply result: {error}"),
+        )
+    })?;
+    atomic_write(AtomicWrite::new(path, &serialized, 0o600)).map_err(AppError::from)?;
+    Ok(())
 }
 
 pub fn status_from_environment(local_home_override: Option<&Path>) -> AppResult<String> {
@@ -715,7 +823,8 @@ mod tests {
         let fake = context.fake_command("chezmoi", "printf 'should not run' >&2; exit 99");
 
         let error =
-            apply_with_chezmoi(&state, &local_home, &Chezmoi::new(fake), false, false).unwrap_err();
+            apply_with_chezmoi(&state, &local_home, &Chezmoi::new(fake), None, false, false)
+                .unwrap_err();
 
         assert_eq!(error.exit_code(), 1);
         lock.release().unwrap();
@@ -751,10 +860,23 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
         );
         let chezmoi = Chezmoi::new(context.fake_command("chezmoi", &script));
 
-        apply_with_chezmoi(&state, &local_home, &chezmoi, true, false).unwrap();
+        let result_file = context.root().join("apply-result.json");
+        apply_with_chezmoi(
+            &state,
+            &local_home,
+            &chezmoi,
+            Some(&result_file),
+            true,
+            false,
+        )
+        .unwrap();
+        let recorded: ApplyResultRecord =
+            serde_json::from_slice(&std::fs::read(&result_file).unwrap()).unwrap();
+        assert_eq!(recorded.outcome, "applied");
+        assert_eq!(recorded.exit_code, 0);
         assert_eq!(std::fs::read(local_home.join(".bashrc")).unwrap(), b"first");
         std::fs::write(state.source.join("dot_bashrc"), b"second").unwrap();
-        apply_with_chezmoi(&state, &local_home, &chezmoi, true, false).unwrap();
+        apply_with_chezmoi(&state, &local_home, &chezmoi, None, true, false).unwrap();
         assert_eq!(
             std::fs::read(local_home.join(".bashrc")).unwrap(),
             b"second"
@@ -851,8 +973,70 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
             "if [ \"${1:-}\" = --version ]; then printf 'chezmoi version v2.75.0\\n'; fi",
         );
 
-        apply_with_chezmoi(&state, &local_home, &Chezmoi::new(fake), false, true).unwrap();
+        apply_with_chezmoi(&state, &local_home, &Chezmoi::new(fake), None, false, true).unwrap();
 
         assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn records_conflict_and_external_failure_in_result_file() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        init(&account_home, &xdg_data_home, &local_home).unwrap();
+        let state = load_state(&local_home.join(".local/state/home-out/init.json")).unwrap();
+        let conflict_chezmoi = context.fake_command(
+            "chezmoi-conflict",
+            r#"
+if [ "${1:-}" = "--version" ]; then
+  printf 'chezmoi version v2.75.0\n'
+  exit 0
+fi
+case "$*" in
+  *" status") printf 'MM .bashrc\n'; exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let conflict_result = context.root().join("conflict-result.json");
+        let err = apply_with_chezmoi(
+            &state,
+            &local_home,
+            &Chezmoi::new(conflict_chezmoi),
+            Some(&conflict_result),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        let parsed: ApplyResultRecord =
+            serde_json::from_slice(&std::fs::read(&conflict_result).unwrap()).unwrap();
+        assert_eq!(parsed.outcome, "conflict");
+        assert_eq!(parsed.exit_code, 1);
+
+        let crash_chezmoi = context.fake_command(
+            "chezmoi-crash",
+            r#"
+if [ "${1:-}" = "--version" ]; then
+  printf 'chezmoi version v2.75.0\n'
+  exit 0
+fi
+exit 1
+"#,
+        );
+        let crash_result = context.root().join("crash-result.json");
+        let err = apply_with_chezmoi(
+            &state,
+            &local_home,
+            &Chezmoi::new(crash_chezmoi),
+            Some(&crash_result),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        let parsed: ApplyResultRecord =
+            serde_json::from_slice(&std::fs::read(&crash_result).unwrap()).unwrap();
+        assert_eq!(parsed.outcome, "external-failure");
+        assert_eq!(parsed.exit_code, 1);
     }
 }

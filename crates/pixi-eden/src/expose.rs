@@ -513,19 +513,50 @@ fn expose_plugin_symlink(
 }
 
 fn validate_destination_mode(state: &State, destination: &Path) -> AppResult {
-    if state.home_mode == eden_core::state::HomeMode::Nfs
-        && destination.starts_with(&state.account_home)
-    {
-        return Err(AppError::new(
-            ErrorKind::User,
-            format!(
-                "NFS exposure destinations must be host-local; {} is on account home. Use a path under {}",
-                destination.display(),
-                state.local_home.display()
-            ),
-        ));
+    if state.home_mode != eden_core::state::HomeMode::Nfs {
+        return Ok(());
+    }
+    if destination.starts_with(&state.account_home) {
+        return Err(nfs_destination_rejected(state, destination, "account home"));
+    }
+    let mut ancestor = destination.parent();
+    while let Some(candidate) = ancestor {
+        if candidate.exists() {
+            let canonical = candidate.canonicalize().map_err(|error| {
+                AppError::new(
+                    ErrorKind::System,
+                    format!("could not canonicalize {}: {error}", candidate.display()),
+                )
+            })?;
+            if canonical.starts_with(&state.account_home) {
+                return Err(nfs_destination_rejected(state, destination, "account home"));
+            }
+            if matches!(
+                eden_core::safe_fs::filesystem_kind(&canonical),
+                Ok(eden_core::safe_fs::FilesystemKind::Nfs)
+            ) {
+                return Err(nfs_destination_rejected(
+                    state,
+                    destination,
+                    "a shared NFS filesystem",
+                ));
+            }
+            break;
+        }
+        ancestor = candidate.parent();
     }
     Ok(())
+}
+
+fn nfs_destination_rejected(state: &State, destination: &Path, location: &str) -> AppError {
+    AppError::new(
+        ErrorKind::User,
+        format!(
+            "NFS exposure destinations must be host-local; {} is on {location}. Use a host-local path under {}",
+            destination.display(),
+            state.local_home.display()
+        ),
+    )
 }
 
 pub fn try_dispatch_invocation() -> Option<i32> {
@@ -1063,5 +1094,57 @@ mod tests {
         )
         .unwrap();
         assert!(registry.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn nfs_mode_rejects_shared_account_and_symlinked_destinations_without_modifying_existing_files()
+    {
+        let context = TestContext::new();
+        let mut state_a = state(&context);
+        let local_a = context.root().join("host-a-local");
+        let local_b = context.root().join("host-b-local");
+        std::fs::create_dir(&local_a).unwrap();
+        std::fs::create_dir(&local_b).unwrap();
+        state_a.home_mode = HomeMode::Nfs;
+        state_a.local_home = local_a.clone();
+        let mut state_b = state_a.clone();
+        state_b.machine_id = "host-b".to_owned();
+        state_b.local_home = local_b.clone();
+
+        let shared_dest = state_a.account_home.join(".local/bin/exposed-tool");
+        std::fs::write(&shared_dest, b"keep-existing").unwrap();
+        let err_a = expose_symlink(
+            &state_a,
+            "docker-buildx",
+            "build-env",
+            &shared_dest,
+            &state_a.pixi_home.join("bin/docker-buildx"),
+        )
+        .unwrap_err();
+        let err_b = expose_symlink(
+            &state_b,
+            "docker-buildx",
+            "build-env",
+            &shared_dest,
+            &state_b.pixi_home.join("bin/docker-buildx"),
+        )
+        .unwrap_err();
+
+        assert!(err_a.to_string().contains("must be host-local"));
+        assert!(err_a.to_string().contains(&local_a.display().to_string()));
+        assert!(err_b.to_string().contains("must be host-local"));
+        assert!(err_b.to_string().contains(&local_b.display().to_string()));
+        assert_eq!(std::fs::read(&shared_dest).unwrap(), b"keep-existing");
+
+        let docker_shared =
+            docker_destination(None, "docker-buildx", &state_a.account_home).unwrap();
+        let docker_err = validate_destination_mode(&state_a, &docker_shared).unwrap_err();
+        assert!(docker_err.to_string().contains("must be host-local"));
+
+        let link_to_account = local_a.join("shared-alias");
+        symlink(&state_a.account_home, &link_to_account).unwrap();
+        let alias_err =
+            validate_destination_mode(&state_a, &link_to_account.join("tool")).unwrap_err();
+        assert!(alias_err.to_string().contains("must be host-local"));
     }
 }

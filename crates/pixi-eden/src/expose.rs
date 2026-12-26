@@ -356,6 +356,7 @@ fn expose_symlink(
     destination: &Path,
     target: &Path,
 ) -> AppResult<String> {
+    validate_destination_mode(state, destination)?;
     validate_absolute_path(destination).map_err(AppError::from)?;
     let parent = destination
         .parent()
@@ -434,6 +435,7 @@ fn expose_plugin_symlink(
     destination: &Path,
     target: &Path,
 ) -> AppResult<String> {
+    validate_destination_mode(state, destination)?;
     validate_absolute_path(destination).map_err(AppError::from)?;
     let parent = destination
         .parent()
@@ -441,6 +443,7 @@ fn expose_plugin_symlink(
     if !parent.exists() {
         eden_core::safe_fs::ensure_owned_directory(parent).map_err(AppError::from)?;
     }
+
     validate_owned_directory(parent).map_err(AppError::from)?;
     if destination.exists() || fs::symlink_metadata(destination).is_ok() {
         return Err(AppError::new(
@@ -451,6 +454,7 @@ fn expose_plugin_symlink(
             ),
         ));
     }
+
     let record_path = record_path(destination)?;
     if record_path.exists() || fs::symlink_metadata(&record_path).is_ok() {
         return Err(AppError::new(
@@ -506,6 +510,22 @@ fn expose_plugin_symlink(
         "Exposed Docker plugin {command} at {}",
         destination.display()
     ))
+}
+
+fn validate_destination_mode(state: &State, destination: &Path) -> AppResult {
+    if state.home_mode == eden_core::state::HomeMode::Nfs
+        && destination.starts_with(&state.account_home)
+    {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "NFS exposure destinations must be host-local; {} is on account home. Use a path under {}",
+                destination.display(),
+                state.local_home.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub fn try_dispatch_invocation() -> Option<i32> {

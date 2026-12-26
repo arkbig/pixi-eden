@@ -10,7 +10,7 @@ mod diagnostics;
 mod expose;
 mod generate;
 mod install;
-#[cfg(test)]
+mod nfs;
 mod paths;
 mod runtime;
 mod uninstall;
@@ -247,6 +247,9 @@ fn run() -> AppResult {
 
 fn main() -> ExitCode {
     if let Some(code) = expose::try_dispatch_invocation() {
+        return ExitCode::from(code as u8);
+    }
+    if let Some(code) = runtime::try_dispatch_local_payload() {
         return ExitCode::from(code as u8);
     }
     match run() {

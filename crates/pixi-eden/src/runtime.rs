@@ -2,7 +2,7 @@ use crate::Shell;
 use eden_core::lease::{LeaseKind, LeaseRegistry};
 use eden_core::safe_fs::ensure_owned_directory;
 use eden_core::state::{State, load};
-use eden_core::{AppError, AppResult, ErrorKind};
+use eden_core::{AppError, AppResult, ErrorKind, child_exit_code};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -27,6 +27,7 @@ pub fn run(command: &[OsString]) -> AppResult {
         return Err(AppError::usage("run requires a command"));
     }
     let state = state_from_environment()?;
+    prepare_nfs_home(&state)?;
     let runtime = environment_from_state(&state);
     run_managed(command, &state, &runtime)
 }
@@ -67,6 +68,7 @@ pub fn shell() -> AppResult {
         env::var_os("PIXI_EDEN_ACTIVE_RUNTIME").is_some(),
     )?;
     let state = state_from_environment()?;
+    prepare_nfs_home(&state)?;
     let runtime = environment_from_state(&state);
     managed_with_lease(
         &[OsString::from("/bin/bash"), OsString::from("-i")],
@@ -74,6 +76,56 @@ pub fn shell() -> AppResult {
         &runtime,
         LeaseKind::Shell,
     )
+}
+
+fn prepare_nfs_home(state: &State) -> AppResult {
+    if state.home_mode != eden_core::state::HomeMode::Nfs {
+        return Ok(());
+    }
+    let home_out = state
+        .launcher
+        .path
+        .parent()
+        .ok_or_else(|| AppError::new(ErrorKind::System, "NFS launcher has no parent directory"))?
+        .join("home-out");
+    if !home_out.exists() {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "home-out is required in NFS mode but was not found at {}",
+                home_out.display()
+            ),
+        ));
+    }
+    let output = Command::new(&home_out)
+        .arg("apply")
+        .env("HOME", &state.local_home)
+        .output()
+        .map_err(|error| {
+            AppError::new(
+                ErrorKind::External,
+                format!("could not execute home-out apply: {error}"),
+            )
+        })?;
+    if !output.stdout.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&output.stdout));
+    }
+    if !output.stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    if output.status.success() {
+        Ok(())
+    } else if String::from_utf8_lossy(&output.stderr)
+        .to_ascii_lowercase()
+        .contains("conflict")
+    {
+        eprintln!(
+            "[pixi-eden] WARN home-out apply conflict; continuing with last successfully applied dotfiles"
+        );
+        Ok(())
+    } else {
+        Err(AppError::external("home-out apply", output.status))
+    }
 }
 
 fn shell_preflight(has_tty: bool, active_runtime: bool) -> AppResult {
@@ -169,8 +221,60 @@ pub fn state_from_environment() -> AppResult<State> {
     let account_home = environment_path("HOME")?;
     let state_home =
         environment_path_with_default("XDG_STATE_HOME", account_home.join(".local/state"))?;
-    let state_dir = state_home.join("pixi-eden");
-    load(&state_dir.join("state.json"), &state_dir).map_err(AppError::from)
+    let local_state_dir = state_home.join("pixi-eden");
+    let local_state_file = local_state_dir.join("state.json");
+    if local_state_file.exists() || std::fs::symlink_metadata(&local_state_file).is_ok() {
+        return load(&local_state_file, &local_state_dir).map_err(AppError::from);
+    }
+    let machine_id = env::var("PIXI_EDEN_MACHINE_ID")
+        .ok()
+        .or_else(|| {
+            std::fs::read_to_string("/etc/machine-id")
+                .ok()
+                .map(|value| value.trim().to_owned())
+        })
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorKind::System,
+                "could not resolve machine ID for NFS state",
+            )
+        })?;
+    if !eden_core::state::machine_id_is_safe(&machine_id) {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "unsafe machine ID for NFS state",
+        ));
+    }
+    let nfs_state_dir = account_home
+        .join(".local/state/pixi-eden-nfs/machines")
+        .join(machine_id);
+    load(&nfs_state_dir.join("state.json"), &nfs_state_dir).map_err(AppError::from)
+}
+
+pub fn try_dispatch_local_payload() -> Option<i32> {
+    if env::var_os("PIXI_EDEN_PAYLOAD_DISPATCH").is_some() {
+        return None;
+    }
+    let state = state_from_environment().ok()?;
+    let current = env::current_exe().ok()?.canonicalize().ok()?;
+    let payload = state.binary.path.canonicalize().ok()?;
+    if current == payload {
+        return None;
+    }
+    let status = Command::new(&state.binary.path)
+        .args(env::args_os().skip(1))
+        .env("PIXI_EDEN_PAYLOAD_DISPATCH", "1")
+        .status();
+    Some(match status {
+        Ok(status) => child_exit_code(status),
+        Err(error) => {
+            eprintln!(
+                "[pixi-eden] ERROR could not dispatch local payload {}: {error}",
+                state.binary.path.display()
+            );
+            1
+        }
+    })
 }
 
 pub fn environment_from_state(state: &State) -> RuntimeEnvironment {
@@ -577,5 +681,46 @@ find "$(dirname "$PIXI_EDEN_STATE_FILE")/leases" \
                 .contains("nested shells")
         );
         shell_preflight(true, false).unwrap();
+    }
+
+    #[test]
+    fn nfs_runtime_requires_home_out_and_degrades_only_conflicts() {
+        let context = TestContext::new();
+        let mut state = state(&context);
+        state.home_mode = eden_core::state::HomeMode::Nfs;
+        let local_home = context.root().join("nfs-local-home");
+        std::fs::create_dir(&local_home).unwrap();
+        state.local_home = local_home.clone();
+        let launcher_dir = state.launcher.path.parent().unwrap().to_path_buf();
+        let missing = prepare_nfs_home(&state).unwrap_err();
+        assert!(missing.to_string().contains("home-out is required"));
+
+        let script = r#"
+if [ "$1" = apply ]; then
+  printf 'conflict while applying\n' >&2
+  exit 1
+fi
+"#;
+        std::fs::write(
+            launcher_dir.join("home-out"),
+            format!("#!/usr/bin/env bash\nset -eu\n{script}\n"),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(launcher_dir.join("home-out"))
+                .unwrap()
+                .permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(launcher_dir.join("home-out"), permissions).unwrap();
+        }
+        prepare_nfs_home(&state).unwrap();
+
+        std::fs::write(
+            launcher_dir.join("home-out"),
+            "#!/usr/bin/env bash\nexit 17\n",
+        )
+        .unwrap();
+        assert_eq!(prepare_nfs_home(&state).unwrap_err().exit_code(), 17);
     }
 }

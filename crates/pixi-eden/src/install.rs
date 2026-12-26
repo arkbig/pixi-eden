@@ -1,4 +1,4 @@
-use crate::{HomeMode, InstallArgs, ReinstallMode};
+use crate::{HomeMode, InstallArgs, ReinstallMode, nfs};
 use eden_core::atomic::{
     AtomicWrite, atomic_write, atomic_write_many, remove_verified_regular, restore_verified_backup,
 };
@@ -99,6 +99,8 @@ struct InstallRequest {
     machine_id: String,
     pixi_home: Option<PathBuf>,
     bin_home: PathBuf,
+    home_mode: StateHomeMode,
+    local_home: PathBuf,
 }
 
 #[derive(Debug)]
@@ -116,6 +118,7 @@ struct InstallPaths {
     pixi_path: PathBuf,
     direnv_path: PathBuf,
     state_file: PathBuf,
+    shared_release_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +146,15 @@ struct InstallTransactionEntry {
     replacement_sha256: String,
 }
 
+struct InstallTransactionPayload<'a> {
+    state: &'a [u8],
+    runtime: &'a [u8],
+    cli: &'a [u8],
+    pixi: &'a [u8],
+    direnv: &'a [u8],
+    include_launcher: bool,
+}
+
 pub fn install(args: &InstallArgs) -> AppResult<String> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Err(AppError::new(
@@ -151,15 +163,22 @@ pub fn install(args: &InstallArgs) -> AppResult<String> {
         ));
     }
     let home_mode = args.home_mode.unwrap_or(HomeMode::Local);
-    if home_mode != HomeMode::Local {
-        return Err(AppError::not_implemented("NFS mode installation"));
-    }
-    if args.local_home.is_some() {
+    if home_mode == HomeMode::Local && args.local_home.is_some() {
         return Err(AppError::usage(
             "--local-home is available only with --home-mode nfs",
         ));
     }
     let account_home = environment_path("HOME", None)?;
+    let local_home = match home_mode {
+        HomeMode::Local => account_home.clone(),
+        HomeMode::Nfs => {
+            let path = args
+                .local_home
+                .clone()
+                .ok_or_else(|| AppError::usage("--local-home is required with --home-mode nfs"))?;
+            crate::paths::validate_local_home(&account_home, &path).map_err(AppError::from)?
+        }
+    };
     warn_old_bash_installation(
         &account_home,
         &[
@@ -170,12 +189,27 @@ pub fn install(args: &InstallArgs) -> AppResult<String> {
     );
     let request = InstallRequest {
         account_home: account_home.clone(),
-        data_home: environment_path("XDG_DATA_HOME", Some(&account_home.join(".local/share")))?,
-        config_home: environment_path("XDG_CONFIG_HOME", Some(&account_home.join(".config")))?,
-        state_home: environment_path("XDG_STATE_HOME", Some(&account_home.join(".local/state")))?,
+        data_home: match home_mode {
+            HomeMode::Local => {
+                environment_path("XDG_DATA_HOME", Some(&account_home.join(".local/share")))?
+            }
+            HomeMode::Nfs => local_home.join(".local/share"),
+        },
+        config_home: match home_mode {
+            HomeMode::Local => {
+                environment_path("XDG_CONFIG_HOME", Some(&account_home.join(".config")))?
+            }
+            HomeMode::Nfs => local_home.join(".local/config"),
+        },
+        state_home: account_home.join(".local/state"),
         machine_id: resolve_machine_id(args.machine_id.as_deref())?,
         pixi_home: args.pixi_home.clone(),
         bin_home: environment_path("XDG_BIN_HOME", Some(&account_home.join(".local/bin")))?,
+        home_mode: match home_mode {
+            HomeMode::Local => StateHomeMode::Local,
+            HomeMode::Nfs => StateHomeMode::Nfs,
+        },
+        local_home,
     };
     let cli = fs::read(env::current_exe().map_err(|error| {
         AppError::new(
@@ -296,6 +330,10 @@ fn install_with(
             "reinstall mode requires an existing Rust installation",
         ));
     }
+    let launcher_shared_verified = request.home_mode == StateHomeMode::Nfs
+        && paths.launcher_path.exists()
+        && eden_core::state::sha256_file(&paths.launcher_path).map_err(AppError::from)?
+            == sha256_bytes(cli);
     for path in [
         &paths.binary_path,
         &paths.launcher_path,
@@ -303,7 +341,10 @@ fn install_with(
         &paths.pixi_path,
         &paths.direnv_path,
     ] {
-        if action == InstallAction::Fresh && (path.exists() || fs::symlink_metadata(path).is_ok()) {
+        if action == InstallAction::Fresh
+            && !(launcher_shared_verified && path == &paths.launcher_path)
+            && (path.exists() || fs::symlink_metadata(path).is_ok())
+        {
             return Err(AppError::new(
                 ErrorKind::User,
                 format!(
@@ -319,6 +360,18 @@ fn install_with(
     let pixi = extract_pixi(&pixi_archive)?;
     let direnv = downloader.fetch(spec.direnv_url)?;
     verify_sha256("direnv binary", &direnv, &spec.direnv_sha256)?;
+    let shared_release = if request.home_mode == StateHomeMode::Nfs {
+        Some(nfs::publish(
+            paths
+                .shared_release_root
+                .as_deref()
+                .expect("NFS paths contain a shared release root"),
+            env!("CARGO_PKG_VERSION"),
+            cli,
+        )?)
+    } else {
+        None
+    };
 
     ensure_owned_directory(&paths.data_dir).map_err(AppError::from)?;
     ensure_owned_directory(&paths.config_dir).map_err(AppError::from)?;
@@ -347,9 +400,9 @@ fn install_with(
     let state = State {
         state_version: STATE_VERSION,
         machine_id: request.machine_id.clone(),
-        home_mode: StateHomeMode::Local,
+        home_mode: request.home_mode.clone(),
         account_home: paths.account_home.clone(),
-        local_home: paths.account_home.clone(),
+        local_home: request.local_home.clone(),
         data_dir: paths.data_dir.clone(),
         config_dir: paths.config_dir.clone(),
         state_dir: paths.state_dir.clone(),
@@ -361,7 +414,9 @@ fn install_with(
         direnv: artifact(&paths.direnv_path, &direnv),
         generation: existing.as_ref().map_or(1, |state| state.generation + 1),
         release: Some(ReleaseMetadata {
-            shared_release_version: None,
+            shared_release_version: shared_release
+                .as_ref()
+                .map(|release| release.current_version.clone()),
             local_payload_version: env!("CARGO_PKG_VERSION").to_owned(),
         }),
         managed_roots: vec![
@@ -378,22 +433,26 @@ fn install_with(
             format!("could not encode installation state: {error}"),
         )
     })?;
-    let writes = [
-        AtomicWrite::new(&paths.binary_path, cli, 0o755),
-        AtomicWrite::new(&paths.launcher_path, cli, 0o755),
-        AtomicWrite::new(&paths.runtime_path, &runtime_bytes, 0o600),
-        AtomicWrite::new(&paths.pixi_path, &pixi, 0o755),
-        AtomicWrite::new(&paths.direnv_path, &direnv, 0o755),
-        AtomicWrite::new(&paths.state_file, &state_bytes, 0o600),
-    ];
+    let mut writes = Vec::with_capacity(6);
+    writes.push(AtomicWrite::new(&paths.binary_path, cli, 0o755));
+    if !launcher_shared_verified {
+        writes.push(AtomicWrite::new(&paths.launcher_path, cli, 0o755));
+    }
+    writes.push(AtomicWrite::new(&paths.runtime_path, &runtime_bytes, 0o600));
+    writes.push(AtomicWrite::new(&paths.pixi_path, &pixi, 0o755));
+    writes.push(AtomicWrite::new(&paths.direnv_path, &direnv, 0o755));
+    writes.push(AtomicWrite::new(&paths.state_file, &state_bytes, 0o600));
     let transaction = install_transaction(
         &paths,
         &existing,
-        &state_bytes,
-        &runtime_bytes,
-        cli,
-        &pixi,
-        &direnv,
+        InstallTransactionPayload {
+            state: &state_bytes,
+            runtime: &runtime_bytes,
+            cli,
+            pixi: &pixi,
+            direnv: &direnv,
+            include_launcher: !launcher_shared_verified,
+        },
     );
     let transaction_path = paths.state_dir.join(TRANSACTION_NAME);
     let transaction_bytes = serde_json::to_vec_pretty(&transaction).map_err(|error| {
@@ -453,10 +512,25 @@ fn install_with(
         return Err(AppError::from(original));
     }
     finalize_install_transaction(&paths)?;
-    Ok(format!(
+    let mut message = format!(
         "Installed Pixi {PIXI_VERSION} and direnv {DIRENV_VERSION} at {}",
         paths.data_dir.display()
-    ))
+    );
+    if request.home_mode == StateHomeMode::Nfs
+        && !paths
+            .launcher_path
+            .parent()
+            .is_some_and(|parent| parent.join("home-out").exists())
+    {
+        message.push_str(
+            "\nhome-out is not installed; NFS shell/run will remain unavailable. Install home-out and run `home-out init` for the host-local home.",
+        );
+        eprintln!(
+            "[pixi-eden] WARN partial NFS install: install home-out and initialize {}",
+            paths.account_home.display()
+        );
+    }
+    Ok(message)
 }
 
 pub(crate) fn acquire_installer_lock(path: &Path) -> AppResult<ShortLock> {
@@ -489,7 +563,13 @@ fn resolve_paths(request: &InstallRequest) -> AppResult<InstallPaths> {
     validate_absolute_path(&pixi_home).map_err(AppError::from)?;
     let data_dir = request.data_home.join("pixi-eden");
     let config_dir = request.config_home.join("pixi-eden");
-    let state_dir = request.state_home.join("pixi-eden");
+    let state_dir = match request.home_mode {
+        StateHomeMode::Local => request.state_home.join("pixi-eden"),
+        StateHomeMode::Nfs => request
+            .state_home
+            .join("pixi-eden-nfs/machines")
+            .join(&request.machine_id),
+    };
     let command_bin = request.bin_home.clone();
     Ok(InstallPaths {
         binary_path: data_dir.join("bin/pixi-eden"),
@@ -498,6 +578,10 @@ fn resolve_paths(request: &InstallRequest) -> AppResult<InstallPaths> {
         pixi_path: pixi_home.join("bin/pixi"),
         direnv_path: pixi_home.join("bin/direnv"),
         state_file: state_dir.join("state.json"),
+        shared_release_root: match request.home_mode {
+            StateHomeMode::Nfs => Some(request.state_home.join("pixi-eden-nfs")),
+            StateHomeMode::Local => None,
+        },
         cache_dir: data_dir.join("cache"),
         account_home,
         data_dir,
@@ -511,16 +595,11 @@ fn resolve_paths(request: &InstallRequest) -> AppResult<InstallPaths> {
 fn install_transaction(
     paths: &InstallPaths,
     existing: &Option<State>,
-    state_bytes: &[u8],
-    runtime_bytes: &[u8],
-    cli: &[u8],
-    pixi: &[u8],
-    direnv: &[u8],
+    payload: InstallTransactionPayload<'_>,
 ) -> InstallTransaction {
     let originals = existing.as_ref().map(|state| {
-        vec![
+        let mut values = vec![
             Some(state.binary.sha256.clone()),
-            Some(state.launcher.sha256.clone()),
             Some(state.runtime_artifact.sha256.clone()),
             Some(state.pixi.sha256.clone()),
             Some(state.direnv.sha256.clone()),
@@ -528,24 +607,30 @@ fn install_transaction(
                 eden_core::state::sha256_file(&paths.state_file)
                     .expect("existing state file is verified"),
             ),
-        ]
+        ];
+        if payload.include_launcher {
+            values.insert(1, Some(state.launcher.sha256.clone()));
+        }
+        values
     });
-    let replacements = [
-        sha256_bytes(cli),
-        sha256_bytes(cli),
-        sha256_bytes(runtime_bytes),
-        sha256_bytes(pixi),
-        sha256_bytes(direnv),
-        sha256_bytes(state_bytes),
+    let mut replacements = vec![
+        sha256_bytes(payload.cli),
+        sha256_bytes(payload.runtime),
+        sha256_bytes(payload.pixi),
+        sha256_bytes(payload.direnv),
+        sha256_bytes(payload.state),
     ];
-    let paths_to_write = [
+    let mut paths_to_write = vec![
         &paths.binary_path,
-        &paths.launcher_path,
         &paths.runtime_path,
         &paths.pixi_path,
         &paths.direnv_path,
         &paths.state_file,
     ];
+    if payload.include_launcher {
+        replacements.insert(1, sha256_bytes(payload.cli));
+        paths_to_write.insert(1, &paths.launcher_path);
+    }
     let entries = paths_to_write
         .into_iter()
         .enumerate()
@@ -615,7 +700,7 @@ fn load_install_transaction(
     if transaction.version != 1
         || transaction.state_dir != paths.state_dir
         || !matches!(transaction.action.as_str(), "fresh" | "initialize")
-        || transaction.entries.len() != 6
+        || !matches!(transaction.entries.len(), 5 | 6)
     {
         return Err(AppError::new(
             ErrorKind::User,
@@ -1095,6 +1180,8 @@ mod tests {
             machine_id: "test-machine".to_owned(),
             pixi_home: None,
             bin_home: context.root().join("bin-home"),
+            home_mode: StateHomeMode::Local,
+            local_home: context.home().to_path_buf(),
         }
     }
 
@@ -1165,6 +1252,31 @@ mod tests {
         assert_eq!(fs::read(paths.launcher_path).unwrap(), b"pixi-eden-cli");
         assert_eq!(fs::read(host_pixi_home.join("keep")).unwrap(), b"host");
         eden_core::state::load(&paths.state_file, &paths.state_dir).unwrap();
+    }
+
+    #[test]
+    fn nfs_paths_separate_account_state_from_local_payload() {
+        let context = TestContext::new();
+        let mut request = request(&context);
+        let local_home = context.root().join("local-home");
+        std::fs::create_dir(&local_home).unwrap();
+        request.home_mode = StateHomeMode::Nfs;
+        request.local_home = local_home.clone();
+        request.data_home = local_home.join(".local/share");
+        request.config_home = local_home.join(".local/config");
+        request.state_home = context.home().join(".local/state");
+
+        let paths = resolve_paths(&request).unwrap();
+
+        assert_eq!(
+            paths.state_dir,
+            context
+                .home()
+                .join(".local/state/pixi-eden-nfs/machines/test-machine")
+        );
+        assert!(paths.data_dir.starts_with(&local_home));
+        assert!(paths.config_dir.starts_with(&local_home));
+        assert!(!paths.data_dir.starts_with(context.home()));
     }
 
     #[test]
@@ -1464,8 +1576,18 @@ mod tests {
         let pixi = fs::read(&paths.pixi_path).unwrap();
         let direnv = fs::read(&paths.direnv_path).unwrap();
         let state_bytes = fs::read(&paths.state_file).unwrap();
-        let transaction =
-            install_transaction(&paths, &None, &state_bytes, &runtime, &cli, &pixi, &direnv);
+        let transaction = install_transaction(
+            &paths,
+            &None,
+            InstallTransactionPayload {
+                state: &state_bytes,
+                runtime: &runtime,
+                cli: &cli,
+                pixi: &pixi,
+                direnv: &direnv,
+                include_launcher: true,
+            },
+        );
         let serialized = serde_json::to_vec(&transaction).unwrap();
         atomic_write(AtomicWrite::new(
             &paths.state_dir.join(TRANSACTION_NAME),

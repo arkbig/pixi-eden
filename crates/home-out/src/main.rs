@@ -27,7 +27,7 @@ enum Command {
     /// Apply account-home sources to the initialized local home.
     Apply(ApplyArgs),
     /// Show a read-only status report.
-    Status,
+    Status(StatusArgs),
     /// Print the CLI version.
     Version,
     /// Show help.
@@ -54,6 +54,13 @@ struct ApplyArgs {
     dry_run: bool,
 }
 
+#[derive(Debug, Args)]
+struct StatusArgs {
+    /// Override the local home containing initialization state.
+    #[arg(long, value_name = "PATH", hide = true)]
+    local_home: Option<PathBuf>,
+}
+
 fn run() -> AppResult {
     let cli = Cli::parse();
 
@@ -69,7 +76,13 @@ fn run() -> AppResult {
             );
             Ok(())
         }
-        Some(Command::Status) => Err(AppError::not_implemented("status")),
+        Some(Command::Status(args)) => {
+            println!(
+                "{}",
+                home::status_from_environment(args.local_home.as_deref())?
+            );
+            Ok(())
+        }
         Some(Command::Version) => {
             println!("home-out {}", env!("CARGO_PKG_VERSION"));
             Ok(())

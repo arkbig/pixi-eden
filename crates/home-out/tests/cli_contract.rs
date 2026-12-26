@@ -28,13 +28,13 @@ fn reports_invalid_options_with_usage_status() {
 }
 
 #[test]
-fn reports_unimplemented_commands_as_failures() {
+fn reports_uninitialized_status_as_a_readable_result() {
     let context = TestContext::new();
     let output = run(&context, &["status"]);
 
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("not implemented"));
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("state: uninitialized"));
 }
 
 #[test]

@@ -10,6 +10,13 @@ pub struct Chezmoi {
     program: OsString,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChezmoiInspection {
+    pub version: String,
+    pub managed: String,
+    pub changes: String,
+}
+
 impl Chezmoi {
     pub fn from_path() -> Self {
         Self::new("chezmoi")
@@ -68,10 +75,81 @@ impl Chezmoi {
             Err(AppError::external("chezmoi apply", status))
         }
     }
+
+    pub fn inspect(&self, state: &InitState) -> AppResult<ChezmoiInspection> {
+        let version = self.version_line()?;
+        if !version.starts_with(&format!("chezmoi version v{EXPECTED_VERSION}")) {
+            return Err(AppError::new(
+                ErrorKind::External,
+                format!(
+                    "incompatible chezmoi version; expected v{EXPECTED_VERSION}, found {}",
+                    version.trim()
+                ),
+            ));
+        }
+        let managed = self.read_only_command(state, &["managed"], "chezmoi managed")?;
+        let changes = self.read_only_command(state, &["status"], "chezmoi status")?;
+        Ok(ChezmoiInspection {
+            version,
+            managed,
+            changes,
+        })
+    }
+
+    fn version_line(&self) -> AppResult<String> {
+        let output = Command::new(&self.program)
+            .arg("--version")
+            .output()
+            .map_err(|error| {
+                AppError::new(
+                    ErrorKind::External,
+                    format!("could not execute chezmoi: {error}"),
+                )
+            })?;
+        if !output.status.success() {
+            return Err(AppError::external("chezmoi --version", output.status));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    fn read_only_command(
+        &self,
+        state: &InitState,
+        command: &[&str],
+        label: &str,
+    ) -> AppResult<String> {
+        let output = Command::new(&self.program)
+            .args(build_global_arguments(state))
+            .args(command)
+            .env("HOME", &state.local_home)
+            .output()
+            .map_err(|error| {
+                AppError::new(
+                    ErrorKind::External,
+                    format!("could not execute {label}: {error}"),
+                )
+            })?;
+        if !output.status.success() {
+            return Err(AppError::external(label, output.status));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
 }
 
 fn build_apply_arguments(state: &InitState, force: bool, dry_run: bool) -> Vec<OsString> {
-    let mut arguments = vec![
+    let mut arguments = build_global_arguments(state);
+    if force {
+        arguments.push(OsString::from("--force=true"));
+    }
+    if dry_run {
+        arguments.push(OsString::from("--dry-run=true"));
+    }
+    arguments.push(OsString::from("apply"));
+    arguments
+}
+
+fn build_global_arguments(state: &InitState) -> Vec<OsString> {
+    vec![
         OsString::from("--source"),
         state.source.as_os_str().to_owned(),
         OsString::from("--destination"),
@@ -82,15 +160,7 @@ fn build_apply_arguments(state: &InitState, force: bool, dry_run: bool) -> Vec<O
         state.cache.as_os_str().to_owned(),
         OsString::from("--error-on-conflict=true"),
         OsString::from("--no-tty=true"),
-    ];
-    if force {
-        arguments.push(OsString::from("--force=true"));
-    }
-    if dry_run {
-        arguments.push(OsString::from("--dry-run=true"));
-    }
-    arguments.push(OsString::from("apply"));
-    arguments
+    ]
 }
 
 #[cfg(test)]
@@ -192,5 +262,29 @@ exit 17
         let status = ExitStatus::from_raw(15);
 
         assert_eq!(child_exit_code(status), 143);
+    }
+
+    #[test]
+    fn inspection_reports_managed_files_and_changes() {
+        let context = TestContext::new();
+        let fake = context.fake_command(
+            "chezmoi",
+            r#"
+if [ "${1:-}" = "--version" ]; then
+  printf 'chezmoi version v2.75.0\n'
+  exit 0
+fi
+case "${*}" in
+  *" managed") printf '.bashrc\n.zshrc\n' ;;
+  *" status") printf 'M .bashrc\n' ;;
+  *) exit 31 ;;
+esac
+"#,
+        );
+
+        let inspection = Chezmoi::new(fake).inspect(&state(&context)).unwrap();
+
+        assert_eq!(inspection.managed, ".bashrc\n.zshrc");
+        assert_eq!(inspection.changes, "M .bashrc");
     }
 }

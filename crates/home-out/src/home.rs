@@ -186,6 +186,75 @@ fn apply_with_chezmoi(
     }
 }
 
+pub fn status_from_environment(local_home_override: Option<&Path>) -> AppResult<String> {
+    let local_home = match local_home_override {
+        Some(path) => path.to_path_buf(),
+        None => environment_path("HOME", None)?,
+    };
+    let state_file = local_home.join(".local/state/home-out/init.json");
+    if !state_file.exists() {
+        return Ok(format!(
+            "state: uninitialized\nlocal home: {}\ninit state: missing ({})",
+            local_home.display(),
+            state_file.display()
+        ));
+    }
+    let state = load_state(&state_file)?;
+    validate_apply_state(&state, &local_home)?;
+    status_for_state(&state, &local_home, &Chezmoi::from_path())
+}
+
+fn status_for_state(state: &InitState, local_home: &Path, chezmoi: &Chezmoi) -> AppResult<String> {
+    validate_apply_state(state, local_home)?;
+    let state_file = local_home.join(".local/state/home-out/init.json");
+    let inspection = match chezmoi.inspect(state) {
+        Ok(inspection) => inspection,
+        Err(error) => {
+            return Ok(format!(
+                "state: initialized\naccount home: {}\nlocal home: {}\nsource: {}\ninit state: {}\npersistent state: {}\ncache: {}\nchezmoi: unavailable ({error})",
+                state.account_home.display(),
+                state.local_home.display(),
+                state.source.display(),
+                state_file.display(),
+                state.persistent_state.display(),
+                state.cache.display()
+            ));
+        }
+    };
+    let managed = if inspection.managed.is_empty() {
+        "  (none)".to_owned()
+    } else {
+        inspection
+            .managed
+            .lines()
+            .map(|line| format!("  {line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let changes = if inspection.changes.is_empty() {
+        "  (none)".to_owned()
+    } else {
+        inspection
+            .changes
+            .lines()
+            .map(|line| format!("  {line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Ok(format!(
+        "state: initialized\naccount home: {}\nlocal home: {}\nsource: {}\ninit state: {}\npersistent state: {}\ncache: {}\nchezmoi: {}\nmanaged files:\n{}\nchanges:\n{}",
+        state.account_home.display(),
+        state.local_home.display(),
+        state.source.display(),
+        state_file.display(),
+        state.persistent_state.display(),
+        state.cache.display(),
+        inspection.version,
+        managed,
+        changes
+    ))
+}
+
 fn validate_apply_state(state: &InitState, local_home: &Path) -> AppResult {
     validate_nfs_local_home(&state.account_home, local_home).map_err(AppError::from)?;
     if state.local_home != local_home {
@@ -588,5 +657,21 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
                 .unwrap()
                 .contains("--force=true")
         );
+    }
+
+    #[test]
+    fn status_reports_initialized_paths_even_without_chezmoi() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        init(&account_home, &xdg_data_home, &local_home).unwrap();
+
+        let missing = Chezmoi::new(context.root().join("missing-chezmoi"));
+        let state = load_state(&local_home.join(".local/state/home-out/init.json")).unwrap();
+        let status = status_for_state(&state, &local_home, &missing).unwrap();
+
+        assert!(status.contains("state: initialized"));
+        assert!(status.contains("chezmoi: unavailable"));
+        assert!(status.contains("persistent state:"));
+        assert!(status.contains("cache:"));
     }
 }

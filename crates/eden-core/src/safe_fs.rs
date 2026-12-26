@@ -39,6 +39,10 @@ pub enum SafeFsError {
         path: PathBuf,
         required: &'static str,
     },
+    WrongFilesystem {
+        path: PathBuf,
+        found: FilesystemKind,
+    },
     Io {
         action: &'static str,
         path: PathBuf,
@@ -86,6 +90,11 @@ impl fmt::Display for SafeFsError {
             Self::UnsafePermissions { path, required } => write!(
                 formatter,
                 "unsafe permissions for {}: {required} required",
+                path.display()
+            ),
+            Self::WrongFilesystem { path, found } => write!(
+                formatter,
+                "path is not on a supported local filesystem: {} ({found:?})",
                 path.display()
             ),
             Self::Io {
@@ -203,6 +212,76 @@ pub fn filesystem_kind(path: &Path) -> Result<FilesystemKind, SafeFsError> {
         source: io::Error::from_raw_os_error(source.raw_os_error()),
     })?;
     Ok(classify_filesystem_magic(stat.f_type as u64))
+}
+
+pub fn validate_nfs_local_home(
+    account_home: &Path,
+    local_home: &Path,
+) -> Result<PathBuf, SafeFsError> {
+    let account_home = validate_owned_directory(account_home)?;
+    let local_home = validate_owned_directory(local_home)?;
+    if account_home == local_home {
+        return Err(SafeFsError::Conflict {
+            path: local_home,
+            reason: "local home must differ from account home",
+        });
+    }
+    match filesystem_kind(&local_home)? {
+        FilesystemKind::Local => Ok(local_home),
+        other => Err(SafeFsError::WrongFilesystem {
+            path: local_home,
+            found: other,
+        }),
+    }
+}
+
+pub fn ensure_owned_directory(path: &Path) -> Result<PathBuf, SafeFsError> {
+    use rustix::fs::mkdirat;
+
+    validate_absolute_path(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => return validate_owned_directory(path),
+        Ok(_) => {
+            return Err(SafeFsError::UnsafeType {
+                path: path.to_path_buf(),
+                expected: "an owned directory",
+            });
+        }
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(SafeFsError::Io {
+                action: "inspect directory",
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| invalid_path(path, "directory has no parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid_path(path, "directory has no final name"))?;
+    validate_single_component(Path::new(name))?;
+    ensure_owned_directory(parent_path)?;
+    let parent = DirectoryHandle::open(parent_path)?;
+    match mkdirat(
+        &parent.descriptor,
+        Path::new(name),
+        Mode::from_raw_mode(0o700),
+    ) {
+        Ok(()) => {}
+        Err(source) if source == rustix::io::Errno::EXIST => {}
+        Err(source) => {
+            return Err(SafeFsError::Io {
+                action: "create directory",
+                path: path.to_path_buf(),
+                source: io::Error::from_raw_os_error(source.raw_os_error()),
+            });
+        }
+    }
+    validate_owned_directory(path)
 }
 
 #[derive(Debug)]
@@ -430,5 +509,29 @@ mod tests {
             classify_filesystem_magic(0xffff_ffff),
             FilesystemKind::Unsupported(0xffff_ffff)
         );
+    }
+
+    #[test]
+    fn validates_distinct_local_home() {
+        let context = TestContext::new();
+        let local_home = context.root().join("local-home");
+        std::fs::create_dir(&local_home).unwrap();
+
+        assert_eq!(
+            validate_nfs_local_home(context.home(), &local_home).unwrap(),
+            local_home
+        );
+        assert!(validate_nfs_local_home(context.home(), context.home()).is_err());
+    }
+
+    #[test]
+    fn creates_owned_directory_without_following_symlinks() {
+        let context = TestContext::new();
+        let path = context.root().join("one/two/three");
+
+        assert_eq!(ensure_owned_directory(&path).unwrap(), path);
+        let alias = context.root().join("alias");
+        symlink(context.home(), &alias).unwrap();
+        assert!(ensure_owned_directory(&alias.join("child")).is_err());
     }
 }

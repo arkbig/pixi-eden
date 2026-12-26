@@ -59,3 +59,22 @@ fn runs_as_a_standalone_binary_from_an_empty_directory() {
         .expect("run standalone home-out invalid option");
     assert_eq!(invalid.status.code(), Some(2));
 }
+
+#[test]
+fn non_interactive_init_requires_a_preexisting_local_home() {
+    let context = TestContext::new();
+    let local_home = context.root().join("missing-local-home");
+
+    let output = context
+        .isolated_command(env!("CARGO_BIN_EXE_home-out"))
+        .args(["init", "--local-home"])
+        .arg(&local_home)
+        .output()
+        .expect("run non-interactive home-out init");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!local_home.exists());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("must exist before non-interactive init")
+    );
+}

@@ -196,6 +196,9 @@ dependencies = [
  "clap",
  "eden-core",
  "eden-test-support",
+ "rustix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

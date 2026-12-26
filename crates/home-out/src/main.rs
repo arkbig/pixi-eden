@@ -3,6 +3,8 @@ use eden_core::{AppError, AppResult, report_error};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod home;
+
 const PROGRAM: &str = "home-out";
 
 #[derive(Debug, Parser)]
@@ -36,9 +38,6 @@ struct InitArgs {
     /// Absolute path to the machine-local home.
     #[arg(long, value_name = "PATH")]
     local_home: PathBuf,
-    /// Create a missing local home after interactive confirmation.
-    #[arg(long)]
-    prompt: bool,
 }
 
 #[derive(Debug, Args)]
@@ -58,10 +57,10 @@ fn run() -> AppResult {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Command::Init(args)) => Err(AppError::not_implemented(format!(
-            "init --local-home {}",
-            args.local_home.display()
-        ))),
+        Some(Command::Init(args)) => {
+            println!("{}", home::init_from_environment(&args.local_home)?);
+            Ok(())
+        }
         Some(Command::Apply(_)) => Err(AppError::not_implemented("apply")),
         Some(Command::Status) => Err(AppError::not_implemented("status")),
         Some(Command::Version) => {

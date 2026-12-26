@@ -1,0 +1,414 @@
+use eden_core::atomic::{AtomicWrite, atomic_write, atomic_write_many};
+use eden_core::safe_fs::{
+    DirectoryHandle, ensure_owned_directory, validate_canonical_path, validate_nfs_local_home,
+    validate_owned_directory, validate_owned_regular_file,
+};
+use eden_core::{AppError, AppResult, ErrorKind};
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::fs;
+use std::io::{self, IsTerminal, Read};
+use std::path::{Path, PathBuf};
+
+const INIT_STATE_VERSION: u32 = 1;
+const SHELL_FILES: &[(&str, &str)] = &[
+    (".bashrc", "dot_bashrc"),
+    (".bash_profile", "dot_bash_profile"),
+    (".profile", "dot_profile"),
+    (".bash_logout", "dot_bash_logout"),
+    (".zshrc", "dot_zshrc"),
+    (".zprofile", "dot_zprofile"),
+    (".zlogin", "dot_zlogin"),
+    (".zlogout", "dot_zlogout"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitState {
+    pub state_version: u32,
+    pub account_home: PathBuf,
+    pub local_home: PathBuf,
+    pub source: PathBuf,
+    pub persistent_state: PathBuf,
+    pub cache: PathBuf,
+    pub seeded_files: Vec<String>,
+}
+
+pub fn init_from_environment(local_home: &Path) -> AppResult<String> {
+    let account_home = environment_path("HOME", None)?;
+    let default_data_home = account_home.join(".local/share");
+    let xdg_data_home = environment_path("XDG_DATA_HOME", Some(&default_data_home))?;
+    if !local_home.exists() {
+        confirm_missing_local_home(local_home)?;
+    }
+    init(&account_home, &xdg_data_home, local_home)
+}
+
+pub fn init(account_home: &Path, xdg_data_home: &Path, local_home: &Path) -> AppResult<String> {
+    let account_home = validate_owned_directory(account_home).map_err(AppError::from)?;
+    let local_home = validate_nfs_local_home(&account_home, local_home).map_err(AppError::from)?;
+    ensure_owned_directory(xdg_data_home).map_err(AppError::from)?;
+    let xdg_data_home = validate_canonical_path(xdg_data_home).map_err(AppError::from)?;
+    let management_root =
+        ensure_owned_directory(&xdg_data_home.join("home-out")).map_err(AppError::from)?;
+    let source = management_root.join("source");
+
+    let state_root = ensure_owned_directory(&local_home.join(".local/state/home-out"))
+        .map_err(AppError::from)?;
+    let cache =
+        ensure_owned_directory(&local_home.join(".cache/home-out")).map_err(AppError::from)?;
+    let persistent_state = state_root.join("chezmoi-state.json");
+    let state_file = state_root.join("init.json");
+
+    let existing_state = if state_file.exists() {
+        Some(load_state(&state_file)?)
+    } else {
+        None
+    };
+    if let Some(state) = &existing_state {
+        validate_state_identity(
+            state,
+            &account_home,
+            &local_home,
+            &source,
+            &persistent_state,
+            &cache,
+        )?;
+        validate_owned_directory(&state.source).map_err(AppError::from)?;
+        return Ok(format!(
+            "home-out is already initialized for {}",
+            local_home.display()
+        ));
+    }
+
+    let source_existed = source.exists();
+    let seeded_files = if source_existed {
+        validate_owned_directory(&source).map_err(AppError::from)?;
+        Vec::new()
+    } else {
+        ensure_owned_directory(&source).map_err(AppError::from)?;
+        match seed_source(&account_home, &source) {
+            Ok(files) => files,
+            Err(original) => {
+                if let Err(cleanup) = fs::remove_dir(&source) {
+                    return Err(AppError::new(
+                        ErrorKind::System,
+                        format!(
+                            "{original}; could not remove incomplete source {}: {cleanup}",
+                            source.display()
+                        ),
+                    ));
+                }
+                return Err(original);
+            }
+        }
+    };
+
+    let state = InitState {
+        state_version: INIT_STATE_VERSION,
+        account_home,
+        local_home: local_home.clone(),
+        source,
+        persistent_state,
+        cache,
+        seeded_files,
+    };
+    let serialized = serde_json::to_vec_pretty(&state).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not encode home-out state: {error}"),
+        )
+    })?;
+    atomic_write(AtomicWrite::new(&state_file, &serialized, 0o600)).map_err(AppError::from)?;
+    if source_existed {
+        Ok(format!(
+            "home-out initialized using the existing source at {}",
+            state.source.display()
+        ))
+    } else {
+        Ok(format!(
+            "home-out initialized for {} ({} files seeded)",
+            local_home.display(),
+            state.seeded_files.len()
+        ))
+    }
+}
+
+fn seed_source(account_home: &Path, source: &Path) -> AppResult<Vec<String>> {
+    let account = DirectoryHandle::open(account_home).map_err(AppError::from)?;
+    let mut files = Vec::new();
+    for (shell_name, source_name) in SHELL_FILES {
+        let shell_path = account_home.join(shell_name);
+        match fs::symlink_metadata(&shell_path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(AppError::new(
+                    ErrorKind::User,
+                    format!("unsafe shell source file type: {}", shell_path.display()),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(AppError::new(
+                    ErrorKind::System,
+                    format!("could not inspect {}: {error}", shell_path.display()),
+                ));
+            }
+        }
+        let mut file = account
+            .open_regular_file(Path::new(shell_name))
+            .map_err(AppError::from)?;
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents).map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!("could not read {}: {error}", shell_path.display()),
+            )
+        })?;
+        files.push((source.join(source_name), contents, shell_name.to_owned()));
+    }
+
+    let writes: Vec<_> = files
+        .iter()
+        .map(|(path, contents, _)| AtomicWrite::new(path, contents, 0o600))
+        .collect();
+    atomic_write_many(&writes).map_err(AppError::from)?;
+    Ok(files
+        .into_iter()
+        .map(|(_, _, shell_name)| shell_name.to_owned())
+        .collect())
+}
+
+fn load_state(path: &Path) -> AppResult<InitState> {
+    validate_owned_regular_file(path).map_err(AppError::from)?;
+    let (parent, name) = split_file(path)?;
+    let directory = DirectoryHandle::open(parent).map_err(AppError::from)?;
+    let mut file = directory.open_regular_file(name).map_err(AppError::from)?;
+    let mut serialized = Vec::new();
+    file.read_to_end(&mut serialized).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not read {}: {error}", path.display()),
+        )
+    })?;
+    let state: InitState = serde_json::from_slice(&serialized).map_err(|error| {
+        AppError::new(
+            ErrorKind::User,
+            format!("invalid home-out state {}: {error}", path.display()),
+        )
+    })?;
+    if state.state_version != INIT_STATE_VERSION {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "unsupported home-out state version: {}",
+                state.state_version
+            ),
+        ));
+    }
+    Ok(state)
+}
+
+fn validate_state_identity(
+    state: &InitState,
+    account_home: &Path,
+    local_home: &Path,
+    source: &Path,
+    persistent_state: &Path,
+    cache: &Path,
+) -> AppResult {
+    let paths = [
+        (&state.account_home, account_home, "account home"),
+        (&state.local_home, local_home, "local home"),
+        (&state.source, source, "source"),
+        (
+            &state.persistent_state,
+            persistent_state,
+            "persistent state",
+        ),
+        (&state.cache, cache, "cache"),
+    ];
+    for (saved, expected, label) in paths {
+        if saved != expected {
+            return Err(AppError::new(
+                ErrorKind::User,
+                format!(
+                    "cannot change {label} during re-initialization: {} != {}",
+                    saved.display(),
+                    expected.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn environment_path(name: &str, default: Option<&Path>) -> AppResult<PathBuf> {
+    let value = match env::var_os(name) {
+        Some(value) => PathBuf::from(value),
+        None => default
+            .map(Path::to_path_buf)
+            .ok_or_else(|| AppError::new(ErrorKind::User, format!("{name} is not set")))?,
+    };
+    if !value.is_absolute() {
+        return Err(AppError::new(
+            ErrorKind::Usage,
+            format!("{name} must be an absolute path: {}", value.display()),
+        ));
+    }
+    Ok(value)
+}
+
+fn confirm_missing_local_home(local_home: &Path) -> AppResult {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "local home must exist before non-interactive init: {}",
+                local_home.display()
+            ),
+        ));
+    }
+    eprint!(
+        "[home-out] local home does not exist. Create {}? [y/N] ",
+        local_home.display()
+    );
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer).map_err(|error| {
+        AppError::new(
+            ErrorKind::User,
+            format!("could not read confirmation: {error}"),
+        )
+    })?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "local home creation was declined",
+        ));
+    }
+    let parent = local_home
+        .parent()
+        .ok_or_else(|| AppError::new(ErrorKind::Usage, "local home has no parent directory"))?;
+    let canonical_parent = fs::canonicalize(parent).map_err(|error| {
+        AppError::new(
+            ErrorKind::User,
+            format!(
+                "could not resolve local home parent {}: {error}",
+                parent.display()
+            ),
+        )
+    })?;
+    if canonical_parent != parent {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!("local home parent is not canonical: {}", parent.display()),
+        ));
+    }
+    fs::create_dir(local_home).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not create {}: {error}", local_home.display()),
+        )
+    })?;
+    Ok(())
+}
+
+fn split_file(path: &Path) -> AppResult<(&Path, &Path)> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::new(ErrorKind::User, "state path has no parent"))?;
+    let name = path
+        .file_name()
+        .map(Path::new)
+        .ok_or_else(|| AppError::new(ErrorKind::User, "state path has no file name"))?;
+    Ok((parent, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eden_test_support::TestContext;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn paths(context: &TestContext) -> (PathBuf, PathBuf, PathBuf) {
+        let account_home = context.home().to_path_buf();
+        let xdg_data_home = context.root().join("xdg-data-init");
+        let local_home = context.root().join("local-home");
+        std::fs::create_dir(&local_home).unwrap();
+        (account_home, xdg_data_home, local_home)
+    }
+
+    #[test]
+    fn init_seeds_eight_existing_files_and_is_idempotent() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        for (name, _) in SHELL_FILES {
+            std::fs::write(account_home.join(name), format!("source {name}")).unwrap();
+        }
+
+        init(&account_home, &xdg_data_home, &local_home).unwrap();
+        let state_file = local_home.join(".local/state/home-out/init.json");
+        let state = load_state(&state_file).unwrap();
+        assert_eq!(state.seeded_files.len(), SHELL_FILES.len());
+        assert_eq!(
+            std::fs::read(state.source.join("dot_bashrc")).unwrap(),
+            b"source .bashrc"
+        );
+        init(&account_home, &xdg_data_home, &local_home).unwrap();
+        assert_eq!(load_state(&state_file).unwrap(), state);
+    }
+
+    #[test]
+    fn existing_source_is_preserved() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        let source = ensure_owned_directory(&xdg_data_home.join("home-out/source")).unwrap();
+        let marker = source.join("custom");
+        std::fs::write(&marker, b"keep").unwrap();
+
+        init(&account_home, &xdg_data_home, &local_home).unwrap();
+
+        assert_eq!(std::fs::read(marker).unwrap(), b"keep");
+        assert!(!source.join("dot_bashrc").exists());
+    }
+
+    #[test]
+    fn rejects_symlink_and_special_source_files_before_seeding() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        let target = context.write_fixture("target", "target");
+        std::os::unix::fs::symlink(target, account_home.join(".bashrc")).unwrap();
+
+        assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
+        assert!(!xdg_data_home.join("home-out/source/dot_bashrc").exists());
+        assert!(!xdg_data_home.join("home-out/source").exists());
+
+        std::fs::remove_file(account_home.join(".bashrc")).unwrap();
+        std::fs::write(account_home.join(".bashrc"), b"unreadable").unwrap();
+        std::fs::set_permissions(
+            account_home.join(".bashrc"),
+            fs::Permissions::from_mode(0o0),
+        )
+        .unwrap();
+        assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
+        assert!(!xdg_data_home.join("home-out/source").exists());
+
+        std::fs::remove_file(account_home.join(".bashrc")).unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            account_home.join(".profile"),
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
+        assert!(!xdg_data_home.join("home-out/source").exists());
+    }
+
+    #[test]
+    fn rejects_equal_local_home() {
+        let context = TestContext::new();
+        let xdg_data_home = context.root().join("xdg-data-init");
+
+        assert!(init(context.home(), &xdg_data_home, context.home()).is_err());
+    }
+}

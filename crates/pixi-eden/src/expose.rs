@@ -531,6 +531,12 @@ fn validate_destination_mode(state: &State, destination: &Path) -> AppResult {
 pub fn try_dispatch_invocation() -> Option<i32> {
     let invocation = std::env::args_os().next()?;
     let invocation = Path::new(&invocation);
+    if invocation.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        !name.starts_with("docker-")
+    }) {
+        return None;
+    }
     if invocation
         .file_name()
         .is_none_or(|name| name == "pixi-eden")

@@ -6,6 +6,7 @@ use eden_core::{AppError, AppResult, ErrorKind};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -31,11 +32,20 @@ pub fn run(command: &[OsString]) -> AppResult {
 }
 
 fn run_managed(command: &[OsString], state: &State, runtime: &RuntimeEnvironment) -> AppResult {
+    managed_with_lease(command, state, runtime, LeaseKind::Run)
+}
+
+fn managed_with_lease(
+    command: &[OsString],
+    state: &State,
+    runtime: &RuntimeEnvironment,
+    kind: LeaseKind,
+) -> AppResult {
     let lease_dir =
         ensure_owned_directory(&state.state_dir.join("leases")).map_err(AppError::from)?;
     let registry = LeaseRegistry::new(lease_dir, &state.machine_id, state.generation)
         .map_err(AppError::from)?;
-    let lease = registry.acquire(LeaseKind::Run).map_err(AppError::from)?;
+    let lease = registry.acquire(kind).map_err(AppError::from)?;
     let result = run_with_environment(command, runtime);
     match (result, lease.release()) {
         (Ok(()), Ok(())) => Ok(()),
@@ -49,6 +59,37 @@ fn run_managed(command: &[OsString], state: &State, runtime: &RuntimeEnvironment
             format!("{original}; lease release also failed: {release}"),
         )),
     }
+}
+
+pub fn shell() -> AppResult {
+    shell_preflight(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        env::var_os("PIXI_EDEN_ACTIVE_RUNTIME").is_some(),
+    )?;
+    let state = state_from_environment()?;
+    let runtime = environment_from_state(&state);
+    managed_with_lease(
+        &[OsString::from("/bin/bash"), OsString::from("-i")],
+        &state,
+        &runtime,
+        LeaseKind::Shell,
+    )
+}
+
+fn shell_preflight(has_tty: bool, active_runtime: bool) -> AppResult {
+    if !has_tty {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "shell requires an interactive TTY",
+        ));
+    }
+    if active_runtime {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "PixiEden is already active; nested shells are not supported",
+        ));
+    }
+    Ok(())
 }
 
 fn run_with_environment(command: &[OsString], runtime: &RuntimeEnvironment) -> AppResult {
@@ -514,5 +555,22 @@ find "$(dirname "$PIXI_EDEN_STATE_FILE")/leases" \
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn shell_preflight_requires_tty_and_rejects_nesting() {
+        assert!(
+            shell_preflight(false, false)
+                .unwrap_err()
+                .to_string()
+                .contains("interactive TTY")
+        );
+        assert!(
+            shell_preflight(true, true)
+                .unwrap_err()
+                .to_string()
+                .contains("nested shells")
+        );
+        shell_preflight(true, false).unwrap();
     }
 }

@@ -156,7 +156,7 @@ fn run() -> AppResult {
     let cli = Cli::parse();
 
     match cli.command {
-        None | Some(Command::Shell) => Err(AppError::not_implemented("shell")),
+        None | Some(Command::Shell) => runtime::shell(),
         Some(Command::Install(args)) => {
             println!("{}", install::install(&args)?);
             Ok(())

@@ -73,3 +73,13 @@ fn run_requires_a_command_with_usage_status() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn shell_rejects_non_interactive_input() {
+    let context = TestContext::new();
+    let output = run(&context, &["shell"], None);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("interactive TTY"));
+}

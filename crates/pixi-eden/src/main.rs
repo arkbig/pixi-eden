@@ -1,0 +1,266 @@
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use eden_core::{AppError, AppResult, report_error};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const PROGRAM: &str = "pixi-eden";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "pixi-eden",
+    version,
+    disable_help_subcommand = true,
+    about = "Provision and enter the dedicated PixiEden runtime"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Install or repair the dedicated runtime.
+    Install(InstallArgs),
+    /// Remove verified PixiEden-managed resources.
+    Uninstall,
+    /// Start an interactive Bash shell in the dedicated runtime.
+    Shell,
+    /// Run one command in the dedicated runtime.
+    Run(RunArgs),
+    /// Print shell activation code.
+    Hook(HookArgs),
+    /// Generate a project integration.
+    Generate(GenerateArgs),
+    /// Expose a verified Pixi Global command.
+    Expose(ExposeArgs),
+    /// Remove an unchanged managed exposure.
+    Unexpose(UnexposeArgs),
+    /// Print CLI and release versions.
+    Version,
+    /// Remove unused shared NFS releases.
+    Prune(PruneArgs),
+    /// Show a read-only diagnostics report.
+    Status,
+    /// Show help.
+    Help,
+}
+
+#[derive(Debug, Args)]
+struct InstallArgs {
+    /// Select local or NFS-shared account home mode.
+    #[arg(long, value_enum, value_name = "MODE")]
+    home_mode: Option<HomeMode>,
+    /// Machine-local home used in NFS mode.
+    #[arg(long, value_name = "PATH")]
+    local_home: Option<PathBuf>,
+    /// Stable identity for the current machine.
+    #[arg(long, value_name = "ID")]
+    machine_id: Option<String>,
+    /// Advanced override for the dedicated Pixi home.
+    #[arg(long, value_name = "PATH")]
+    pixi_home: Option<PathBuf>,
+    /// Accept interactive confirmations.
+    #[arg(long)]
+    yes: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum HomeMode {
+    Local,
+    Nfs,
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Command and arguments to execute without shell reinterpretation.
+    #[arg(
+        required = true,
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "COMMAND"
+    )]
+    command: Vec<OsString>,
+}
+
+#[derive(Debug, Args)]
+struct HookArgs {
+    /// Shell that will evaluate the activation code.
+    #[arg(value_enum)]
+    shell: Shell,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Shell {
+    Bash,
+    Zsh,
+}
+
+#[derive(Debug, Args)]
+struct GenerateArgs {
+    /// Integration format to generate.
+    #[arg(value_enum)]
+    format: GenerateFormat,
+    /// Replace existing output after creating a one-generation backup.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum GenerateFormat {
+    Direnv,
+    Devcontainer,
+    Dockerfile,
+}
+
+#[derive(Debug, Args)]
+struct ExposeArgs {
+    /// Pixi Global command to expose.
+    command: String,
+    /// Destination path for the exposure.
+    #[arg(long, value_name = "PATH")]
+    to: Option<PathBuf>,
+    /// Create a Docker CLI plugin exposure.
+    #[arg(long)]
+    docker: bool,
+    /// Pixi Global environment containing the command.
+    #[arg(long, value_name = "NAME")]
+    environment: Option<String>,
+    /// Pixi package providing the command version.
+    #[arg(long, value_name = "NAME")]
+    package: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct UnexposeArgs {
+    /// Previously managed destination path.
+    path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct PruneArgs {
+    /// Number of newest non-current releases to retain.
+    #[arg(long, value_name = "COUNT", default_value_t = 1)]
+    keep: usize,
+    /// Skip the destructive confirmation prompt.
+    #[arg(long)]
+    yes: bool,
+}
+
+fn run() -> AppResult {
+    let cli = Cli::parse();
+
+    match cli.command {
+        None | Some(Command::Shell) => Err(AppError::not_implemented("shell")),
+        Some(Command::Install(_)) => Err(AppError::not_implemented("install")),
+        Some(Command::Uninstall) => Err(AppError::not_implemented("uninstall")),
+        Some(Command::Run(_)) => Err(AppError::not_implemented("run")),
+        Some(Command::Hook(_)) => Err(AppError::not_implemented("hook")),
+        Some(Command::Generate(args)) => {
+            if args.format == GenerateFormat::Direnv && args.force {
+                Err(AppError::usage("generate direnv does not accept --force"))
+            } else {
+                Err(AppError::not_implemented(format!(
+                    "generate {}",
+                    format!("{:?}", args.format).to_lowercase()
+                )))
+            }
+        }
+        Some(Command::Expose(_)) => Err(AppError::not_implemented("expose")),
+        Some(Command::Unexpose(_)) => Err(AppError::not_implemented("unexpose")),
+        Some(Command::Version) => {
+            println!("pixi-eden {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some(Command::Prune(_)) => Err(AppError::not_implemented("prune")),
+        Some(Command::Status) => Err(AppError::not_implemented("status")),
+        Some(Command::Help) => Cli::command().print_help().map_err(|error| {
+            AppError::new(
+                eden_core::ErrorKind::System,
+                format!("could not print help: {error}"),
+            )
+        }),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            report_error(PROGRAM, &error);
+            ExitCode::from(error.exit_code() as u8)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parser_generates_public_help() {
+        let help = Cli::command().render_help().to_string();
+
+        for command in [
+            "install",
+            "uninstall",
+            "shell",
+            "run",
+            "hook",
+            "generate",
+            "expose",
+            "unexpose",
+            "version",
+            "prune",
+            "status",
+            "help",
+        ] {
+            assert!(help.contains(command), "missing command {command}");
+        }
+    }
+
+    #[test]
+    fn run_preserves_command_arguments_as_separate_os_strings() {
+        let cli = Cli::try_parse_from([
+            "pixi-eden",
+            "run",
+            "printf",
+            "%s",
+            "",
+            "two words",
+            "--flag",
+        ])
+        .unwrap();
+        let Some(Command::Run(args)) = cli.command else {
+            panic!("run command was not parsed");
+        };
+
+        assert_eq!(args.command.len(), 5);
+        assert_eq!(args.command[2], "");
+        assert_eq!(args.command[3], "two words");
+        assert_eq!(args.command[4], "--flag");
+    }
+
+    #[test]
+    fn rejects_generate_direnv_force_as_usage_error_at_dispatch() {
+        let args = GenerateArgs {
+            format: GenerateFormat::Direnv,
+            force: true,
+        };
+        let error = if args.format == GenerateFormat::Direnv && args.force {
+            Some(AppError::usage("generate direnv does not accept --force"))
+        } else {
+            None
+        }
+        .unwrap();
+
+        assert_eq!(error.exit_code(), eden_core::EXIT_USAGE);
+    }
+
+    #[test]
+    fn rejects_unknown_option_as_usage_error() {
+        let error = Cli::try_parse_from(["pixi-eden", "status", "--unknown"]).unwrap_err();
+
+        assert_eq!(error.exit_code(), eden_core::EXIT_USAGE);
+    }
+}

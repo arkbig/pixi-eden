@@ -1,0 +1,15 @@
+[package]
+name = "pixi-eden"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pixi-eden"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+eden-core.workspace = true

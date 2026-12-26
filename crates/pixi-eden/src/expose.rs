@@ -589,14 +589,15 @@ fn dispatch_plugin_with_state(
         )
     })?;
     let version = resolve_package_version(state, &record.environment, package)?;
-    if arguments
+    let plugin_arguments = docker_plugin_arguments(&record.command, arguments);
+    if plugin_arguments
         .first()
         .is_some_and(|argument| argument == "docker-cli-plugin-metadata")
     {
-        return plugin_metadata(&record, arguments, &version);
+        return plugin_metadata(&record, plugin_arguments, &version);
     }
-    if is_version_query(&record.command, arguments) {
-        return print_plugin_version(&record.command, arguments, &version);
+    if is_version_query(&record.command, plugin_arguments) {
+        return print_plugin_version(&record.command, plugin_arguments, &version);
     }
     let status = Command::new(&record.target)
         .args(arguments)
@@ -609,6 +610,28 @@ fn dispatch_plugin_with_state(
             )
         })?;
     Ok(child_exit_code(status))
+}
+
+fn docker_plugin_arguments<'a>(
+    command: &str,
+    arguments: &'a [std::ffi::OsString],
+) -> &'a [std::ffi::OsString] {
+    let mut offset = 0;
+    while offset < arguments.len() {
+        match arguments[offset].to_string_lossy().as_ref() {
+            "--config" => offset += 2,
+            "--debug" => offset += 1,
+            _ => break,
+        }
+    }
+    let plugin = command.strip_prefix("docker-").unwrap_or(command);
+    if arguments
+        .get(offset)
+        .is_some_and(|argument| argument == plugin)
+    {
+        offset += 1;
+    }
+    &arguments[offset.min(arguments.len())..]
 }
 
 fn plugin_metadata(
@@ -667,22 +690,14 @@ fn plugin_metadata_text(
 }
 
 fn is_version_query(command: &str, arguments: &[std::ffi::OsString]) -> bool {
-    let plugin = command.strip_prefix("docker-").unwrap_or(command);
-    let prefix = if arguments
+    let _ = command;
+    if !arguments
         .first()
         .is_some_and(|argument| argument == "version")
     {
-        0
-    } else if arguments.first().is_some_and(|argument| argument == plugin)
-        && arguments
-            .get(1)
-            .is_some_and(|argument| argument == "version")
-    {
-        1
-    } else {
         return false;
-    };
-    arguments.iter().skip(prefix + 1).all(|argument| {
+    }
+    arguments.iter().skip(1).all(|argument| {
         matches!(
             argument.to_string_lossy().as_ref(),
             "--short" | "--format=json" | "--format" | "json"
@@ -988,6 +1003,14 @@ mod tests {
                 std::ffi::OsString::from("version"),
             ]
         ));
+        let docker_arguments = [
+            std::ffi::OsString::from("--config"),
+            std::ffi::OsString::from("/tmp/docker"),
+            std::ffi::OsString::from("buildx"),
+            std::ffi::OsString::from("version"),
+        ];
+        let normalized = docker_plugin_arguments("docker-buildx", &docker_arguments);
+        assert_eq!(normalized[0], "version");
     }
 
     #[test]

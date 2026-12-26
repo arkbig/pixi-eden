@@ -29,6 +29,7 @@ const DIRENV_URL: &str =
 const DIRENV_SHA256: &str = "148820a187930d36ca6a204504e5cdb30d8396cd1a97e64c3b3f10d793c11247";
 const DOWNLOAD_LIMIT: u64 = 50 * 1024 * 1024;
 const TRANSACTION_NAME: &str = "install-transaction-v1.json";
+const FINALIZED_TRANSACTION_NAME: &str = "install-transaction-finalized-v1.json";
 
 trait Downloader {
     fn fetch(&self, url: &str) -> AppResult<Vec<u8>>;
@@ -378,9 +379,7 @@ fn install_with(
         }
         return Err(AppError::from(original));
     }
-    let transaction_hash =
-        eden_core::state::sha256_file(&transaction_path).map_err(AppError::from)?;
-    remove_verified_regular(&transaction_path, &transaction_hash).map_err(AppError::from)?;
+    finalize_install_transaction(&paths)?;
     Ok(format!(
         "Installed Pixi {PIXI_VERSION} and direnv {DIRENV_VERSION} at {}",
         paths.data_dir.display()
@@ -478,12 +477,34 @@ fn install_transaction(
 }
 
 fn recover_install_transaction(paths: &InstallPaths) -> AppResult {
+    let finalized_path = paths.state_dir.join(FINALIZED_TRANSACTION_NAME);
     let transaction_path = paths.state_dir.join(TRANSACTION_NAME);
+    if finalized_path.exists() || fs::symlink_metadata(&finalized_path).is_ok() {
+        let transaction = load_install_transaction(&finalized_path, paths)?;
+        recover_finalized_transaction(&transaction)?;
+        remove_transaction_file(&transaction_path)?;
+        remove_transaction_file(&finalized_path)?;
+        return Ok(());
+    }
     if !transaction_path.exists() && fs::symlink_metadata(&transaction_path).is_err() {
         return Ok(());
     }
-    validate_owned_regular_file(&transaction_path).map_err(AppError::from)?;
-    let serialized = fs::read(&transaction_path).map_err(|error| {
+    let transaction = load_install_transaction(&transaction_path, paths)?;
+    for entry in &transaction.entries {
+        match &entry.original_sha256 {
+            Some(original) => recover_existing_entry(entry, original)?,
+            None => recover_fresh_entry(entry)?,
+        }
+    }
+    remove_transaction_file(&transaction_path)
+}
+
+fn load_install_transaction(
+    transaction_path: &Path,
+    paths: &InstallPaths,
+) -> AppResult<InstallTransaction> {
+    validate_owned_regular_file(transaction_path).map_err(AppError::from)?;
+    let serialized = fs::read(transaction_path).map_err(|error| {
         AppError::new(
             ErrorKind::System,
             format!(
@@ -510,15 +531,60 @@ fn recover_install_transaction(paths: &InstallPaths) -> AppResult {
     }
     for entry in &transaction.entries {
         validate_transaction_entry(entry, paths)?;
-        match &entry.original_sha256 {
-            Some(original) => recover_existing_entry(entry, original)?,
-            None => recover_fresh_entry(entry)?,
+    }
+    Ok(transaction)
+}
+
+fn finalize_install_transaction(paths: &InstallPaths) -> AppResult {
+    let transaction_path = paths.state_dir.join(TRANSACTION_NAME);
+    let finalized_path = paths.state_dir.join(FINALIZED_TRANSACTION_NAME);
+    let transaction = load_install_transaction(&transaction_path, paths)?;
+    let serialized = serde_json::to_vec_pretty(&transaction).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not encode finalized install transaction: {error}"),
+        )
+    })?;
+    atomic_write(AtomicWrite::new(&finalized_path, &serialized, 0o600)).map_err(AppError::from)?;
+    recover_finalized_transaction(&transaction)?;
+    remove_transaction_file(&transaction_path)?;
+    remove_transaction_file(&finalized_path)
+}
+
+fn recover_finalized_transaction(transaction: &InstallTransaction) -> AppResult {
+    for entry in &transaction.entries {
+        let replacement = eden_core::state::sha256_file(&entry.path).map_err(AppError::from)?;
+        if replacement != entry.replacement_sha256 {
+            return Err(AppError::new(
+                ErrorKind::User,
+                format!(
+                    "finalized install artifact changed: {}",
+                    entry.path.display()
+                ),
+            ));
+        }
+        if entry.backup.exists() || fs::symlink_metadata(&entry.backup).is_ok() {
+            let original = entry.original_sha256.as_deref().ok_or_else(|| {
+                AppError::new(
+                    ErrorKind::User,
+                    format!(
+                        "fresh finalized transaction unexpectedly has a backup: {}",
+                        entry.backup.display()
+                    ),
+                )
+            })?;
+            remove_verified_regular(&entry.backup, original).map_err(AppError::from)?;
         }
     }
-    let transaction_hash =
-        eden_core::state::sha256_file(&transaction_path).map_err(AppError::from)?;
-    remove_verified_regular(&transaction_path, &transaction_hash).map_err(AppError::from)?;
     Ok(())
+}
+
+fn remove_transaction_file(path: &Path) -> AppResult {
+    if !path.exists() && fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let hash = eden_core::state::sha256_file(path).map_err(AppError::from)?;
+    remove_verified_regular(path, &hash).map_err(AppError::from)
 }
 
 fn validate_transaction_entry(entry: &InstallTransactionEntry, paths: &InstallPaths) -> AppResult {
@@ -675,7 +741,7 @@ fn choose_reinstall_mode(
 fn confirm_initialize(mut input: impl BufRead, mut output: impl Write) -> AppResult {
     write!(
         output,
-        "[pixi-eden] Initialize replaces verified managed artifacts and keeps backups. Continue? [y/N] "
+        "[pixi-eden] Initialize atomically replaces verified managed artifacts using rollback backups. Continue? [y/N] "
     )
     .and_then(|()| output.flush())
     .map_err(|error| {
@@ -1154,7 +1220,7 @@ mod tests {
         install_with(
             &request,
             &downloader,
-            spec,
+            spec.clone(),
             b"pixi-eden-cli",
             InstallAction::Fresh,
         )
@@ -1208,7 +1274,7 @@ mod tests {
         install_with(
             &request,
             &downloader,
-            spec,
+            spec.clone(),
             b"pixi-eden-v2",
             InstallAction::Initialize,
         )
@@ -1217,13 +1283,23 @@ mod tests {
         let state_after = eden_core::state::load(&paths.state_file, &paths.state_dir).unwrap();
         assert_eq!(state_after.generation, state_before.generation + 1);
         assert_eq!(fs::read(&paths.binary_path).unwrap(), b"pixi-eden-v2");
-        assert_eq!(
-            fs::read(paths.binary_path.with_extension("bak")).unwrap(),
-            b"pixi-eden-v1"
-        );
-        let mut state_backup = paths.state_file.into_os_string();
+        assert!(!paths.binary_path.with_extension("bak").exists());
+        let mut state_backup = paths.state_file.clone().into_os_string();
         state_backup.push(".bak");
-        assert!(PathBuf::from(state_backup).exists());
+        assert!(!PathBuf::from(state_backup).exists());
+        assert!(!paths.state_dir.join(TRANSACTION_NAME).exists());
+        assert!(!paths.state_dir.join(FINALIZED_TRANSACTION_NAME).exists());
+        install_with(
+            &request,
+            &downloader,
+            spec,
+            b"pixi-eden-v3",
+            InstallAction::Initialize,
+        )
+        .unwrap();
+        let state_after_second =
+            eden_core::state::load(&paths.state_file, &paths.state_dir).unwrap();
+        assert_eq!(state_after_second.generation, state_after.generation + 1);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::chezmoi::Chezmoi;
+use eden_core::atomic::remove_verified_regular;
 use eden_core::atomic::{AtomicWrite, atomic_write, atomic_write_many};
 use eden_core::lock::{LockKind, ShortLock};
 use eden_core::safe_fs::{
@@ -13,6 +14,7 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 const INIT_STATE_VERSION: u32 = 1;
+const SOURCE_MARKER: &str = ".source-init-v1";
 const SHELL_FILES: &[(&str, &str)] = &[
     (".bashrc", "dot_bashrc"),
     (".bash_profile", "dot_bash_profile"),
@@ -77,13 +79,26 @@ pub fn init(account_home: &Path, xdg_data_home: &Path, local_home: &Path) -> App
             &cache,
         )?;
         validate_owned_directory(&state.source).map_err(AppError::from)?;
+        remove_source_marker_if_valid(&management_root, &state.source)?;
         return Ok(format!(
             "home-out is already initialized for {}",
             local_home.display()
         ));
     }
 
-    let source_existed = source.exists();
+    let source_marker = management_root.join(SOURCE_MARKER);
+    let marker_existed = source_marker.exists() || fs::symlink_metadata(&source_marker).is_ok();
+    if marker_existed {
+        validate_source_marker(&source_marker, &source)?;
+    } else if !source.exists() {
+        atomic_write(AtomicWrite::new(
+            &source_marker,
+            source.as_os_str().as_encoded_bytes(),
+            0o600,
+        ))
+        .map_err(AppError::from)?;
+    }
+    let source_existed = source.exists() && !marker_existed;
     let seeded_files = if source_existed {
         validate_owned_directory(&source).map_err(AppError::from)?;
         Vec::new()
@@ -122,6 +137,7 @@ pub fn init(account_home: &Path, xdg_data_home: &Path, local_home: &Path) -> App
         )
     })?;
     atomic_write(AtomicWrite::new(&state_file, &serialized, 0o600)).map_err(AppError::from)?;
+    remove_source_marker_if_valid(&management_root, &state.source)?;
     if source_existed {
         Ok(format!(
             "home-out initialized using the existing source at {}",
@@ -165,8 +181,17 @@ fn apply_with_chezmoi(
         .parent()
         .expect("state file path has a parent")
         .join(".apply.lock");
-    let lock =
-        ShortLock::acquire(&lock_path, LockKind::Apply, "home-out").map_err(AppError::from)?;
+    let lock = match ShortLock::acquire(&lock_path, LockKind::Apply, "home-out") {
+        Ok(lock) => lock,
+        Err(eden_core::lock::LockError::Unavailable {
+            status: eden_core::lock::LockStatus::Stale,
+            ..
+        }) => {
+            eden_core::lock::recover_stale_lock(&lock_path).map_err(AppError::from)?;
+            ShortLock::acquire(&lock_path, LockKind::Apply, "home-out").map_err(AppError::from)?
+        }
+        Err(error) => return Err(AppError::from(error)),
+    };
     let apply = chezmoi.apply(state, force, dry_run);
     match (apply, lock.release()) {
         (Ok(()), Ok(())) => Ok(if dry_run {
@@ -293,6 +318,7 @@ fn seed_source(account_home: &Path, source: &Path) -> AppResult<Vec<String>> {
                     format!("unsafe shell source file type: {}", shell_path.display()),
                 ));
             }
+
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(AppError::new(
@@ -323,6 +349,36 @@ fn seed_source(account_home: &Path, source: &Path) -> AppResult<Vec<String>> {
         .into_iter()
         .map(|(_, _, shell_name)| shell_name.to_owned())
         .collect())
+}
+
+fn validate_source_marker(marker: &Path, source: &Path) -> AppResult {
+    validate_owned_regular_file(marker).map_err(AppError::from)?;
+    let contents = fs::read(marker).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!(
+                "could not read source transaction marker {}: {error}",
+                marker.display()
+            ),
+        )
+    })?;
+    if contents != source.as_os_str().as_encoded_bytes() {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "source transaction marker points to a different path",
+        ));
+    }
+    Ok(())
+}
+
+fn remove_source_marker_if_valid(management_root: &Path, source: &Path) -> AppResult {
+    let marker = management_root.join(SOURCE_MARKER);
+    if !marker.exists() && fs::symlink_metadata(&marker).is_err() {
+        return Ok(());
+    }
+    validate_source_marker(&marker, source)?;
+    let hash = eden_core::state::sha256_file(&marker).map_err(AppError::from)?;
+    remove_verified_regular(&marker, &hash).map_err(AppError::from)
 }
 
 fn load_state(path: &Path) -> AppResult<InitState> {
@@ -660,6 +716,26 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
     }
 
     #[test]
+    fn init_resumes_a_source_directory_left_by_an_interruption() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        std::fs::write(account_home.join(".bashrc"), b"seeded").unwrap();
+        let management_root = ensure_owned_directory(&xdg_data_home.join("home-out")).unwrap();
+        let source = ensure_owned_directory(&management_root.join("source")).unwrap();
+        atomic_write(AtomicWrite::new(
+            &management_root.join(SOURCE_MARKER),
+            source.as_os_str().as_encoded_bytes(),
+            0o600,
+        ))
+        .unwrap();
+
+        init(&account_home, &xdg_data_home, &local_home).unwrap();
+
+        assert_eq!(std::fs::read(source.join("dot_bashrc")).unwrap(), b"seeded");
+        assert!(!management_root.join(SOURCE_MARKER).exists());
+    }
+
+    #[test]
     fn status_reports_initialized_paths_even_without_chezmoi() {
         let context = TestContext::new();
         let (account_home, xdg_data_home, local_home) = paths(&context);
@@ -673,5 +749,42 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
         assert!(status.contains("chezmoi: unavailable"));
         assert!(status.contains("persistent state:"));
         assert!(status.contains("cache:"));
+    }
+
+    #[test]
+    fn apply_recovers_a_verified_stale_short_lock() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        init(&account_home, &xdg_data_home, &local_home).unwrap();
+        let state = load_state(&local_home.join(".local/state/home-out/init.json")).unwrap();
+        let lock_path = local_home.join(".local/state/home-out/.apply.lock");
+        std::fs::create_dir(&lock_path).unwrap();
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim()
+            .to_owned();
+        let record = serde_json::json!({
+            "token": "stale-apply",
+            "kind": "apply",
+            "machine_id": "home-out",
+            "pid": 999_999_999,
+            "boot_id": boot_id,
+            "process_start_ticks": 1,
+            "owner_uid": eden_core::safe_fs::current_uid(),
+            "acquired_unix_ms": 1
+        });
+        std::fs::write(
+            lock_path.join("record.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let fake = context.fake_command(
+            "chezmoi",
+            "if [ \"${1:-}\" = --version ]; then printf 'chezmoi version v2.75.0\\n'; fi",
+        );
+
+        apply_with_chezmoi(&state, &local_home, &Chezmoi::new(fake), false, true).unwrap();
+
+        assert!(!lock_path.exists());
     }
 }

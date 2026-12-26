@@ -314,6 +314,7 @@ mod tests {
             state_dir.clone(),
             pixi_home.join("bin"),
             data_dir.join("cache"),
+            context.home().join(".local/bin"),
         ] {
             std::fs::create_dir_all(path).unwrap();
         }
@@ -321,10 +322,12 @@ mod tests {
         let hook = config_dir.join("runtime.json");
         let pixi = pixi_home.join("bin/pixi");
         let direnv = pixi_home.join("bin/direnv");
+        let launcher = context.home().join(".local/bin/pixi-eden");
         std::fs::write(&binary, b"binary").unwrap();
         std::fs::write(&hook, b"hook").unwrap();
         std::fs::write(&pixi, b"pixi").unwrap();
         std::fs::write(&direnv, b"direnv").unwrap();
+        std::fs::write(&launcher, b"launcher").unwrap();
         let artifact = |path: &Path| Artifact {
             path: path.to_path_buf(),
             sha256: sha256_file(path).unwrap(),
@@ -341,6 +344,7 @@ mod tests {
             state_dir,
             pixi_home,
             binary: artifact(&binary),
+            launcher: artifact(&launcher),
             runtime_artifact: artifact(&hook),
             pixi: artifact(&pixi),
             direnv: artifact(&direnv),
@@ -353,6 +357,7 @@ mod tests {
                 context.root().join("data/pixi-eden"),
                 context.root().join("config/pixi-eden"),
                 context.root().join("state/pixi-eden"),
+                context.home().join(".local/bin"),
             ],
         }
     }

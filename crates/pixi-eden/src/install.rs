@@ -83,6 +83,7 @@ impl Default for DependencySpec {
 struct RuntimeEnvironment {
     home: PathBuf,
     pixi_home: PathBuf,
+    command_bin: PathBuf,
     data_dir: PathBuf,
     config_dir: PathBuf,
     state_dir: PathBuf,
@@ -97,6 +98,7 @@ struct InstallRequest {
     state_home: PathBuf,
     machine_id: String,
     pixi_home: Option<PathBuf>,
+    bin_home: PathBuf,
 }
 
 #[derive(Debug)]
@@ -106,8 +108,10 @@ struct InstallPaths {
     config_dir: PathBuf,
     state_dir: PathBuf,
     pixi_home: PathBuf,
+    command_bin: PathBuf,
     cache_dir: PathBuf,
     binary_path: PathBuf,
+    launcher_path: PathBuf,
     runtime_path: PathBuf,
     pixi_path: PathBuf,
     direnv_path: PathBuf,
@@ -171,6 +175,7 @@ pub fn install(args: &InstallArgs) -> AppResult<String> {
         state_home: environment_path("XDG_STATE_HOME", Some(&account_home.join(".local/state")))?,
         machine_id: resolve_machine_id(args.machine_id.as_deref())?,
         pixi_home: args.pixi_home.clone(),
+        bin_home: environment_path("XDG_BIN_HOME", Some(&account_home.join(".local/bin")))?,
     };
     let cli = fs::read(env::current_exe().map_err(|error| {
         AppError::new(
@@ -293,6 +298,7 @@ fn install_with(
     }
     for path in [
         &paths.binary_path,
+        &paths.launcher_path,
         &paths.runtime_path,
         &paths.pixi_path,
         &paths.direnv_path,
@@ -320,11 +326,13 @@ fn install_with(
     ensure_owned_directory(&paths.pixi_home).map_err(AppError::from)?;
     ensure_owned_directory(&paths.cache_dir).map_err(AppError::from)?;
     ensure_owned_directory(paths.binary_path.parent().unwrap()).map_err(AppError::from)?;
+    ensure_owned_directory(paths.launcher_path.parent().unwrap()).map_err(AppError::from)?;
     ensure_owned_directory(paths.pixi_path.parent().unwrap()).map_err(AppError::from)?;
 
     let runtime = RuntimeEnvironment {
         home: paths.account_home.clone(),
         pixi_home: paths.pixi_home.clone(),
+        command_bin: paths.command_bin.clone(),
         data_dir: paths.data_dir.clone(),
         config_dir: paths.config_dir.clone(),
         state_dir: paths.state_dir.clone(),
@@ -347,6 +355,7 @@ fn install_with(
         state_dir: paths.state_dir.clone(),
         pixi_home: paths.pixi_home.clone(),
         binary: artifact(&paths.binary_path, cli),
+        launcher: artifact(&paths.launcher_path, cli),
         runtime_artifact: artifact(&paths.runtime_path, &runtime_bytes),
         pixi: artifact(&paths.pixi_path, &pixi),
         direnv: artifact(&paths.direnv_path, &direnv),
@@ -360,6 +369,7 @@ fn install_with(
             paths.config_dir.clone(),
             paths.state_dir.clone(),
             paths.pixi_home.clone(),
+            paths.command_bin.clone(),
         ],
     };
     let state_bytes = serde_json::to_vec_pretty(&state).map_err(|error| {
@@ -370,6 +380,7 @@ fn install_with(
     })?;
     let writes = [
         AtomicWrite::new(&paths.binary_path, cli, 0o755),
+        AtomicWrite::new(&paths.launcher_path, cli, 0o755),
         AtomicWrite::new(&paths.runtime_path, &runtime_bytes, 0o600),
         AtomicWrite::new(&paths.pixi_path, &pixi, 0o755),
         AtomicWrite::new(&paths.direnv_path, &direnv, 0o755),
@@ -479,8 +490,10 @@ fn resolve_paths(request: &InstallRequest) -> AppResult<InstallPaths> {
     let data_dir = request.data_home.join("pixi-eden");
     let config_dir = request.config_home.join("pixi-eden");
     let state_dir = request.state_home.join("pixi-eden");
+    let command_bin = request.bin_home.clone();
     Ok(InstallPaths {
         binary_path: data_dir.join("bin/pixi-eden"),
+        launcher_path: command_bin.join("pixi-eden"),
         runtime_path: config_dir.join("runtime.json"),
         pixi_path: pixi_home.join("bin/pixi"),
         direnv_path: pixi_home.join("bin/direnv"),
@@ -491,6 +504,7 @@ fn resolve_paths(request: &InstallRequest) -> AppResult<InstallPaths> {
         config_dir,
         state_dir,
         pixi_home,
+        command_bin,
     })
 }
 
@@ -506,6 +520,7 @@ fn install_transaction(
     let originals = existing.as_ref().map(|state| {
         vec![
             Some(state.binary.sha256.clone()),
+            Some(state.launcher.sha256.clone()),
             Some(state.runtime_artifact.sha256.clone()),
             Some(state.pixi.sha256.clone()),
             Some(state.direnv.sha256.clone()),
@@ -517,6 +532,7 @@ fn install_transaction(
     });
     let replacements = [
         sha256_bytes(cli),
+        sha256_bytes(cli),
         sha256_bytes(runtime_bytes),
         sha256_bytes(pixi),
         sha256_bytes(direnv),
@@ -524,6 +540,7 @@ fn install_transaction(
     ];
     let paths_to_write = [
         &paths.binary_path,
+        &paths.launcher_path,
         &paths.runtime_path,
         &paths.pixi_path,
         &paths.direnv_path,
@@ -598,7 +615,7 @@ fn load_install_transaction(
     if transaction.version != 1
         || transaction.state_dir != paths.state_dir
         || !matches!(transaction.action.as_str(), "fresh" | "initialize")
-        || transaction.entries.len() != 5
+        || transaction.entries.len() != 6
     {
         return Err(AppError::new(
             ErrorKind::User,
@@ -669,6 +686,7 @@ fn validate_transaction_entry(entry: &InstallTransactionEntry, paths: &InstallPa
         &paths.config_dir,
         &paths.state_dir,
         &paths.pixi_home,
+        &paths.command_bin,
     ];
     if !roots.iter().any(|root| entry.path.starts_with(root))
         || !roots.iter().any(|root| entry.backup.starts_with(root))
@@ -1076,6 +1094,7 @@ mod tests {
             state_home: context.root().join("state"),
             machine_id: "test-machine".to_owned(),
             pixi_home: None,
+            bin_home: context.root().join("bin-home"),
         }
     }
 
@@ -1143,6 +1162,7 @@ mod tests {
         let paths = resolve_paths(&request(&context)).unwrap();
         assert_eq!(fs::read(paths.pixi_path).unwrap(), pixi_binary);
         assert_eq!(fs::read(paths.direnv_path).unwrap(), direnv_binary);
+        assert_eq!(fs::read(paths.launcher_path).unwrap(), b"pixi-eden-cli");
         assert_eq!(fs::read(host_pixi_home.join("keep")).unwrap(), b"host");
         eden_core::state::load(&paths.state_file, &paths.state_dir).unwrap();
     }
@@ -1461,6 +1481,7 @@ mod tests {
             paths.runtime_path,
             paths.pixi_path,
             paths.direnv_path,
+            paths.launcher_path,
             paths.state_file,
         ] {
             assert!(!path.exists());

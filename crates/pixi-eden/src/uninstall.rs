@@ -147,6 +147,7 @@ fn manifest_from_state(state: &State) -> AppResult<UninstallManifest> {
     };
     let entries = vec![
         entry(&state.binary.path, &state.binary.sha256),
+        entry(&state.launcher.path, &state.launcher.sha256),
         entry(&state.runtime_artifact.path, &state.runtime_artifact.sha256),
         entry(&state.pixi.path, &state.pixi.sha256),
         entry(&state.direnv.path, &state.direnv.sha256),

@@ -769,6 +769,7 @@ mod tests {
             config.clone(),
             state_dir.clone(),
             pixi_home.join("bin"),
+            context.home().join(".local/bin"),
         ] {
             std::fs::create_dir_all(path).unwrap();
         }
@@ -777,7 +778,8 @@ mod tests {
         let pixi = pixi_home.join("bin/pixi");
         let direnv = pixi_home.join("bin/direnv");
         let tool = pixi_home.join("bin/docker-buildx");
-        for path in [&binary, &runtime, &pixi, &direnv, &tool] {
+        let launcher = context.home().join(".local/bin/pixi-eden");
+        for path in [&binary, &launcher, &runtime, &pixi, &direnv, &tool] {
             std::fs::write(path, b"executable").unwrap();
         }
         let mut permissions = std::fs::metadata(&tool).unwrap().permissions();
@@ -799,6 +801,7 @@ mod tests {
             state_dir,
             pixi_home,
             binary: artifact(&binary),
+            launcher: artifact(&launcher),
             runtime_artifact: artifact(&runtime),
             pixi: artifact(&pixi),
             direnv: artifact(&direnv),
@@ -807,7 +810,7 @@ mod tests {
                 shared_release_version: None,
                 local_payload_version: "0.10.0".to_owned(),
             }),
-            managed_roots: vec![data, config],
+            managed_roots: vec![data, config, context.home().join(".local/bin")],
         }
     }
 

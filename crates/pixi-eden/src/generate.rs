@@ -626,6 +626,7 @@ mod tests {
             state_dir: context.root().join("state"),
             pixi_home: pixi_home.clone(),
             binary: artifact(context.root().join("pixi-eden")),
+            launcher: artifact(context.root().join("launcher/pixi-eden")),
             runtime_artifact: artifact(context.root().join("runtime")),
             pixi: artifact(pixi_home.join("bin/pixi")),
             direnv: artifact(pixi_home.join("bin/direnv")),
@@ -685,6 +686,16 @@ mod tests {
             std::fs::read_to_string(root.join("Dockerfile"))
                 .unwrap()
                 .contains("ghcr.io/prefix-dev/pixi:${PIXI_VERSION}-trixie")
+        );
+        assert!(
+            std::fs::read_to_string(root.join("Dockerfile"))
+                .unwrap()
+                .contains("mindepth 3 -maxdepth 3")
+        );
+        assert!(
+            std::fs::read_to_string(root.join("Dockerfile"))
+                .unwrap()
+                .contains("mkdir -p \"$environment_prefix/bin\"")
         );
         assert!(
             !std::fs::read_to_string(root.join("Dockerfile"))

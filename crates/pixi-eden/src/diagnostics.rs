@@ -79,6 +79,11 @@ fn append_healthy_status(lines: &mut Vec<String>, state: &State) {
         &state.binary.sha256[..12]
     ));
     lines.push(format!(
+        "launcher: {} ({})",
+        state.launcher.path.display(),
+        &state.launcher.sha256[..12]
+    ));
+    lines.push(format!(
         "runtime artifact: {} ({})",
         state.runtime_artifact.path.display(),
         &state.runtime_artifact.sha256[..12]
@@ -174,11 +179,13 @@ mod tests {
             config.clone(),
             state_dir.clone(),
             pixi_home.join("bin"),
+            context.home().join(".local/bin"),
         ] {
             std::fs::create_dir_all(directory).unwrap();
         }
         let paths = [
             data.join("bin/pixi-eden"),
+            context.home().join(".local/bin/pixi-eden"),
             config.join("runtime.json"),
             pixi_home.join("bin/pixi"),
             pixi_home.join("bin/direnv"),
@@ -211,15 +218,22 @@ mod tests {
             state_dir: state_dir.clone(),
             pixi_home: pixi_home.clone(),
             binary: artifact(&paths[0]),
-            runtime_artifact: artifact(&paths[1]),
-            pixi: artifact(&paths[2]),
-            direnv: artifact(&paths[3]),
+            launcher: artifact(&paths[1]),
+            runtime_artifact: artifact(&paths[2]),
+            pixi: artifact(&paths[3]),
+            direnv: artifact(&paths[4]),
             generation: 1,
             release: Some(ReleaseMetadata {
                 shared_release_version: None,
                 local_payload_version: "0.10.0".to_owned(),
             }),
-            managed_roots: vec![data, config, state_dir.clone(), pixi_home],
+            managed_roots: vec![
+                data,
+                config,
+                state_dir.clone(),
+                pixi_home,
+                context.home().join(".local/bin"),
+            ],
         };
         eden_core::state::write(&state_dir.join("state.json"), &state_dir, &state).unwrap();
         state

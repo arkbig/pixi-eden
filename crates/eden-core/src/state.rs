@@ -48,6 +48,7 @@ pub struct State {
     pub state_dir: PathBuf,
     pub pixi_home: PathBuf,
     pub binary: Artifact,
+    pub launcher: Artifact,
     pub runtime_artifact: Artifact,
     pub pixi: Artifact,
     pub direnv: Artifact,
@@ -172,6 +173,7 @@ impl State {
         }
         for artifact in [
             &self.binary,
+            &self.launcher,
             &self.runtime_artifact,
             &self.pixi,
             &self.direnv,
@@ -357,11 +359,14 @@ mod tests {
             std::fs::create_dir_all(path).unwrap();
         }
         let binary_path = data_dir.join("pixi-eden");
+        let launcher_path = state_dir.join("launcher/pixi-eden");
+        std::fs::create_dir_all(launcher_path.parent().unwrap()).unwrap();
         let runtime_path = config_dir.join("runtime-hook.bash");
         let pixi_path = pixi_home.join("bin/pixi");
         let direnv_path = pixi_home.join("bin/direnv");
         std::fs::create_dir_all(pixi_home.join("bin")).unwrap();
         std::fs::write(&binary_path, b"binary-v1").unwrap();
+        std::fs::write(&launcher_path, b"launcher-v1").unwrap();
         std::fs::write(&runtime_path, b"runtime-v1").unwrap();
         std::fs::write(&pixi_path, b"pixi-v1").unwrap();
         std::fs::write(&direnv_path, b"direnv-v1").unwrap();
@@ -378,6 +383,11 @@ mod tests {
             binary: Artifact {
                 path: binary_path.clone(),
                 sha256: sha256_file(&binary_path).unwrap(),
+                owner_uid: current_uid(),
+            },
+            launcher: Artifact {
+                path: launcher_path.clone(),
+                sha256: sha256_file(&launcher_path).unwrap(),
                 owner_uid: current_uid(),
             },
             runtime_artifact: Artifact {
@@ -400,7 +410,13 @@ mod tests {
                 shared_release_version: None,
                 local_payload_version: env!("CARGO_PKG_VERSION").to_owned(),
             }),
-            managed_roots: vec![data_dir, config_dir, state_dir, pixi_home],
+            managed_roots: vec![
+                data_dir,
+                config_dir,
+                state_dir,
+                pixi_home,
+                launcher_path.parent().unwrap().to_path_buf(),
+            ],
         }
     }
 

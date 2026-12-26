@@ -24,8 +24,10 @@ WORKDIR /workspace
 RUN mkdir -p "$PIXI_HOME" && \
     pixi config set --global detached-environments "$PIXI_HOME/envs" && \
     @@INSTALL_COMMAND@@ && \
-    environment_bin=$(find "$PIXI_HOME/envs" -mindepth 4 -maxdepth 4 -type d -path "*/envs/$PIXI_ENVIRONMENT_NAME/bin" -print -quit) && \
-    : "${environment_bin:?Pixi $PIXI_ENVIRONMENT_NAME environment was not installed}" && \
+    environment_prefix=$(find "$PIXI_HOME/envs" -mindepth 3 -maxdepth 3 -type d -path "*/envs/$PIXI_ENVIRONMENT_NAME" -print -quit) && \
+    : "${environment_prefix:?Pixi $PIXI_ENVIRONMENT_NAME environment was not installed}" && \
+    mkdir -p "$environment_prefix/bin" && \
+    environment_bin="$environment_prefix/bin" && \
     rm -rf "$PIXI_HOME/envs/bin" && \
     ln -s -- "$environment_bin" "$PIXI_HOME/envs/bin"
 

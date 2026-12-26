@@ -47,6 +47,14 @@ pub enum SafeFsError {
     ReplacementDetected {
         path: PathBuf,
     },
+    Conflict {
+        path: PathBuf,
+        reason: &'static str,
+    },
+    RollbackFailed {
+        original: Box<SafeFsError>,
+        rollback: Box<SafeFsError>,
+    },
 }
 
 impl fmt::Display for SafeFsError {
@@ -88,6 +96,13 @@ impl fmt::Display for SafeFsError {
             Self::ReplacementDetected { path } => {
                 write!(formatter, "path changed during open: {}", path.display())
             }
+            Self::Conflict { path, reason } => {
+                write!(formatter, "conflict at {}: {reason}", path.display())
+            }
+            Self::RollbackFailed { original, rollback } => write!(
+                formatter,
+                "atomic commit failed ({original}); rollback also failed: {rollback}"
+            ),
         }
     }
 }
@@ -192,8 +207,8 @@ pub fn filesystem_kind(path: &Path) -> Result<FilesystemKind, SafeFsError> {
 
 #[derive(Debug)]
 pub struct DirectoryHandle {
-    canonical: PathBuf,
-    descriptor: OwnedFd,
+    pub(crate) canonical: PathBuf,
+    pub(crate) descriptor: OwnedFd,
 }
 
 impl DirectoryHandle {
@@ -281,7 +296,7 @@ fn invalid_path(path: &Path, reason: &'static str) -> SafeFsError {
     }
 }
 
-fn validate_single_component(path: &Path) -> Result<(), SafeFsError> {
+pub(crate) fn validate_single_component(path: &Path) -> Result<(), SafeFsError> {
     let mut components = path.components();
     let Some(Component::Normal(_)) = components.next() else {
         return Err(invalid_path(path, "expected one normal path component"));
@@ -292,7 +307,7 @@ fn validate_single_component(path: &Path) -> Result<(), SafeFsError> {
     Ok(())
 }
 
-fn stat_without_symlinks(path: &Path) -> Result<Stat, SafeFsError> {
+pub(crate) fn stat_without_symlinks(path: &Path) -> Result<Stat, SafeFsError> {
     statat(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW).map_err(|source| SafeFsError::Io {
         action: "inspect without following symlinks",
         path: path.to_path_buf(),
@@ -312,7 +327,7 @@ fn validate_owner(path: &Path, stat: &Stat) -> Result<(), SafeFsError> {
     Ok(())
 }
 
-fn same_inode(left: &Stat, right: &Stat) -> bool {
+pub(crate) fn same_inode(left: &Stat, right: &Stat) -> bool {
     left.st_dev == right.st_dev && left.st_ino == right.st_ino
 }
 

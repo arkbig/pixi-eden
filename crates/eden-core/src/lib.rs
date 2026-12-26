@@ -1,6 +1,8 @@
 use std::fmt;
 use std::process::ExitStatus;
 
+pub mod safe_fs;
+
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILURE: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;

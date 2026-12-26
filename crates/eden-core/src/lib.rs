@@ -2,6 +2,7 @@ use std::fmt;
 use std::process::ExitStatus;
 
 pub mod atomic;
+pub mod lock;
 pub mod safe_fs;
 pub mod state;
 

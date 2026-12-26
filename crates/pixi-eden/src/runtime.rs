@@ -249,7 +249,7 @@ fn join_paths(paths: Vec<PathBuf>) -> OsString {
     env::join_paths(paths).unwrap_or_else(|_| OsString::new())
 }
 
-fn shell_quote(value: &OsStr) -> String {
+pub(crate) fn shell_quote(value: &OsStr) -> String {
     let bytes = {
         #[cfg(unix)]
         {

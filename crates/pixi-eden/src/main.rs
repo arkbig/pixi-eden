@@ -7,6 +7,7 @@ use std::process::ExitCode;
 const PROGRAM: &str = "pixi-eden";
 
 mod diagnostics;
+mod generate;
 mod install;
 #[cfg(test)]
 mod paths;
@@ -133,6 +134,9 @@ struct GenerateArgs {
     /// Replace existing output after creating a one-generation backup.
     #[arg(long)]
     force: bool,
+    /// Print activation code for direnv evaluation instead of writing a file.
+    #[arg(long)]
+    print_envrc: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -197,6 +201,18 @@ fn run() -> AppResult {
         Some(Command::Generate(args)) => {
             if args.format == GenerateFormat::Direnv && args.force {
                 Err(AppError::usage("generate direnv does not accept --force"))
+            } else if args.print_envrc && args.format != GenerateFormat::Direnv {
+                Err(AppError::usage(
+                    "--print-envrc is available only for direnv",
+                ))
+            } else if args.format == GenerateFormat::Direnv {
+                if args.print_envrc {
+                    print!("{}", generate::print_direnv_activation()?);
+                    Ok(())
+                } else {
+                    println!("{}", generate::generate_direnv()?);
+                    Ok(())
+                }
             } else {
                 Err(AppError::not_implemented(format!(
                     "generate {}",
@@ -287,6 +303,7 @@ mod tests {
         let args = GenerateArgs {
             format: GenerateFormat::Direnv,
             force: true,
+            print_envrc: false,
         };
         let error = if args.format == GenerateFormat::Direnv && args.force {
             Some(AppError::usage("generate direnv does not accept --force"))

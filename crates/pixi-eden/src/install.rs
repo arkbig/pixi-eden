@@ -395,19 +395,23 @@ fn install_with_locked(
         None => (cli.to_vec(), env!("CARGO_PKG_VERSION").to_owned()),
     };
     let launcher_shared_verified =
-        if request.home_mode == StateHomeMode::Nfs && paths.launcher_path.exists() {
+        if fs::symlink_metadata(&paths.launcher_path).is_ok_and(|metadata| metadata.is_file()) {
             let launcher_hash =
                 eden_core::state::sha256_file(&paths.launcher_path).map_err(AppError::from)?;
-            let shared_root = paths
-                .shared_release_root
-                .as_deref()
-                .expect("NFS paths contain a shared release root");
-            launcher_hash == sha256_bytes(cli)
-                || launcher_hash == sha256_bytes(&payload_cli)
-                || existing
-                    .as_ref()
-                    .is_some_and(|state| state.launcher.sha256 == launcher_hash)
-                || nfs::known_release_has_binary(shared_root, &launcher_hash)?
+            if request.home_mode == StateHomeMode::Nfs {
+                let shared_root = paths
+                    .shared_release_root
+                    .as_deref()
+                    .expect("NFS paths contain a shared release root");
+                launcher_hash == sha256_bytes(cli)
+                    || launcher_hash == sha256_bytes(&payload_cli)
+                    || existing
+                        .as_ref()
+                        .is_some_and(|state| state.launcher.sha256 == launcher_hash)
+                    || nfs::known_release_has_binary(shared_root, &launcher_hash)?
+            } else {
+                launcher_hash == sha256_bytes(cli)
+            }
         } else {
             false
         };
@@ -1847,5 +1851,46 @@ mod tests {
             .is_err()
         );
         assert!(!paths.state_dir.join("leases/.deleting.json").exists());
+    }
+
+    #[test]
+    fn fresh_local_install_reuses_matching_launcher_from_release_installer_and_refuses_unrelated() {
+        let context = TestContext::new();
+        let request = request(&context);
+        let paths = resolve_paths(&request).unwrap();
+        let pixi = pixi_archive(b"fake-pixi", Path::new("pixi"));
+        let downloader = FakeDownloader {
+            responses: HashMap::from([
+                ("test://pixi", pixi.clone()),
+                ("test://direnv", b"fake-direnv".to_vec()),
+            ]),
+        };
+        let spec = fake_spec(&pixi, b"fake-direnv");
+        fs::create_dir_all(paths.launcher_path.parent().unwrap()).unwrap();
+        fs::write(&paths.launcher_path, b"unrelated-binary").unwrap();
+
+        assert!(
+            install_with(
+                &request,
+                &downloader,
+                spec.clone(),
+                b"pixi-eden-cli",
+                InstallAction::Fresh,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&paths.launcher_path).unwrap(), b"unrelated-binary");
+
+        fs::write(&paths.launcher_path, b"pixi-eden-cli").unwrap();
+        install_with(
+            &request,
+            &downloader,
+            spec,
+            b"pixi-eden-cli",
+            InstallAction::Fresh,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&paths.launcher_path).unwrap(), b"pixi-eden-cli");
+        assert_eq!(fs::read(&paths.binary_path).unwrap(), b"pixi-eden-cli");
     }
 }

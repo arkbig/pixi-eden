@@ -3,8 +3,8 @@ use crate::safe_fs::{
     validate_single_component,
 };
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fstat, fsync, openat, renameat_with,
-    statat, unlinkat,
+    AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fstat, fsync, linkat, openat,
+    renameat_with, statat, unlinkat,
 };
 use sha2::Digest;
 use std::collections::HashSet;
@@ -58,14 +58,14 @@ pub fn quarantine(path: &Path, quarantine_path: &Path) -> Result<(), SafeFsError
             reason: "quarantine destination already exists",
         });
     }
-    renameat_with(
-        &source_handle.descriptor,
+    rename_noreplace(
+        &source_handle,
         source_name,
-        &destination_handle.descriptor,
+        &destination_handle,
         destination_name,
-        RenameFlags::NOREPLACE,
-    )
-    .map_err(|source| io_error("quarantine", path, source))?;
+        "quarantine",
+        path,
+    )?;
 
     let moved = stat_optional(&destination_handle, destination_name, quarantine_path)?.ok_or_else(
         || SafeFsError::ReplacementDetected {
@@ -191,14 +191,14 @@ pub fn restore_verified_backup(
             path: backup.to_path_buf(),
         });
     }
-    renameat_with(
-        &handle.descriptor,
+    rename_noreplace(
+        &handle,
         backup_name,
-        &handle.descriptor,
+        &handle,
         name,
-        RenameFlags::NOREPLACE,
-    )
-    .map_err(|source| io_error("restore verified backup", path, source))?;
+        "restore verified backup",
+        path,
+    )?;
     sync_directory(&handle, parent)
 }
 
@@ -259,26 +259,26 @@ fn commit_with(
     let result = (|| -> Result<(), SafeFsError> {
         for (index, entry) in staged.iter_mut().enumerate() {
             if entry.original.is_some() {
-                renameat_with(
-                    &entry.handle.descriptor,
+                rename_noreplace(
+                    &entry.handle,
                     &entry.destination_name,
-                    &entry.handle.descriptor,
+                    &entry.handle,
                     &entry.backup_name,
-                    RenameFlags::NOREPLACE,
-                )
-                .map_err(|source| io_error("create backup for", &entry.destination, source))?;
+                    "create backup for",
+                    &entry.destination,
+                )?;
                 entry.backed_up = true;
                 hook(CommitStep::AfterBackup, index)?;
             }
 
-            renameat_with(
-                &entry.handle.descriptor,
+            rename_noreplace(
+                &entry.handle,
                 &entry.temporary_name,
-                &entry.handle.descriptor,
+                &entry.handle,
                 &entry.destination_name,
-                RenameFlags::NOREPLACE,
-            )
-            .map_err(|source| io_error("install", &entry.destination, source))?;
+                "install",
+                &entry.destination,
+            )?;
             entry.installed = true;
             hook(CommitStep::AfterInstall, index)?;
             committed = index + 1;
@@ -398,14 +398,14 @@ fn rollback(staged: &mut [StagedWrite], committed: usize) -> Result<(), SafeFsEr
             entry.installed = false;
         }
         if entry.backed_up {
-            renameat_with(
-                &entry.handle.descriptor,
+            rename_noreplace(
+                &entry.handle,
                 &entry.backup_name,
-                &entry.handle.descriptor,
+                &entry.handle,
                 &entry.destination_name,
-                RenameFlags::NOREPLACE,
-            )
-            .map_err(|source| io_error("restore backup for", &entry.destination, source))?;
+                "restore backup for",
+                &entry.destination,
+            )?;
             entry.backed_up = false;
         }
         if !entry.installed
@@ -589,6 +589,59 @@ fn sha256_regular_at(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+fn rename_noreplace(
+    old_dir: &DirectoryHandle,
+    old_name: &Path,
+    new_dir: &DirectoryHandle,
+    new_name: &Path,
+    action: &'static str,
+    display_path: &Path,
+) -> Result<(), SafeFsError> {
+    match renameat_with(
+        &old_dir.descriptor,
+        old_name,
+        &new_dir.descriptor,
+        new_name,
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
+            rename_noreplace_via_link(old_dir, old_name, new_dir, new_name, action, display_path)
+        }
+        Err(source) => Err(io_error(action, display_path, source)),
+    }
+}
+
+fn rename_noreplace_via_link(
+    old_dir: &DirectoryHandle,
+    old_name: &Path,
+    new_dir: &DirectoryHandle,
+    new_name: &Path,
+    action: &'static str,
+    display_path: &Path,
+) -> Result<(), SafeFsError> {
+    let before = statat(&old_dir.descriptor, old_name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|source| io_error(action, display_path, source))?;
+    linkat(
+        &old_dir.descriptor,
+        old_name,
+        &new_dir.descriptor,
+        new_name,
+        AtFlags::empty(),
+    )
+    .map_err(|source| io_error(action, display_path, source))?;
+    let after = statat(&new_dir.descriptor, new_name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|source| io_error(action, display_path, source))?;
+    if !same_inode(&before, &after) {
+        return Err(SafeFsError::ReplacementDetected {
+            path: display_path.to_path_buf(),
+        });
+    }
+    unlinkat(&old_dir.descriptor, old_name, AtFlags::empty())
+        .map_err(|source| io_error(action, display_path, source))?;
+    Ok(())
+}
+
 fn io_error(action: &'static str, path: &Path, source: rustix::io::Errno) -> SafeFsError {
     SafeFsError::Io {
         action,
@@ -712,5 +765,40 @@ mod tests {
 
         assert!(!source.exists());
         assert_eq!(std::fs::read(destination).unwrap(), b"state-v1");
+    }
+
+    #[test]
+    fn linkat_noreplace_fallback_moves_regular_file_without_overwriting() {
+        let context = TestContext::new();
+        let handle = DirectoryHandle::open(context.root()).unwrap();
+        let source = context.write_fixture("src", "payload");
+        let existing = context.write_fixture("existing", "keep");
+
+        assert!(
+            rename_noreplace_via_link(
+                &handle,
+                Path::new("src"),
+                &handle,
+                Path::new("existing"),
+                "install",
+                &existing,
+            )
+            .is_err()
+        );
+        assert!(source.exists());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+
+        let dest = context.root().join("dest");
+        rename_noreplace_via_link(
+            &handle,
+            Path::new("src"),
+            &handle,
+            Path::new("dest"),
+            "install",
+            &dest,
+        )
+        .unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"payload");
     }
 }

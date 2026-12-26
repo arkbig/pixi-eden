@@ -70,27 +70,38 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     } else {
         None
     };
-    let result = uninstall_locked(args, &state_dir).and_then(|result| {
-        if let Some(shared_root) = result.shared_cleanup_root {
-            crate::nfs::remove_last_shared(&shared_root)?;
-        }
-        Ok(result.message)
-    });
+    let uninstall_result = uninstall_locked(args, &state_dir);
     let local_release = lock.release();
-    let shared_release = shared_lock.map(|lock| lock.release()).transpose();
-    match (result, local_release, shared_release) {
-        (Ok(result), Ok(()), Ok(None | Some(()))) => Ok(result),
-        (Err(original), Ok(()), Ok(None)) => Err(original),
-        (Err(original), Ok(()), Ok(Some(()))) => Err(original),
-        (Ok(_), local, shared) => Err(AppError::new(
+    let result = match (uninstall_result, local_release) {
+        (Ok(result), Ok(())) => {
+            let _ = fs::remove_dir(&state_dir);
+            if let Some(shared_root) = result.shared_cleanup_root {
+                crate::nfs::remove_last_shared(&shared_root).map(|()| result.message)
+            } else {
+                Ok(result.message)
+            }
+        }
+        (Err(original), Ok(())) => Err(original),
+        (Ok(_), Err(local)) => Err(AppError::new(
             ErrorKind::System,
-            format!(
-                "uninstall completed but lock release failed: local={local:?}, shared={shared:?}"
-            ),
+            format!("uninstall completed but installer lock release failed: {local}"),
         )),
-        (Err(original), local, shared) => Err(AppError::new(
+        (Err(original), Err(local)) => Err(AppError::new(
             original.kind(),
-            format!("{original}; lock release also failed: local={local:?}, shared={shared:?}"),
+            format!("{original}; installer lock release also failed: {local}"),
+        )),
+    };
+    let shared_release = shared_lock.map(|lock| lock.release()).transpose();
+    match (result, shared_release) {
+        (Ok(message), Ok(None | Some(()))) => Ok(message),
+        (Err(original), Ok(None | Some(()))) => Err(original),
+        (Ok(_), Err(shared)) => Err(AppError::new(
+            ErrorKind::System,
+            format!("uninstall completed but NFS operation lock release failed: {shared}"),
+        )),
+        (Err(original), Err(shared)) => Err(AppError::new(
+            original.kind(),
+            format!("{original}; NFS operation lock release also failed: {shared}"),
         )),
     }
 }

@@ -4,7 +4,7 @@ use eden_core::safe_fs::{
     validate_absolute_path, validate_owned_directory, validate_owned_regular_file,
 };
 use eden_core::state::{State, sha256_file};
-use eden_core::{AppError, AppResult, ErrorKind};
+use eden_core::{AppError, AppResult, ErrorKind, child_exit_code};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -21,6 +21,12 @@ struct ExposureRecord {
     exposure_type: String,
     target: PathBuf,
     target_sha256: String,
+    #[serde(default)]
+    launcher: Option<PathBuf>,
+    #[serde(default)]
+    launcher_sha256: Option<String>,
+    #[serde(default)]
+    package: Option<String>,
     machine_id: String,
     generation: u64,
     environment: String,
@@ -32,6 +38,8 @@ struct PixiGlobalEnvironment {
     name: String,
     #[serde(default)]
     exposed: Vec<PixiGlobalExposure>,
+    #[serde(default)]
+    dependencies: Vec<PixiGlobalDependency>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,9 +48,15 @@ struct PixiGlobalExposure {
     executable: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct PixiGlobalDependency {
+    name: String,
+    version: String,
+}
+
 pub fn expose(args: &ExposeArgs) -> AppResult<String> {
     if args.docker {
-        return Err(AppError::not_implemented("Docker CLI plugin exposure"));
+        return expose_docker(args);
     }
     let destination = args
         .to
@@ -72,7 +86,7 @@ fn unexpose_with_state(path: &Path, state: &State) -> AppResult<String> {
     let record = load_record(&record_path)?;
     if record.record_version != RECORD_VERSION
         || record.destination != path
-        || record.exposure_type != "symlink"
+        || !matches!(record.exposure_type.as_str(), "symlink" | "docker-plugin")
         || record.machine_id != state.machine_id
         || record.generation != state.generation
     {
@@ -113,7 +127,8 @@ fn unexpose_with_state(path: &Path, state: &State) -> AppResult<String> {
             format!("could not read exposure target {}: {error}", path.display()),
         )
     })?;
-    if actual_target != record.target {
+    let expected_launcher = record.launcher.as_ref().unwrap_or(&record.target);
+    if actual_target != *expected_launcher {
         return Err(AppError::new(
             ErrorKind::User,
             format!(
@@ -121,6 +136,23 @@ fn unexpose_with_state(path: &Path, state: &State) -> AppResult<String> {
                 path.display()
             ),
         ));
+    }
+    if let Some(launcher) = &record.launcher {
+        let launcher_hash = record.launcher_sha256.as_deref().ok_or_else(|| {
+            AppError::new(
+                ErrorKind::User,
+                "Docker plugin record is missing its launcher hash",
+            )
+        })?;
+        if sha256_file(launcher).map_err(AppError::from)? != launcher_hash {
+            return Err(AppError::new(
+                ErrorKind::User,
+                format!(
+                    "plugin launcher changed; refusing to remove: {}",
+                    launcher.display()
+                ),
+            ));
+        }
     }
     fs::remove_file(path).map_err(|error| {
         AppError::new(
@@ -131,6 +163,56 @@ fn unexpose_with_state(path: &Path, state: &State) -> AppResult<String> {
     let record_hash = sha256_file(&record_path).map_err(AppError::from)?;
     remove_verified_regular(&record_path, &record_hash).map_err(AppError::from)?;
     Ok(format!("Removed exposure {}", path.display()))
+}
+
+fn expose_docker(args: &ExposeArgs) -> AppResult<String> {
+    let state = state_from_environment()?;
+    let environment = args
+        .environment
+        .clone()
+        .unwrap_or_else(|| args.command.clone());
+    let package = args.package.clone().unwrap_or_else(|| environment.clone());
+    let resolved = resolve_global_executable(&state, &args.command, Some(&environment))?;
+    resolve_package_version(&state, &environment, &package)?;
+    let destination = docker_destination(args.to.as_deref(), &args.command, &state.account_home)?;
+    expose_plugin_symlink(
+        &state,
+        &args.command,
+        &environment,
+        &package,
+        &destination,
+        &resolved.target,
+    )
+}
+
+fn docker_destination(
+    explicit: Option<&Path>,
+    command: &str,
+    account_home: &Path,
+) -> AppResult<PathBuf> {
+    if let Some(path) = explicit {
+        validate_absolute_path(path).map_err(AppError::from)?;
+        return Ok(path.to_path_buf());
+    }
+    let config = match std::env::var_os("DOCKER_CONFIG") {
+        Some(value) if !value.is_empty() => {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir()
+                    .map_err(|error| {
+                        AppError::new(
+                            ErrorKind::System,
+                            format!("could not resolve relative DOCKER_CONFIG: {error}"),
+                        )
+                    })?
+                    .join(path)
+            }
+        }
+        _ => account_home.join(".docker"),
+    };
+    Ok(config.join("cli-plugins").join(command))
 }
 
 struct ResolvedExecutable {
@@ -197,6 +279,46 @@ fn resolve_global_executable(
     })
 }
 
+fn resolve_package_version(state: &State, environment: &str, package: &str) -> AppResult<String> {
+    let output = Command::new(&state.pixi.path)
+        .args(["global", "list", "--json"])
+        .env("PIXI_HOME", &state.pixi_home)
+        .output()
+        .map_err(|error| {
+            AppError::new(
+                ErrorKind::External,
+                format!("could not inspect Pixi Global metadata: {error}"),
+            )
+        })?;
+    if !output.status.success() {
+        return Err(AppError::external("pixi global list --json", output.status));
+    }
+    let environments: Vec<PixiGlobalEnvironment> =
+        serde_json::from_slice(&output.stdout).map_err(|error| {
+            AppError::new(
+                ErrorKind::External,
+                format!("could not decode Pixi Global metadata: {error}"),
+            )
+        })?;
+    let versions: Vec<_> = environments
+        .into_iter()
+        .filter(|candidate| candidate.name == environment)
+        .flat_map(|candidate| candidate.dependencies)
+        .filter(|dependency| dependency.name == package)
+        .map(|dependency| dependency.version)
+        .collect();
+    if versions.len() != 1 {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "Pixi package {package:?} matched {} versions in environment {environment:?}",
+                versions.len()
+            ),
+        ));
+    }
+    Ok(versions.into_iter().next().unwrap())
+}
+
 fn expose_symlink(
     state: &State,
     command: &str,
@@ -235,6 +357,9 @@ fn expose_symlink(
         exposure_type: "symlink".to_owned(),
         target: target.to_path_buf(),
         target_sha256: target_hash,
+        launcher: None,
+        launcher_sha256: None,
+        package: None,
         machine_id: state.machine_id.clone(),
         generation: state.generation,
         environment: environment.to_owned(),
@@ -269,6 +394,280 @@ fn expose_symlink(
         return Err(AppError::from(error));
     }
     Ok(format!("Exposed {command} at {}", destination.display()))
+}
+
+fn expose_plugin_symlink(
+    state: &State,
+    command: &str,
+    environment: &str,
+    package: &str,
+    destination: &Path,
+    target: &Path,
+) -> AppResult<String> {
+    validate_absolute_path(destination).map_err(AppError::from)?;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| AppError::usage("Docker plugin destination must have a parent"))?;
+    if !parent.exists() {
+        eden_core::safe_fs::ensure_owned_directory(parent).map_err(AppError::from)?;
+    }
+    validate_owned_directory(parent).map_err(AppError::from)?;
+    if destination.exists() || fs::symlink_metadata(destination).is_ok() {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "Docker plugin destination already exists: {}",
+                destination.display()
+            ),
+        ));
+    }
+    let record_path = record_path(destination)?;
+    if record_path.exists() || fs::symlink_metadata(&record_path).is_ok() {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "Docker plugin ownership record already exists: {}",
+                record_path.display()
+            ),
+        ));
+    }
+    let record = ExposureRecord {
+        record_version: RECORD_VERSION,
+        destination: destination.to_path_buf(),
+        exposure_type: "docker-plugin".to_owned(),
+        target: target.to_path_buf(),
+        target_sha256: sha256_file(target).map_err(AppError::from)?,
+        launcher: Some(state.binary.path.clone()),
+        launcher_sha256: Some(sha256_file(&state.binary.path).map_err(AppError::from)?),
+        package: Some(package.to_owned()),
+        machine_id: state.machine_id.clone(),
+        generation: state.generation,
+        environment: environment.to_owned(),
+        command: command.to_owned(),
+    };
+    let serialized = serde_json::to_vec_pretty(&record).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not encode Docker plugin record: {error}"),
+        )
+    })?;
+    symlink(&state.binary.path, destination).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!(
+                "could not create Docker plugin {}: {error}",
+                destination.display()
+            ),
+        )
+    })?;
+    if let Err(error) = atomic_write(AtomicWrite::new(&record_path, &serialized, 0o600)) {
+        if let Err(cleanup) = fs::remove_file(destination) {
+            return Err(AppError::new(
+                ErrorKind::System,
+                format!(
+                    "{error}; could not roll back Docker plugin {}: {cleanup}",
+                    destination.display()
+                ),
+            ));
+        }
+        return Err(AppError::from(error));
+    }
+    Ok(format!(
+        "Exposed Docker plugin {command} at {}",
+        destination.display()
+    ))
+}
+
+pub fn try_dispatch_invocation() -> Option<i32> {
+    let invocation = std::env::args_os().next()?;
+    let invocation = Path::new(&invocation);
+    if invocation
+        .file_name()
+        .is_none_or(|name| name == "pixi-eden")
+    {
+        return None;
+    }
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let invocation = if invocation.is_absolute() {
+        invocation.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(invocation)
+    };
+    match dispatch_plugin(&invocation, &arguments) {
+        Ok(code) => Some(code),
+        Err(error) => {
+            eprintln!("[pixi-eden] ERROR {error}");
+            Some(error.exit_code())
+        }
+    }
+}
+
+fn dispatch_plugin(destination: &Path, arguments: &[std::ffi::OsString]) -> AppResult<i32> {
+    let state = state_from_environment()?;
+    dispatch_plugin_with_state(destination, arguments, &state)
+}
+
+fn dispatch_plugin_with_state(
+    destination: &Path,
+    arguments: &[std::ffi::OsString],
+    state: &State,
+) -> AppResult<i32> {
+    let record_path = record_path(destination)?;
+    let record = load_record(&record_path)?;
+    if record.exposure_type != "docker-plugin"
+        || record.destination != destination
+        || record.machine_id != state.machine_id
+        || record.generation != state.generation
+    {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "Docker plugin ownership record is invalid for {}",
+                destination.display()
+            ),
+        ));
+    }
+    let actual_launcher = fs::read_link(destination).map_err(|error| {
+        AppError::new(
+            ErrorKind::User,
+            format!("could not verify Docker plugin symlink: {error}"),
+        )
+    })?;
+    if record.launcher.as_deref() != Some(actual_launcher.as_path()) {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "Docker plugin symlink changed; refusing to dispatch",
+        ));
+    }
+    let actual_launcher_hash = sha256_file(&actual_launcher).map_err(AppError::from)?;
+    if record.launcher_sha256.as_deref() != Some(actual_launcher_hash.as_str()) {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "Docker plugin launcher changed; refusing to dispatch",
+        ));
+    }
+    if sha256_file(&record.target).map_err(AppError::from)? != record.target_sha256 {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "Docker plugin target changed; refusing to dispatch",
+        ));
+    }
+    let package = record.package.as_deref().ok_or_else(|| {
+        AppError::new(
+            ErrorKind::User,
+            "Docker plugin record is missing its package",
+        )
+    })?;
+    let version = resolve_package_version(state, &record.environment, package)?;
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "docker-cli-plugin-metadata")
+    {
+        return plugin_metadata(&record, arguments, &version);
+    }
+    if is_version_query(arguments) {
+        return print_plugin_version(&record.command, arguments, &version);
+    }
+    let status = Command::new(&record.target)
+        .args(arguments)
+        .env("PIXI_HOME", &state.pixi_home)
+        .status()
+        .map_err(|error| {
+            AppError::new(
+                ErrorKind::External,
+                format!("could not execute Docker plugin: {error}"),
+            )
+        })?;
+    Ok(child_exit_code(status))
+}
+
+fn plugin_metadata(
+    record: &ExposureRecord,
+    arguments: &[std::ffi::OsString],
+    version: &str,
+) -> AppResult<i32> {
+    let text = plugin_metadata_text(record, arguments, version)?;
+    println!("{text}");
+    Ok(0)
+}
+
+fn plugin_metadata_text(
+    record: &ExposureRecord,
+    arguments: &[std::ffi::OsString],
+    version: &str,
+) -> AppResult<String> {
+    let output = Command::new(&record.target)
+        .args(arguments)
+        .output()
+        .map_err(|error| {
+            AppError::new(
+                ErrorKind::External,
+                format!("could not query Docker plugin metadata: {error}"),
+            )
+        })?;
+    if !output.status.success() {
+        return Err(AppError::external(
+            "Docker plugin metadata query",
+            output.status,
+        ));
+    }
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|error| {
+            AppError::new(
+                ErrorKind::External,
+                format!("could not decode Docker plugin metadata: {error}"),
+            )
+        })?;
+    let object = metadata.as_object_mut().ok_or_else(|| {
+        AppError::new(
+            ErrorKind::External,
+            "Docker plugin metadata is not a JSON object",
+        )
+    })?;
+    object.insert(
+        "Version".to_owned(),
+        serde_json::Value::String(format!("v{version}")),
+    );
+    serde_json::to_string(object).map_err(|error| {
+        AppError::new(
+            ErrorKind::External,
+            format!("could not encode Docker plugin metadata: {error}"),
+        )
+    })
+}
+
+fn is_version_query(arguments: &[std::ffi::OsString]) -> bool {
+    arguments.iter().any(|argument| argument == "version")
+}
+
+fn print_plugin_version(
+    command: &str,
+    arguments: &[std::ffi::OsString],
+    version: &str,
+) -> AppResult<i32> {
+    let text = plugin_version_text(command, arguments, version);
+    println!("{text}");
+    Ok(0)
+}
+
+fn plugin_version_text(command: &str, arguments: &[std::ffi::OsString], version: &str) -> String {
+    if command == "docker-compose" {
+        if arguments.iter().any(|argument| argument == "--format=json")
+            || arguments
+                .windows(2)
+                .any(|pair| pair[0] == "--format" && pair[1] == "json")
+        {
+            format!("{{\"version\":\"v{version}\"}}")
+        } else if arguments.iter().any(|argument| argument == "--short") {
+            version.to_owned()
+        } else {
+            format!("Docker Compose version v{version}")
+        }
+    } else if command == "docker-buildx" {
+        format!("github.com/docker/buildx v{version}")
+    } else {
+        version.to_owned()
+    }
 }
 
 fn record_path(destination: &Path) -> AppResult<PathBuf> {
@@ -439,5 +838,93 @@ mod tests {
 
         assert_eq!(resolved.environment, "build-env");
         assert_eq!(resolved.target, state.pixi_home.join("bin/docker-buildx"));
+    }
+
+    #[test]
+    fn docker_plugin_rewrites_metadata_version_and_delegates_normally() {
+        let context = TestContext::new();
+        let state = state(&context);
+        std::fs::write(
+            &state.pixi.path,
+            b"#!/bin/sh\nprintf '%s\\n' '[{\"name\":\"build-env\",\"dependencies\":[{\"name\":\"build-pkg\",\"version\":\"1.2.3\"}],\"exposed\":[{\"exposed_name\":\"docker-buildx\",\"executable\":\"docker-buildx\"}]}]'\n",
+        )
+        .unwrap();
+        let target = state.pixi_home.join("bin/docker-buildx");
+        let delegated = context.root().join("delegated");
+        std::fs::write(
+            &target,
+            format!(
+                "#!/bin/sh\nif [ \"${{1:-}}\" = docker-cli-plugin-metadata ]; then\n  printf '%s\\n' '{{\"SchemaVersion\":\"0.1.0\",\"Vendor\":\"Test\",\"Version\":\"\"}}'\nelse\n  printf '%s\\n' \"$*\" > '{}'\nfi\n",
+                delegated.display()
+            ),
+        )
+        .unwrap();
+        for path in [&state.pixi.path, &target] {
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(path, permissions).unwrap();
+        }
+        let destination = context.root().join("docker/cli-plugins/docker-buildx");
+        ensure_owned_directory(destination.parent().unwrap()).unwrap();
+        expose_plugin_symlink(
+            &state,
+            "docker-buildx",
+            "build-env",
+            "build-pkg",
+            &destination,
+            &target,
+        )
+        .unwrap();
+        let record = load_record(&record_path(&destination).unwrap()).unwrap();
+
+        let metadata = plugin_metadata_text(
+            &record,
+            &[std::ffi::OsString::from("docker-cli-plugin-metadata")],
+            "1.2.3",
+        )
+        .unwrap();
+        let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+        assert_eq!(metadata["Version"], "v1.2.3");
+        assert_eq!(
+            plugin_version_text(
+                "docker-buildx",
+                &[
+                    std::ffi::OsString::from("buildx"),
+                    std::ffi::OsString::from("version"),
+                ],
+                "1.2.3",
+            ),
+            "github.com/docker/buildx v1.2.3"
+        );
+        assert_eq!(
+            plugin_version_text(
+                "docker-compose",
+                &[
+                    std::ffi::OsString::from("compose"),
+                    std::ffi::OsString::from("version"),
+                    std::ffi::OsString::from("--short"),
+                ],
+                "2.30.0",
+            ),
+            "2.30.0"
+        );
+        assert_eq!(
+            dispatch_plugin_with_state(
+                &destination,
+                &[
+                    std::ffi::OsString::from("buildx"),
+                    std::ffi::OsString::from("build"),
+                    std::ffi::OsString::from("--tag"),
+                    std::ffi::OsString::from("two words"),
+                ],
+                &state,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(delegated).unwrap(),
+            "buildx build --tag two words\n"
+        );
     }
 }

@@ -246,6 +246,9 @@ fn run() -> AppResult {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = expose::try_dispatch_invocation() {
+        return ExitCode::from(code as u8);
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

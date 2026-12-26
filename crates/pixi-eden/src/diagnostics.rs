@@ -127,8 +127,57 @@ fn append_healthy_status(lines: &mut Vec<String>, state: &State) {
                 Err(error) => lines.push(format!("shared release: unavailable ({error})")),
             }
         }
+        if state.home_mode == eden_core::state::HomeMode::Nfs {
+            append_home_out_status(lines, state);
+        }
     }
     append_lease_status(lines, state);
+}
+
+fn append_home_out_status(lines: &mut Vec<String>, state: &State) {
+    let Some(parent) = state.launcher.path.parent() else {
+        lines.push("home-out: unavailable (launcher has no parent)".to_owned());
+        return;
+    };
+    let home_out = parent.join("home-out");
+    if !home_out.exists() {
+        lines.push(format!("home-out: missing at {}", home_out.display()));
+        return;
+    }
+    match Command::new(&home_out).arg("version").output() {
+        Ok(output) if output.status.success() => {
+            let version = String::from_utf8_lossy(&output.stdout);
+            if !version.trim().starts_with("home-out 0.") {
+                lines.push(format!("home-out: incompatible ({})", version.trim()));
+                return;
+            }
+            lines.push(format!("home-out: {}", version.trim()));
+            let status = Command::new(&home_out).arg("status").output();
+            match status {
+                Ok(output) if output.status.success() => {
+                    let output = String::from_utf8_lossy(&output.stdout);
+                    lines.push(format!(
+                        "home-out state: {}",
+                        if output.contains("state: initialized") {
+                            "initialized"
+                        } else {
+                            "uninitialized"
+                        }
+                    ));
+                }
+                Ok(output) => lines.push(format!(
+                    "home-out state: unavailable (exit {})",
+                    output.status.code().unwrap_or(1)
+                )),
+                Err(error) => lines.push(format!("home-out state: unavailable ({error})")),
+            }
+        }
+        Ok(output) => lines.push(format!(
+            "home-out: incompatible (exit {})",
+            output.status.code().unwrap_or(1)
+        )),
+        Err(error) => lines.push(format!("home-out: unavailable ({error})")),
+    }
 }
 
 fn append_lease_status(lines: &mut Vec<String>, state: &State) {
@@ -286,5 +335,21 @@ mod tests {
 
         assert!(report.contains("state: invalid"));
         assert!(version.contains("local payload: invalid"));
+    }
+
+    #[test]
+    fn nfs_status_reports_missing_home_out() {
+        let context = TestContext::new();
+        let mut state = state(&context);
+        state.home_mode = HomeMode::Nfs;
+        let mut lines = Vec::new();
+
+        append_home_out_status(&mut lines, &state);
+
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("home-out: missing"))
+        );
     }
 }

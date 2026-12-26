@@ -138,8 +138,7 @@ fn publish_locked(
     let backup = PathBuf::from(backup);
     if backup.exists() {
         let hash = sha256_file(&backup).map_err(AppError::from)?;
-        eden_core::atomic::remove_verified_regular(&backup, &hash)
-            .map_err(AppError::from)?;
+        eden_core::atomic::remove_verified_regular(&backup, &hash).map_err(AppError::from)?;
     }
     Ok(selected)
 }

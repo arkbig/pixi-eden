@@ -63,83 +63,104 @@ pub fn init(account_home: &Path, xdg_data_home: &Path, local_home: &Path) -> App
         ensure_owned_directory(&local_home.join(".cache/home-out")).map_err(AppError::from)?;
     let persistent_state = state_root.join("chezmoi-state.json");
     let state_file = state_root.join("init.json");
-
-    let existing_state = if state_file.exists() {
-        Some(load_state(&state_file)?)
-    } else {
-        None
-    };
-    if let Some(state) = &existing_state {
-        validate_state_identity(
-            state,
-            &account_home,
-            &local_home,
-            &source,
-            &persistent_state,
-            &cache,
-        )?;
-        validate_owned_directory(&state.source).map_err(AppError::from)?;
-        remove_source_marker_if_valid(&management_root, &state.source)?;
-        return Ok(format!(
-            "home-out is already initialized for {}",
-            local_home.display()
-        ));
-    }
-
-    let source_marker = management_root.join(SOURCE_MARKER);
-    let marker_existed = source_marker.exists() || fs::symlink_metadata(&source_marker).is_ok();
-    if marker_existed {
-        validate_source_marker(&source_marker, &source)?;
-    } else if !source.exists() {
-        atomic_write(AtomicWrite::new(
-            &source_marker,
-            source.as_os_str().as_encoded_bytes(),
-            0o600,
-        ))
-        .map_err(AppError::from)?;
-    }
-    let source_existed = source.exists() && !marker_existed;
-    let seeded_files = if source_existed {
-        validate_owned_directory(&source).map_err(AppError::from)?;
-        Vec::new()
-    } else {
-        ensure_owned_directory(&source).map_err(AppError::from)?;
-        match seed_source(&account_home, &source, marker_existed) {
-            Ok(files) => files,
-            Err(original) => {
-                return Err(original);
-            }
+    let lock_path = state_root.join(".init.lock");
+    let lock = match ShortLock::acquire(&lock_path, LockKind::State, "home-out") {
+        Ok(lock) => lock,
+        Err(eden_core::lock::LockError::Unavailable {
+            status: eden_core::lock::LockStatus::Stale,
+            ..
+        }) => {
+            eden_core::lock::recover_stale_lock(&lock_path).map_err(AppError::from)?;
+            ShortLock::acquire(&lock_path, LockKind::State, "home-out").map_err(AppError::from)?
         }
+        Err(error) => return Err(AppError::from(error)),
     };
 
-    let state = InitState {
-        state_version: INIT_STATE_VERSION,
-        account_home,
-        local_home: local_home.clone(),
-        source,
-        persistent_state,
-        cache,
-        seeded_files,
-    };
-    let serialized = serde_json::to_vec_pretty(&state).map_err(|error| {
-        AppError::new(
+    let operation = (|| -> AppResult<String> {
+        let existing_state = if state_file.exists() {
+            Some(load_state(&state_file)?)
+        } else {
+            None
+        };
+        if let Some(state) = &existing_state {
+            validate_state_identity(
+                state,
+                &account_home,
+                &local_home,
+                &source,
+                &persistent_state,
+                &cache,
+            )?;
+            validate_owned_directory(&state.source).map_err(AppError::from)?;
+            remove_source_marker_if_valid(&management_root, &state.source)?;
+            return Ok(format!(
+                "home-out is already initialized for {}",
+                local_home.display()
+            ));
+        }
+
+        let source_marker = management_root.join(SOURCE_MARKER);
+        let marker_existed = source_marker.exists() || fs::symlink_metadata(&source_marker).is_ok();
+        if marker_existed {
+            validate_source_marker(&source_marker, &source)?;
+        } else if !source.exists() {
+            atomic_write(AtomicWrite::new(
+                &source_marker,
+                source.as_os_str().as_encoded_bytes(),
+                0o600,
+            ))
+            .map_err(AppError::from)?;
+        }
+        let source_existed = source.exists() && !marker_existed;
+        let seeded_files = if source_existed {
+            validate_owned_directory(&source).map_err(AppError::from)?;
+            Vec::new()
+        } else {
+            ensure_owned_directory(&source).map_err(AppError::from)?;
+            seed_source(&account_home, &source, marker_existed)?
+        };
+
+        let state = InitState {
+            state_version: INIT_STATE_VERSION,
+            account_home,
+            local_home: local_home.clone(),
+            source,
+            persistent_state,
+            cache,
+            seeded_files,
+        };
+        let serialized = serde_json::to_vec_pretty(&state).map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!("could not encode home-out state: {error}"),
+            )
+        })?;
+        atomic_write(AtomicWrite::new(&state_file, &serialized, 0o600)).map_err(AppError::from)?;
+        remove_source_marker_if_valid(&management_root, &state.source)?;
+        if source_existed {
+            Ok(format!(
+                "home-out initialized using the existing source at {}",
+                state.source.display()
+            ))
+        } else {
+            Ok(format!(
+                "home-out initialized for {} ({} files seeded)",
+                local_home.display(),
+                state.seeded_files.len()
+            ))
+        }
+    })();
+    match (operation, lock.release()) {
+        (Ok(result), Ok(())) => Ok(result),
+        (Err(original), Ok(())) => Err(original),
+        (Ok(_), Err(release)) => Err(AppError::new(
             ErrorKind::System,
-            format!("could not encode home-out state: {error}"),
-        )
-    })?;
-    atomic_write(AtomicWrite::new(&state_file, &serialized, 0o600)).map_err(AppError::from)?;
-    remove_source_marker_if_valid(&management_root, &state.source)?;
-    if source_existed {
-        Ok(format!(
-            "home-out initialized using the existing source at {}",
-            state.source.display()
-        ))
-    } else {
-        Ok(format!(
-            "home-out initialized for {} ({} files seeded)",
-            local_home.display(),
-            state.seeded_files.len()
-        ))
+            format!("home-out init completed but lock release failed: {release}"),
+        )),
+        (Err(original), Err(release)) => Err(AppError::new(
+            original.kind(),
+            format!("{original}; init lock release also failed: {release}"),
+        )),
     }
 }
 
@@ -766,6 +787,20 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
         assert_eq!(std::fs::read(source.join("dot_bashrc")).unwrap(), b"seeded");
         assert!(!source.join("dot_bashrc.bak").exists());
         assert!(!management_root.join(SOURCE_MARKER).exists());
+    }
+
+    #[test]
+    fn concurrent_init_is_rejected_without_changing_source() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        std::fs::write(account_home.join(".bashrc"), b"seeded").unwrap();
+        let state_root = ensure_owned_directory(&local_home.join(".local/state/home-out")).unwrap();
+        let lock = ShortLock::acquire(&state_root.join(".init.lock"), LockKind::State, "home-out")
+            .unwrap();
+
+        assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
+        assert!(!xdg_data_home.join("home-out/source/dot_bashrc").exists());
+        lock.release().unwrap();
     }
 
     #[test]

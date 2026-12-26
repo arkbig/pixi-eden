@@ -407,7 +407,15 @@ fn install_with(
             .map_err(AppError::from)?
             .begin_deletion()
             .map_err(AppError::from)?;
-        ensure_no_global_exposures(existing)?;
+        if let Err(original) = ensure_no_global_exposures(existing) {
+            if let Err(cleanup) = deletion.finish() {
+                return Err(AppError::new(
+                    ErrorKind::System,
+                    format!("{original}; could not clear deleting marker: {cleanup}"),
+                ));
+            }
+            return Err(original);
+        }
         Some(deletion)
     } else {
         None
@@ -1501,5 +1509,46 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&state.pixi.path, permissions).unwrap();
         ensure_no_global_exposures(&state).unwrap();
+    }
+
+    #[test]
+    fn rejected_initialize_clears_its_deleting_marker() {
+        let context = TestContext::new();
+        let request = request(&context);
+        let flag = context.root().join("has-exposure");
+        let pixi_script = format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then printf '%s\\n' '[{{\"name\":\"build-env\",\"exposed\":[{{\"exposed_name\":\"tool\",\"executable\":\"tool\"}}]}}]'; else printf '[]\\n'; fi\n",
+            flag.display()
+        );
+        let pixi = pixi_archive(pixi_script.as_bytes(), Path::new("pixi"));
+        let downloader = FakeDownloader {
+            responses: HashMap::from([
+                ("test://pixi", pixi.clone()),
+                ("test://direnv", b"fake-direnv".to_vec()),
+            ]),
+        };
+        let spec = fake_spec(&pixi, b"fake-direnv");
+        install_with(
+            &request,
+            &downloader,
+            spec.clone(),
+            b"pixi-eden-v1",
+            InstallAction::Fresh,
+        )
+        .unwrap();
+        std::fs::write(flag, b"enabled").unwrap();
+        let paths = resolve_paths(&request).unwrap();
+
+        assert!(
+            install_with(
+                &request,
+                &downloader,
+                spec,
+                b"pixi-eden-v2",
+                InstallAction::Initialize,
+            )
+            .is_err()
+        );
+        assert!(!paths.state_dir.join("leases/.deleting.json").exists());
     }
 }

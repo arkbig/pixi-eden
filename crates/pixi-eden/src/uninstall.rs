@@ -90,7 +90,15 @@ fn uninstall_locked(args: &UninstallArgs, state_dir: &Path) -> AppResult<String>
     if state_dir.join("state.json").exists() {
         let state = eden_core::state::load(&state_dir.join("state.json"), state_dir)
             .map_err(AppError::from)?;
-        crate::install::ensure_no_global_exposures(&state)?;
+        if let Err(original) = crate::install::ensure_no_global_exposures(&state) {
+            if let Err(cleanup) = deletion.finish() {
+                return Err(AppError::new(
+                    ErrorKind::System,
+                    format!("{original}; could not clear deleting marker: {cleanup}"),
+                ));
+            }
+            return Err(original);
+        }
     }
 
     if !finalized && !manifest_path.exists() {

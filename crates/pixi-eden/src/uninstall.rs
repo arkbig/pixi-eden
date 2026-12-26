@@ -56,6 +56,7 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     } else {
         let state = eden_core::state::load(&state_dir.join("state.json"), &state_dir)
             .map_err(AppError::from)?;
+        crate::install::ensure_no_global_exposures(&state)?;
         manifest_from_state(&state)?
     };
     validate_manifest(&manifest)?;

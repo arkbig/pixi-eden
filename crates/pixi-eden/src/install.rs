@@ -186,6 +186,11 @@ pub fn install(args: &InstallArgs) -> AppResult<String> {
     let paths = resolve_paths(&request)?;
     recover_install_transaction(&paths)?;
     let action = select_install_action(args, &paths)?;
+    if action == InstallAction::Initialize {
+        let state =
+            eden_core::state::load(&paths.state_file, &paths.state_dir).map_err(AppError::from)?;
+        ensure_no_global_exposures(&state)?;
+    }
     install_with(
         &request,
         &HttpDownloader,
@@ -193,6 +198,42 @@ pub fn install(args: &InstallArgs) -> AppResult<String> {
         &cli,
         action,
     )
+}
+
+pub(crate) fn ensure_no_global_exposures(state: &State) -> AppResult {
+    let output = std::process::Command::new(&state.pixi.path)
+        .args(["global", "list", "--json"])
+        .env("PIXI_HOME", &state.pixi_home)
+        .output()
+        .map_err(|error| {
+            AppError::new(
+                ErrorKind::External,
+                format!("could not inspect Pixi Global exposures: {error}"),
+            )
+        })?;
+    if !output.status.success() {
+        return Err(AppError::external("pixi global list --json", output.status));
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| {
+        AppError::new(
+            ErrorKind::External,
+            format!("could not decode Pixi Global metadata: {error}"),
+        )
+    })?;
+    if metadata.as_array().is_some_and(|environments| {
+        environments.iter().any(|environment| {
+            environment
+                .get("exposed")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|exposed| !exposed.is_empty())
+        })
+    }) {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "remove PixiEden exposures with `pixi-eden unexpose` before initialize or uninstall",
+        ));
+    }
+    Ok(())
 }
 
 fn install_with(
@@ -974,6 +1015,7 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
     use tar::{Builder, Header};
 
     struct FakeDownloader {
@@ -1389,5 +1431,48 @@ mod tests {
             assert!(!path.exists());
         }
         assert!(!paths.state_dir.join(TRANSACTION_NAME).exists());
+    }
+
+    #[test]
+    fn destructive_management_refuses_existing_global_exposures() {
+        let context = TestContext::new();
+        let request = request(&context);
+        let pixi = pixi_archive(b"fake-pixi", Path::new("pixi"));
+        let downloader = FakeDownloader {
+            responses: HashMap::from([
+                ("test://pixi", pixi.clone()),
+                ("test://direnv", b"fake-direnv".to_vec()),
+            ]),
+        };
+        install_with(
+            &request,
+            &downloader,
+            fake_spec(&pixi, b"fake-direnv"),
+            b"pixi-eden-cli",
+            InstallAction::Fresh,
+        )
+        .unwrap();
+        let paths = resolve_paths(&request).unwrap();
+        let state = eden_core::state::load(&paths.state_file, &paths.state_dir).unwrap();
+        std::fs::write(
+            &state.pixi.path,
+            b"#!/bin/sh\nprintf '%s\\n' '[{\"name\":\"build-env\",\"exposed\":[{\"exposed_name\":\"tool\",\"executable\":\"tool\"}]}]'\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&state.pixi.path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&state.pixi.path, permissions).unwrap();
+
+        assert!(
+            ensure_no_global_exposures(&state)
+                .unwrap_err()
+                .to_string()
+                .contains("remove PixiEden exposures")
+        );
+        std::fs::write(&state.pixi.path, b"#!/bin/sh\nprintf '[]\\n'\n").unwrap();
+        let mut permissions = std::fs::metadata(&state.pixi.path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&state.pixi.path, permissions).unwrap();
+        ensure_no_global_exposures(&state).unwrap();
     }
 }

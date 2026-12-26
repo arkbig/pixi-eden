@@ -276,6 +276,15 @@ pub fn lock_status(path: &Path) -> Result<LockStatus, LockError> {
         Err(_) => return Ok(LockStatus::Unknown),
     };
     if record.boot_id != current_boot {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        if record.kind == LockKind::Publish
+            && now.saturating_sub(record.acquired_unix_ms) >= 300_000
+        {
+            return Ok(LockStatus::Stale);
+        }
         return Ok(LockStatus::Unknown);
     }
     match process_start_ticks(record.pid as u32) {
@@ -474,6 +483,26 @@ mod tests {
         assert_eq!(lock_status(&path).unwrap(), LockStatus::Unknown);
         assert!(recover_stale_lock(&path).is_err());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn expired_publish_lock_from_other_boot_can_be_recovered() {
+        let context = TestContext::new();
+        let path = context.root().join("publish.lock");
+        fs::create_dir(&path).unwrap();
+        let record = LockRecord {
+            token: "old-publish".to_owned(),
+            kind: LockKind::Publish,
+            machine_id: "peer-machine".to_owned(),
+            pid: 999_999_999,
+            boot_id: "another-boot".to_owned(),
+            process_start_ticks: 1,
+            owner_uid: current_uid(),
+            acquired_unix_ms: 1,
+        };
+        std::fs::write(path.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
+
+        assert_eq!(lock_status(&path).unwrap(), LockStatus::Stale);
     }
 
     #[test]

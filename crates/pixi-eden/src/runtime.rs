@@ -237,13 +237,24 @@ pub fn activation_from_environment(
 }
 
 pub fn state_from_environment() -> AppResult<State> {
+    let (state_file, state_dir, exists) = state_location_from_environment()?;
+    if !exists {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!("state file is unavailable: {}", state_file.display()),
+        ));
+    }
+    load(&state_file, &state_dir).map_err(AppError::from)
+}
+
+pub fn state_location_from_environment() -> AppResult<(PathBuf, PathBuf, bool)> {
     let account_home = environment_path("HOME")?;
     let state_home =
         environment_path_with_default("XDG_STATE_HOME", account_home.join(".local/state"))?;
     let local_state_dir = state_home.join("pixi-eden");
     let local_state_file = local_state_dir.join("state.json");
     if local_state_file.exists() || std::fs::symlink_metadata(&local_state_file).is_ok() {
-        return load(&local_state_file, &local_state_dir).map_err(AppError::from);
+        return Ok((local_state_file, local_state_dir, true));
     }
     let machine_id = env::var("PIXI_EDEN_MACHINE_ID")
         .ok()
@@ -267,7 +278,13 @@ pub fn state_from_environment() -> AppResult<State> {
     let nfs_state_dir = account_home
         .join(".local/state/pixi-eden-nfs/machines")
         .join(machine_id);
-    load(&nfs_state_dir.join("state.json"), &nfs_state_dir).map_err(AppError::from)
+    let nfs_state_file = nfs_state_dir.join("state.json");
+    let nfs_exists = nfs_state_file.exists() || std::fs::symlink_metadata(&nfs_state_file).is_ok();
+    if nfs_exists {
+        Ok((nfs_state_file, nfs_state_dir, true))
+    } else {
+        Ok((local_state_file, local_state_dir, false))
+    }
 }
 
 pub fn try_dispatch_local_payload() -> Option<i32> {

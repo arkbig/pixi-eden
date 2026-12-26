@@ -1,25 +1,29 @@
+use eden_core::AppResult;
 use eden_core::lease::LeaseRegistry;
-use eden_core::safe_fs::{validate_absolute_path, validate_owned_directory};
 use eden_core::state::{State, load};
-use eden_core::{AppError, AppResult, ErrorKind};
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 const PROGRAM: &str = "pixi-eden";
 
 pub fn version() -> AppResult<String> {
-    let state_dir = state_dir_from_environment()?;
-    version_from_state_dir(&state_dir)
+    let (state_file, state_dir, exists) = crate::runtime::state_location_from_environment()?;
+    if !exists {
+        return Ok(format!(
+            "{PROGRAM} {}\nlocal payload: not installed",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    version_from_state_file(&state_file, &state_dir)
 }
 
-fn version_from_state_dir(state_dir: &Path) -> AppResult<String> {
+fn version_from_state_file(state_file: &Path, state_dir: &Path) -> AppResult<String> {
     let cli = format!("{PROGRAM} {}", env!("CARGO_PKG_VERSION"));
-    let state_file = state_dir.join("state.json");
     if !state_file.exists() {
         return Ok(format!("{cli}\nlocal payload: not installed"));
     }
-    match load(&state_file, state_dir) {
+    match load(state_file, state_dir) {
         Ok(state) => {
             let payload = state
                 .release
@@ -33,12 +37,20 @@ fn version_from_state_dir(state_dir: &Path) -> AppResult<String> {
 }
 
 pub fn status() -> AppResult<String> {
-    let state_dir = state_dir_from_environment()?;
-    status_from_state_dir(&state_dir)
+    let (state_file, state_dir, exists) = crate::runtime::state_location_from_environment()?;
+    if !exists {
+        return Ok(format!(
+            "cli: {}\nplatform: {}-{}\nstate: not installed\nstate file: {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            state_file.display()
+        ));
+    }
+    status_from_state_file(&state_file, &state_dir)
 }
 
-fn status_from_state_dir(state_dir: &Path) -> AppResult<String> {
-    let state_file = state_dir.join("state.json");
+fn status_from_state_file(state_file: &Path, state_dir: &Path) -> AppResult<String> {
     let mut lines = vec![
         format!("cli: {}", env!("CARGO_PKG_VERSION")),
         format!(
@@ -52,7 +64,7 @@ fn status_from_state_dir(state_dir: &Path) -> AppResult<String> {
         lines.push(format!("state file: {}", state_file.display()));
         return Ok(lines.join("\n"));
     }
-    match load(&state_file, state_dir) {
+    match load(state_file, state_dir) {
         Ok(state) => {
             lines.push("state: healthy".to_owned());
             append_healthy_status(&mut lines, &state);
@@ -152,7 +164,10 @@ fn append_home_out_status(lines: &mut Vec<String>, state: &State) {
                 return;
             }
             lines.push(format!("home-out: {}", version.trim()));
-            let status = Command::new(&home_out).arg("status").output();
+            let status = Command::new(&home_out)
+                .args(["status", "--local-home"])
+                .arg(&state.local_home)
+                .output();
             match status {
                 Ok(output) if output.status.success() => {
                     let output = String::from_utf8_lossy(&output.stdout);
@@ -213,20 +228,6 @@ fn external_version(program: &Path, arguments: &[&str]) -> String {
         Ok(output) => format!("unavailable (exit {})", output.status.code().unwrap_or(1)),
         Err(error) => format!("unavailable ({error})"),
     }
-}
-
-fn state_dir_from_environment() -> AppResult<PathBuf> {
-    let home =
-        env::var_os("HOME").ok_or_else(|| AppError::new(ErrorKind::User, "HOME is not set"))?;
-    let state_home = env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(home).join(".local/state"));
-    validate_absolute_path(&state_home).map_err(AppError::from)?;
-    let state_dir = state_home.join("pixi-eden");
-    if state_dir.exists() {
-        validate_owned_directory(&state_dir).map_err(AppError::from)?;
-    }
-    Ok(state_dir)
 }
 
 #[cfg(test)]
@@ -312,8 +313,9 @@ mod tests {
         let context = TestContext::new();
         let state = state(&context);
 
-        let report = status_from_state_dir(&state.state_dir).unwrap();
-        let version = version_from_state_dir(&state.state_dir).unwrap();
+        let state_file = state.state_dir.join("state.json");
+        let report = status_from_state_file(&state_file, &state.state_dir).unwrap();
+        let version = version_from_state_file(&state_file, &state.state_dir).unwrap();
 
         assert!(report.contains("state: healthy"));
         assert!(report.contains("Pixi version: pixi 0.87.0"));
@@ -330,8 +332,9 @@ mod tests {
         std::fs::create_dir(&state_dir).unwrap();
         std::fs::write(state_dir.join("state.json"), b"{invalid").unwrap();
 
-        let report = status_from_state_dir(&state_dir).unwrap();
-        let version = version_from_state_dir(&state_dir).unwrap();
+        let state_file = state_dir.join("state.json");
+        let report = status_from_state_file(&state_file, &state_dir).unwrap();
+        let version = version_from_state_file(&state_file, &state_dir).unwrap();
 
         assert!(report.contains("state: invalid"));
         assert!(version.contains("local payload: invalid"));

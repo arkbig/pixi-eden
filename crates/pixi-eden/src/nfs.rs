@@ -485,14 +485,22 @@ fn validate_release_binary(release_dir: &Path, binary: &Path) -> AppResult {
 }
 
 fn acquire_publish_lock(path: &Path) -> AppResult<ShortLock> {
-    match ShortLock::acquire(path, LockKind::Publish, "publish") {
+    acquire_shared_lock(path, LockKind::Publish)
+}
+
+pub fn acquire_uninstall_lock(path: &Path) -> AppResult<ShortLock> {
+    acquire_shared_lock(path, LockKind::Delete)
+}
+
+fn acquire_shared_lock(path: &Path, kind: LockKind) -> AppResult<ShortLock> {
+    match ShortLock::acquire(path, kind, "nfs-shared") {
         Ok(lock) => Ok(lock),
         Err(eden_core::lock::LockError::Unavailable {
             status: LockStatus::Stale,
             ..
         }) => {
             recover_stale_lock(path).map_err(AppError::from)?;
-            ShortLock::acquire(path, LockKind::Publish, "publish").map_err(AppError::from)
+            ShortLock::acquire(path, kind, "nfs-shared").map_err(AppError::from)
         }
         Err(error) => Err(AppError::from(error)),
     }

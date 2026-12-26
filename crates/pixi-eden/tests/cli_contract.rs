@@ -40,6 +40,7 @@ fn reports_non_nfs_prune_as_usage_failure() {
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("available only in NFS mode")
             || String::from_utf8_lossy(&output.stderr).contains("pixi-eden-nfs")
+            || String::from_utf8_lossy(&output.stderr).contains("state file is unavailable")
     );
 }
 

@@ -43,20 +43,45 @@ struct UninstallManifest {
 }
 
 pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
-    let state_dir = state_dir_from_environment()?;
+    let (state_file, state_dir, exists) = crate::runtime::state_location_from_environment()?;
+    if !exists {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!("state file is unavailable: {}", state_file.display()),
+        ));
+    }
     ensure_owned_directory(&state_dir).map_err(AppError::from)?;
+    let state = eden_core::state::load(&state_file, &state_dir).map_err(AppError::from)?;
     let lock = crate::install::acquire_installer_lock(&state_dir.join(".install.lock"))?;
+    let shared_lock = if state.home_mode == eden_core::state::HomeMode::Nfs {
+        let root = state.account_home.join(".local/state/pixi-eden-nfs");
+        match crate::nfs::acquire_uninstall_lock(&root.join(".uninstall.lock")) {
+            Ok(shared) => Some(shared),
+            Err(error) => {
+                lock.release().map_err(AppError::from)?;
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let result = uninstall_locked(args, &state_dir);
-    match (result, lock.release()) {
-        (Ok(result), Ok(())) => Ok(result),
-        (Err(original), Ok(())) => Err(original),
-        (Ok(_), Err(release)) => Err(AppError::new(
+    let local_release = lock.release();
+    let shared_release = shared_lock.map(|lock| lock.release()).transpose();
+    match (result, local_release, shared_release) {
+        (Ok(result), Ok(()), Ok(None)) => Ok(result),
+        (Ok(result), Ok(()), Ok(Some(()))) => Ok(result),
+        (Err(original), Ok(()), Ok(None)) => Err(original),
+        (Err(original), Ok(()), Ok(Some(()))) => Err(original),
+        (Ok(_), local, shared) => Err(AppError::new(
             ErrorKind::System,
-            format!("uninstall completed but maintenance lock release failed: {release}"),
+            format!(
+                "uninstall completed but lock release failed: local={local:?}, shared={shared:?}"
+            ),
         )),
-        (Err(original), Err(release)) => Err(AppError::new(
+        (Err(original), local, shared) => Err(AppError::new(
             original.kind(),
-            format!("{original}; maintenance lock release also failed: {release}"),
+            format!("{original}; lock release also failed: local={local:?}, shared={shared:?}"),
         )),
     }
 }
@@ -562,18 +587,6 @@ fn confirm_lease_recovery(
 
 fn input_fds_are_interactive() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
-}
-
-fn state_dir_from_environment() -> AppResult<PathBuf> {
-    let home =
-        env::var_os("HOME").ok_or_else(|| AppError::new(ErrorKind::User, "HOME is not set"))?;
-    let state_home = env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(home).join(".local/state"));
-    validate_absolute_path(&state_home).map_err(AppError::from)?;
-    let state_dir = state_home.join("pixi-eden");
-    validate_owned_directory(&state_dir).map_err(AppError::from)?;
-    Ok(state_dir)
 }
 
 fn quarantine_path(path: &Path, generation: u64) -> PathBuf {

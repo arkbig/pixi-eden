@@ -1,15 +1,16 @@
-use std::process::{Command, Output};
+use eden_test_support::TestContext;
+use std::fs;
+use std::process::Output;
 
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_home-out"))
-        .args(args)
-        .output()
-        .expect("run home-out")
+fn run(context: &TestContext, args: &[&str]) -> Output {
+    let mut command = context.isolated_command(env!("CARGO_BIN_EXE_home-out"));
+    command.args(args).output().expect("run home-out")
 }
 
 #[test]
 fn prints_parser_generated_help_to_stdout() {
-    let output = run(&["help"]);
+    let context = TestContext::new();
+    let output = run(&context, &["help"]);
 
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
@@ -18,7 +19,8 @@ fn prints_parser_generated_help_to_stdout() {
 
 #[test]
 fn reports_invalid_options_with_usage_status() {
-    let output = run(&["status", "--unknown"]);
+    let context = TestContext::new();
+    let output = run(&context, &["status", "--unknown"]);
 
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
@@ -27,9 +29,33 @@ fn reports_invalid_options_with_usage_status() {
 
 #[test]
 fn reports_unimplemented_commands_as_failures() {
-    let output = run(&["status"]);
+    let context = TestContext::new();
+    let output = run(&context, &["status"]);
 
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("not implemented"));
+}
+
+#[test]
+fn runs_as_a_standalone_binary_from_an_empty_directory() {
+    let context = TestContext::new();
+    let standalone_dir = context.root().join("standalone");
+    let standalone_binary = standalone_dir.join("home-out");
+    fs::create_dir(&standalone_dir).expect("create standalone directory");
+    fs::copy(env!("CARGO_BIN_EXE_home-out"), &standalone_binary).expect("copy standalone binary");
+
+    let help = context
+        .isolated_command(&standalone_binary)
+        .arg("help")
+        .output()
+        .expect("run standalone home-out help");
+    assert!(help.status.success());
+
+    let invalid = context
+        .isolated_command(&standalone_binary)
+        .args(["status", "--unknown"])
+        .output()
+        .expect("run standalone home-out invalid option");
+    assert_eq!(invalid.status.code(), Some(2));
 }

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/eden-core",
+    "crates/eden-test-support",
     "crates/home-out",
     "crates/pixi-eden",
 ]
@@ -16,3 +17,4 @@ rust-version = "1.85"
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
 eden-core = { path = "crates/eden-core" }
+eden-test-support = { path = "crates/eden-test-support" }

@@ -108,6 +108,25 @@ fn append_healthy_status(lines: &mut Vec<String>, state: &State) {
     ));
     if let Some(release) = &state.release {
         lines.push(format!("local payload: {}", release.local_payload_version));
+        if state.home_mode == eden_core::state::HomeMode::Nfs {
+            let shared_root = state.account_home.join(".local/state/pixi-eden-nfs");
+            match crate::nfs::read_current(&shared_root) {
+                Ok(shared) => {
+                    lines.push(format!("shared release: {}", shared.current_version));
+                    lines.push(format!(
+                        "release drift: {}",
+                        if release.shared_release_version.as_deref()
+                            == Some(shared.current_version.as_str())
+                        {
+                            "none"
+                        } else {
+                            "local payload differs; run `pixi-eden install`"
+                        }
+                    ));
+                }
+                Err(error) => lines.push(format!("shared release: unavailable ({error})")),
+            }
+        }
     }
     append_lease_status(lines, state);
 }

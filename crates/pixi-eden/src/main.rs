@@ -231,7 +231,24 @@ fn run() -> AppResult {
             println!("{}", diagnostics::version()?);
             Ok(())
         }
-        Some(Command::Prune(_)) => Err(AppError::not_implemented("prune")),
+        Some(Command::Prune(args)) => {
+            let state = runtime::state_from_environment()?;
+            if state.home_mode != eden_core::state::HomeMode::Nfs {
+                return Err(AppError::usage("prune is available only in NFS mode"));
+            }
+            if !args.yes {
+                return Err(AppError::new(
+                    eden_core::ErrorKind::User,
+                    "prune requires --yes in this non-interactive implementation",
+                ));
+            }
+            let removed = nfs::prune(
+                &state.account_home.join(".local/state/pixi-eden-nfs"),
+                args.keep,
+            )?;
+            println!("Quarantined {} NFS release(s)", removed.len());
+            Ok(())
+        }
         Some(Command::Status) => {
             println!("{}", diagnostics::status()?);
             Ok(())

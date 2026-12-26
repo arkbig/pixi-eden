@@ -36,6 +36,10 @@ struct UninstallManifest {
     state_dir: PathBuf,
     managed_roots: Vec<PathBuf>,
     entries: Vec<UninstallEntry>,
+    #[serde(default)]
+    shared_release_root: Option<PathBuf>,
+    #[serde(default)]
+    last_nfs_host: bool,
 }
 
 pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
@@ -132,6 +136,11 @@ fn uninstall_locked(args: &UninstallArgs, state_dir: &Path) -> AppResult<String>
     let finalized_hash = sha256_file(&finalized_path).map_err(AppError::from)?;
     remove_verified_regular(&finalized_path, &finalized_hash).map_err(AppError::from)?;
     remove_empty_managed_directories(&manifest);
+    if manifest.last_nfs_host {
+        if let Some(shared_root) = &manifest.shared_release_root {
+            crate::nfs::remove_last_shared(shared_root)?;
+        }
+    }
     Ok(format!(
         "Uninstalled verified PixiEden resources for generation {}",
         manifest.generation
@@ -145,9 +154,19 @@ fn manifest_from_state(state: &State) -> AppResult<UninstallManifest> {
         quarantine: quarantine_path(path, generation),
         sha256: hash.to_owned(),
     };
-    let entries = vec![
+    let shared_release_root = if state.home_mode == eden_core::state::HomeMode::Nfs {
+        Some(state.account_home.join(".local/state/pixi-eden-nfs"))
+    } else {
+        None
+    };
+    let peer_count = shared_release_root
+        .as_deref()
+        .map(|root| valid_peer_count(root, &state.machine_id))
+        .transpose()?
+        .unwrap_or(0);
+    let last_nfs_host = shared_release_root.is_some() && peer_count == 0;
+    let mut entries = vec![
         entry(&state.binary.path, &state.binary.sha256),
-        entry(&state.launcher.path, &state.launcher.sha256),
         entry(&state.runtime_artifact.path, &state.runtime_artifact.sha256),
         entry(&state.pixi.path, &state.pixi.sha256),
         entry(&state.direnv.path, &state.direnv.sha256),
@@ -156,6 +175,9 @@ fn manifest_from_state(state: &State) -> AppResult<UninstallManifest> {
             &sha256_file(&state.state_dir.join("state.json")).map_err(AppError::from)?,
         ),
     ];
+    if state.home_mode != eden_core::state::HomeMode::Nfs || last_nfs_host {
+        entries.insert(1, entry(&state.launcher.path, &state.launcher.sha256));
+    }
     Ok(UninstallManifest {
         manifest_version: MANIFEST_VERSION,
         machine_id: state.machine_id.clone(),
@@ -164,7 +186,52 @@ fn manifest_from_state(state: &State) -> AppResult<UninstallManifest> {
         state_dir: state.state_dir.clone(),
         managed_roots: state.managed_roots.clone(),
         entries,
+        shared_release_root,
+        last_nfs_host,
     })
+}
+
+fn valid_peer_count(shared_root: &Path, current_machine: &str) -> AppResult<usize> {
+    let machines = shared_root.join("machines");
+    if !machines.exists() {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "NFS machine registry is unavailable",
+        ));
+    }
+    let mut peers = 0;
+    for entry in std::fs::read_dir(&machines).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not inspect NFS machine registry: {error}"),
+        )
+    })? {
+        let entry = entry.map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!("could not read NFS peer entry: {error}"),
+            )
+        })?;
+        if entry.file_name().to_string_lossy() == current_machine {
+            continue;
+        }
+        let state_file = entry.path().join("state.json");
+        if !state_file.exists() {
+            return Err(AppError::new(
+                ErrorKind::User,
+                format!("unknown NFS peer state entry: {}", entry.path().display()),
+            ));
+        }
+        let peer = eden_core::state::load(&state_file, &entry.path()).map_err(AppError::from)?;
+        if peer.home_mode != eden_core::state::HomeMode::Nfs {
+            return Err(AppError::new(
+                ErrorKind::User,
+                format!("peer state is not NFS mode: {}", entry.path().display()),
+            ));
+        }
+        peers += 1;
+    }
+    Ok(peers)
 }
 
 fn purge_manifest(manifest: &UninstallManifest, state_dir: &Path) -> AppResult {
@@ -551,6 +618,8 @@ mod tests {
                     sha256: sha256_file(&state_file).unwrap(),
                 },
             ],
+            shared_release_root: None,
+            last_nfs_host: false,
         }
     }
 

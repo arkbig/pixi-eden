@@ -6,6 +6,7 @@ use eden_core::{AppError, AppResult, ErrorKind};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const FORMAT: &str = "pixi-eden-rust-release-v1";
 
@@ -120,8 +121,9 @@ fn publish_locked(
         current_manifest_sha256: manifest_hash,
         release_dir,
     };
+    let current_path = shared_root.join("current.json");
     atomic_write(AtomicWrite::new(
-        &shared_root.join("current.json"),
+        &current_path,
         &serde_json::to_vec_pretty(&selected).map_err(|error| {
             AppError::new(
                 ErrorKind::System,
@@ -131,6 +133,14 @@ fn publish_locked(
         0o600,
     ))
     .map_err(AppError::from)?;
+    let mut backup = current_path.as_os_str().to_os_string();
+    backup.push(".bak");
+    let backup = PathBuf::from(backup);
+    if backup.exists() {
+        let hash = sha256_file(&backup).map_err(AppError::from)?;
+        eden_core::atomic::remove_verified_regular(&backup, &hash)
+            .map_err(AppError::from)?;
+    }
     Ok(selected)
 }
 
@@ -162,6 +172,271 @@ pub fn read_current(shared_root: &Path) -> AppResult<SharedRelease> {
         &selected.release_dir.join("pixi-eden"),
     )?;
     Ok(selected)
+}
+
+pub fn prune(shared_root: &Path, keep: usize) -> AppResult<Vec<PathBuf>> {
+    let release_store = shared_root.join("releases");
+    let current = read_current(shared_root)?;
+    let publish_lock = acquire_publish_lock(&shared_root.join(".publish.lock"))?;
+    let result = prune_locked(shared_root, &release_store, &current, keep);
+    match (result, publish_lock.release()) {
+        (Ok(result), Ok(())) => Ok(result),
+        (Err(original), Ok(())) => Err(original),
+        (Ok(_), Err(release)) => Err(AppError::new(
+            ErrorKind::System,
+            format!("prune completed but publish lock release failed: {release}"),
+        )),
+        (Err(original), Err(release)) => Err(AppError::new(
+            original.kind(),
+            format!("{original}; publish lock release also failed: {release}"),
+        )),
+    }
+}
+
+pub fn remove_last_shared(shared_root: &Path) -> AppResult {
+    let machines = shared_root.join("machines");
+    if machines.exists() {
+        for entry in fs::read_dir(&machines).map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!("could not inspect final machine registry: {error}"),
+            )
+        })? {
+            let entry = entry.map_err(|error| {
+                AppError::new(
+                    ErrorKind::System,
+                    format!("could not read final machine entry: {error}"),
+                )
+            })?;
+            if entry.path().join("state.json").exists() {
+                return Err(AppError::new(
+                    ErrorKind::User,
+                    format!(
+                        "shared NFS registry still has a valid peer: {}",
+                        entry.path().display()
+                    ),
+                ));
+            }
+            if fs::read_dir(entry.path())
+                .map_err(|error| {
+                    AppError::new(
+                        ErrorKind::System,
+                        format!("could not inspect finalized machine directory: {error}"),
+                    )
+                })?
+                .next()
+                .is_some()
+            {
+                return Err(AppError::new(
+                    ErrorKind::User,
+                    format!(
+                        "finalized machine directory contains unmanaged entries: {}",
+                        entry.path().display()
+                    ),
+                ));
+            }
+            fs::remove_dir(entry.path()).map_err(|error| {
+                AppError::new(
+                    ErrorKind::System,
+                    format!("could not remove finalized peer entry: {error}"),
+                )
+            })?;
+        }
+    }
+    for path in [
+        shared_root.join("current.json"),
+        shared_root.join(".publish.lock"),
+    ] {
+        if path.exists() {
+            let hash = sha256_file(&path).map_err(AppError::from)?;
+            eden_core::atomic::remove_verified_regular(&path, &hash).map_err(AppError::from)?;
+        }
+    }
+    let release_store = shared_root.join("releases");
+    if release_store.exists() {
+        for entry in fs::read_dir(&release_store).map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!("could not inspect release store: {error}"),
+            )
+        })? {
+            let entry = entry.map_err(|error| {
+                AppError::new(
+                    ErrorKind::System,
+                    format!("could not read release entry: {error}"),
+                )
+            })?;
+            validate_release_binary(&entry.path(), &entry.path().join("pixi-eden"))?;
+            for artifact in ["pixi-eden", "manifest.json"] {
+                fs::remove_file(entry.path().join(artifact)).map_err(|error| {
+                    AppError::new(
+                        ErrorKind::System,
+                        format!("could not remove shared release artifact: {error}"),
+                    )
+                })?;
+            }
+            fs::remove_dir(entry.path()).map_err(|error| {
+                AppError::new(
+                    ErrorKind::System,
+                    format!("could not remove shared release: {error}"),
+                )
+            })?;
+        }
+    }
+    let _ = fs::remove_dir(release_store);
+    let _ = fs::remove_dir(machines);
+    fs::remove_dir(shared_root).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!(
+                "could not remove empty shared NFS root {}: {error}",
+                shared_root.display()
+            ),
+        )
+    })
+}
+
+fn prune_locked(
+    shared_root: &Path,
+    release_store: &Path,
+    current: &SharedRelease,
+    keep: usize,
+) -> AppResult<Vec<PathBuf>> {
+    let current_recheck = read_current(shared_root)?;
+    if current_recheck != *current {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "NFS current release changed during prune",
+        ));
+    }
+    let live_releases = live_release_versions(shared_root)?;
+    let mut entries: Vec<_> = fs::read_dir(release_store)
+        .map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!("could not list NFS release store: {error}"),
+            )
+        })?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| entry.path() != current.release_dir)
+        .map(|entry| {
+            let metadata = entry.metadata()?;
+            Ok::<_, std::io::Error>((entry.path(), metadata.modified()?))
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!("could not inspect NFS releases: {error}"),
+            )
+        })?;
+    entries.sort_by_key(|(_, modified)| *modified);
+    entries.reverse();
+    let mut removed = Vec::new();
+    for (index, (candidate, _)) in entries.into_iter().enumerate() {
+        validate_release_binary(&candidate, &candidate.join("pixi-eden"))?;
+        let manifest: ReleaseManifest = serde_json::from_slice(
+            &fs::read(candidate.join("manifest.json")).map_err(|error| {
+                AppError::new(
+                    ErrorKind::System,
+                    format!("could not read {}: {error}", candidate.display()),
+                )
+            })?,
+        )
+        .map_err(|error| {
+            AppError::new(
+                ErrorKind::User,
+                format!("invalid NFS release manifest: {error}"),
+            )
+        })?;
+        if index < keep || live_releases.contains(&manifest.version) {
+            continue;
+        }
+        let quarantine = shared_root.join(format!(
+            ".prune-{}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            candidate.file_name().unwrap().to_string_lossy()
+        ));
+        fs::rename(&candidate, &quarantine).map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!("could not quarantine {}: {error}", candidate.display()),
+            )
+        })?;
+        validate_release_binary(&quarantine, &quarantine.join("pixi-eden"))?;
+        let binary_hash = sha256_file(&quarantine.join("pixi-eden")).map_err(AppError::from)?;
+        let manifest_hash =
+            sha256_file(&quarantine.join("manifest.json")).map_err(AppError::from)?;
+        eden_core::atomic::remove_verified_regular(&quarantine.join("pixi-eden"), &binary_hash)
+            .map_err(AppError::from)?;
+        eden_core::atomic::remove_verified_regular(
+            &quarantine.join("manifest.json"),
+            &manifest_hash,
+        )
+        .map_err(AppError::from)?;
+        fs::remove_dir(&quarantine).map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!("could not purge quarantined release: {error}"),
+            )
+        })?;
+        removed.push(candidate);
+    }
+    Ok(removed)
+}
+
+fn live_release_versions(shared_root: &Path) -> AppResult<Vec<String>> {
+    let machines = shared_root.join("machines");
+    if !machines.exists() {
+        return Ok(Vec::new());
+    }
+    let mut versions = Vec::new();
+    for entry in fs::read_dir(&machines).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not inspect machine registry: {error}"),
+        )
+    })? {
+        let entry = entry.map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!("could not read machine registry entry: {error}"),
+            )
+        })?;
+        let state_file = entry.path().join("state.json");
+        if !state_file.exists() {
+            return Err(AppError::new(
+                ErrorKind::User,
+                format!("unknown peer state entry: {}", entry.path().display()),
+            ));
+        }
+        let state = eden_core::state::load(&state_file, &entry.path()).map_err(AppError::from)?;
+        let lease_dir = entry.path().join("leases");
+        if lease_dir.exists()
+            && fs::read_dir(&lease_dir)
+                .map_err(|error| {
+                    AppError::new(
+                        ErrorKind::System,
+                        format!("could not inspect peer leases: {error}"),
+                    )
+                })?
+                .next()
+                .is_some()
+        {
+            if let Some(release) = state
+                .release
+                .as_ref()
+                .and_then(|release| release.shared_release_version.as_ref())
+            {
+                versions.push(release.clone());
+            }
+        }
+    }
+    Ok(versions)
 }
 
 fn validate_release(release_dir: &Path, expected_cli: &[u8]) -> AppResult {
@@ -269,5 +544,33 @@ mod tests {
         std::fs::write(release.release_dir.join("manifest.json"), b"{}").unwrap();
 
         assert!(read_current(&shared).is_err());
+    }
+
+    #[test]
+    fn prune_keeps_current_and_retain_count() {
+        let context = TestContext::new();
+        let shared = context.root().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        publish(&shared, "0.8.0", b"old").unwrap();
+        let middle = publish(&shared, "0.9.0", b"middle").unwrap();
+        let current = publish(&shared, "0.10.0", b"current").unwrap();
+
+        let removed = prune(&shared, 1).unwrap();
+
+        assert_eq!(removed.len(), 1);
+        assert!(middle.release_dir.exists());
+        assert!(current.release_dir.exists());
+        assert!(read_current(&shared).unwrap().release_dir == current.release_dir);
+    }
+
+    #[test]
+    fn prune_rejects_unknown_peer_registry_entry() {
+        let context = TestContext::new();
+        let shared = context.root().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        publish(&shared, "0.10.0", b"current").unwrap();
+        std::fs::create_dir_all(shared.join("machines/unknown")).unwrap();
+
+        assert!(prune(&shared, 0).is_err());
     }
 }

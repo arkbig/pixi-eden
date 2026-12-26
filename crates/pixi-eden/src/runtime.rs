@@ -82,6 +82,7 @@ fn prepare_nfs_home(state: &State) -> AppResult {
     if state.home_mode != eden_core::state::HomeMode::Nfs {
         return Ok(());
     }
+    warn_nfs_drift(state);
     let home_out = state
         .launcher
         .path
@@ -96,6 +97,24 @@ fn prepare_nfs_home(state: &State) -> AppResult {
                 home_out.display()
             ),
         ));
+    }
+
+    fn warn_nfs_drift(state: &State) {
+        let shared_root = state.account_home.join(".local/state/pixi-eden-nfs");
+        let Ok(shared) = crate::nfs::read_current(&shared_root) else {
+            return;
+        };
+        let local = state
+            .release
+            .as_ref()
+            .and_then(|release| release.shared_release_version.as_deref());
+        if local != Some(shared.current_version.as_str()) {
+            eprintln!(
+                "[pixi-eden] WARN shared release {} differs from local payload {}; run `pixi-eden install`",
+                shared.current_version,
+                local.unwrap_or("unavailable")
+            );
+        }
     }
     let output = Command::new(&home_out)
         .arg("apply")

@@ -31,13 +31,16 @@ fn reports_invalid_options_with_usage_status() {
 }
 
 #[test]
-fn reports_unimplemented_commands_as_failures() {
+fn reports_non_nfs_prune_as_usage_failure() {
     let context = TestContext::new();
     let output = run(&context, &["prune"], None);
 
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("not implemented"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("available only in NFS mode")
+            || String::from_utf8_lossy(&output.stderr).contains("pixi-eden-nfs")
+    );
 }
 
 #[test]

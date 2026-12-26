@@ -352,7 +352,7 @@ fn read_record(path: &Path, directory: &DirectoryHandle) -> Result<LockRecord, L
     Ok(record)
 }
 
-fn process_start_ticks(pid: u32) -> Result<u64, std::io::Error> {
+pub(crate) fn process_start_ticks(pid: u32) -> Result<u64, std::io::Error> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let after_command = stat
         .rsplit_once(") ")
@@ -366,7 +366,7 @@ fn process_start_ticks(pid: u32) -> Result<u64, std::io::Error> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-fn read_boot_id() -> Result<String, LockError> {
+pub(crate) fn read_boot_id() -> Result<String, LockError> {
     let path = Path::new("/proc/sys/kernel/random/boot_id");
     let value = fs::read_to_string(path).map_err(|source| LockError::Io {
         action: "read kernel boot ID",

@@ -1,7 +1,9 @@
 use crate::{ExposeArgs, runtime::state_from_environment};
 use eden_core::atomic::{AtomicWrite, atomic_write, remove_verified_regular};
+use eden_core::lease::{LeaseKind, LeaseRegistry};
 use eden_core::safe_fs::{
-    validate_absolute_path, validate_owned_directory, validate_owned_regular_file,
+    ensure_owned_directory, validate_absolute_path, validate_owned_directory,
+    validate_owned_regular_file,
 };
 use eden_core::state::{State, sha256_file};
 use eden_core::{AppError, AppResult, ErrorKind, child_exit_code};
@@ -55,8 +57,13 @@ struct PixiGlobalDependency {
 }
 
 pub fn expose(args: &ExposeArgs) -> AppResult<String> {
+    let state = state_from_environment()?;
+    with_management_lease(&state, || expose_with_state(args, &state))
+}
+
+fn expose_with_state(args: &ExposeArgs, state: &State) -> AppResult<String> {
     if args.docker {
-        return expose_docker(args);
+        return expose_docker(args, state);
     }
     let destination = args
         .to
@@ -65,10 +72,9 @@ pub fn expose(args: &ExposeArgs) -> AppResult<String> {
     if args.package.is_some() {
         return Err(AppError::usage("--package is a Docker plugin option"));
     }
-    let state = state_from_environment()?;
-    let resolved = resolve_global_executable(&state, &args.command, args.environment.as_deref())?;
+    let resolved = resolve_global_executable(state, &args.command, args.environment.as_deref())?;
     expose_symlink(
-        &state,
+        state,
         &args.command,
         &resolved.environment,
         destination,
@@ -165,24 +171,48 @@ fn unexpose_with_state(path: &Path, state: &State) -> AppResult<String> {
     Ok(format!("Removed exposure {}", path.display()))
 }
 
-fn expose_docker(args: &ExposeArgs) -> AppResult<String> {
-    let state = state_from_environment()?;
+fn expose_docker(args: &ExposeArgs, state: &State) -> AppResult<String> {
     let environment = args
         .environment
         .clone()
         .unwrap_or_else(|| args.command.clone());
     let package = args.package.clone().unwrap_or_else(|| environment.clone());
-    let resolved = resolve_global_executable(&state, &args.command, Some(&environment))?;
-    resolve_package_version(&state, &environment, &package)?;
+    let resolved = resolve_global_executable(state, &args.command, Some(&environment))?;
+    resolve_package_version(state, &environment, &package)?;
     let destination = docker_destination(args.to.as_deref(), &args.command, &state.account_home)?;
     expose_plugin_symlink(
-        &state,
+        state,
         &args.command,
         &environment,
         &package,
         &destination,
         &resolved.target,
     )
+}
+
+fn with_management_lease<T>(
+    state: &State,
+    operation: impl FnOnce() -> AppResult<T>,
+) -> AppResult<T> {
+    let lease_dir =
+        ensure_owned_directory(&state.state_dir.join("leases")).map_err(AppError::from)?;
+    let registry = LeaseRegistry::new(lease_dir, &state.machine_id, state.generation)
+        .map_err(AppError::from)?;
+    let lease = registry
+        .acquire(LeaseKind::Management)
+        .map_err(AppError::from)?;
+    match (operation(), lease.release()) {
+        (Ok(result), Ok(())) => Ok(result),
+        (Err(original), Ok(())) => Err(original),
+        (Ok(_), Err(release)) => Err(AppError::new(
+            ErrorKind::System,
+            format!("exposure publication completed but lease release failed: {release}"),
+        )),
+        (Err(original), Err(release)) => Err(AppError::new(
+            original.kind(),
+            format!("{original}; exposure lease release also failed: {release}"),
+        )),
+    }
 }
 
 fn docker_destination(
@@ -565,7 +595,7 @@ fn dispatch_plugin_with_state(
     {
         return plugin_metadata(&record, arguments, &version);
     }
-    if is_version_query(arguments) {
+    if is_version_query(&record.command, arguments) {
         return print_plugin_version(&record.command, arguments, &version);
     }
     let status = Command::new(&record.target)
@@ -636,8 +666,28 @@ fn plugin_metadata_text(
     })
 }
 
-fn is_version_query(arguments: &[std::ffi::OsString]) -> bool {
-    arguments.iter().any(|argument| argument == "version")
+fn is_version_query(command: &str, arguments: &[std::ffi::OsString]) -> bool {
+    let plugin = command.strip_prefix("docker-").unwrap_or(command);
+    let prefix = if arguments
+        .first()
+        .is_some_and(|argument| argument == "version")
+    {
+        0
+    } else if arguments.first().is_some_and(|argument| argument == plugin)
+        && arguments
+            .get(1)
+            .is_some_and(|argument| argument == "version")
+    {
+        1
+    } else {
+        return false;
+    };
+    arguments.iter().skip(prefix + 1).all(|argument| {
+        matches!(
+            argument.to_string_lossy().as_ref(),
+            "--short" | "--format=json" | "--format" | "json"
+        )
+    })
 }
 
 fn print_plugin_version(
@@ -926,5 +976,40 @@ mod tests {
             std::fs::read_to_string(delegated).unwrap(),
             "buildx build --tag two words\n"
         );
+        assert!(!is_version_query(
+            "docker-compose",
+            &[
+                std::ffi::OsString::from("compose"),
+                std::ffi::OsString::from("run"),
+                std::ffi::OsString::from("service"),
+                std::ffi::OsString::from("version"),
+            ]
+        ));
+    }
+
+    #[test]
+    fn exposure_publication_holds_a_management_lease() {
+        let context = TestContext::new();
+        let state = state(&context);
+
+        with_management_lease(&state, || {
+            let registry = LeaseRegistry::new(
+                state.state_dir.join("leases"),
+                state.machine_id.clone(),
+                state.generation,
+            )
+            .unwrap();
+            assert_eq!(registry.list().unwrap().len(), 1);
+            Ok(())
+        })
+        .unwrap();
+
+        let registry = LeaseRegistry::new(
+            state.state_dir.join("leases"),
+            state.machine_id.clone(),
+            state.generation,
+        )
+        .unwrap();
+        assert!(registry.list().unwrap().is_empty());
     }
 }

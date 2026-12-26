@@ -394,12 +394,19 @@ impl LeaseRegistry {
     }
 
     fn acquire_registry_lock(&self) -> Result<ShortLock, LeaseError> {
-        ShortLock::acquire(
-            &self.path.join(LEASE_LOCK),
-            LockKind::State,
-            &self.machine_id,
-        )
-        .map_err(LeaseError::Lock)
+        let lock_path = self.path.join(LEASE_LOCK);
+        match ShortLock::acquire(&lock_path, LockKind::State, &self.machine_id) {
+            Ok(lock) => Ok(lock),
+            Err(crate::lock::LockError::Unavailable {
+                status: crate::lock::LockStatus::Stale,
+                ..
+            }) => {
+                crate::lock::recover_stale_lock(&lock_path).map_err(LeaseError::Lock)?;
+                ShortLock::acquire(&lock_path, LockKind::State, &self.machine_id)
+                    .map_err(LeaseError::Lock)
+            }
+            Err(error) => Err(LeaseError::Lock(error)),
+        }
     }
 
     fn with_registry_lock<T>(
@@ -786,5 +793,33 @@ mod tests {
 
         assert!(registry.recover_stale_lease(&external).is_err());
         assert!(external.exists());
+    }
+
+    #[test]
+    fn automatically_recovers_a_stale_registry_short_lock() {
+        let context = TestContext::new();
+        let registry = registry(&context, 1);
+        let lock_path = context.root().join(LEASE_LOCK);
+        std::fs::create_dir(&lock_path).unwrap();
+        let record = serde_json::json!({
+            "token": "stale-lock",
+            "kind": "state",
+            "machine_id": "test-machine",
+            "pid": 999_999_999,
+            "boot_id": crate::lock::read_boot_id().unwrap(),
+            "process_start_ticks": 1,
+            "owner_uid": current_uid(),
+            "acquired_unix_ms": 1
+        });
+        std::fs::write(
+            lock_path.join("record.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        let lease = registry.acquire(LeaseKind::Run).unwrap();
+
+        lease.release().unwrap();
+        assert!(!lock_path.exists());
     }
 }

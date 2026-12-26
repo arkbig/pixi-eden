@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 const MANIFEST_VERSION: u32 = 1;
 const MANIFEST_NAME: &str = "uninstall-v1.json";
+const FINALIZED_NAME: &str = "uninstall-finalized-v1.json";
 const DONE_PREFIX: &str = ".uninstall-done-";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +47,11 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     }
     let state_dir = state_dir_from_environment()?;
     let manifest_path = state_dir.join(MANIFEST_NAME);
-    let manifest = if manifest_path.exists() {
+    let finalized_path = state_dir.join(FINALIZED_NAME);
+    let finalized = finalized_path.exists();
+    let manifest = if finalized {
+        load_manifest(&finalized_path)?
+    } else if manifest_path.exists() {
         load_manifest(&manifest_path)?
     } else {
         let state = eden_core::state::load(&state_dir.join("state.json"), &state_dir)
@@ -65,7 +70,7 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     recover_requested_lease(args.force_stale_lease.as_deref(), args.yes, &registry)?;
     let deletion = registry.begin_deletion().map_err(AppError::from)?;
 
-    if !manifest_path.exists() {
+    if !finalized && !manifest_path.exists() {
         let serialized = serde_json::to_vec_pretty(&manifest).map_err(|error| {
             AppError::new(
                 ErrorKind::System,
@@ -76,11 +81,25 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
             .map_err(AppError::from)?;
     }
 
-    purge_manifest(&manifest, &state_dir)?;
+    if !finalized {
+        purge_manifest(&manifest, &state_dir)?;
+        let serialized = serde_json::to_vec_pretty(&manifest).map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!("could not encode finalized uninstall manifest: {error}"),
+            )
+        })?;
+        atomic_write(AtomicWrite::new(&finalized_path, &serialized, 0o600))
+            .map_err(AppError::from)?;
+    }
     deletion.finish().map_err(AppError::from)?;
     remove_completion_markers(&manifest, &state_dir)?;
-    let manifest_hash = sha256_file(&manifest_path).map_err(AppError::from)?;
-    remove_verified_regular(&manifest_path, &manifest_hash).map_err(AppError::from)?;
+    if manifest_path.exists() {
+        let manifest_hash = sha256_file(&manifest_path).map_err(AppError::from)?;
+        remove_verified_regular(&manifest_path, &manifest_hash).map_err(AppError::from)?;
+    }
+    let finalized_hash = sha256_file(&finalized_path).map_err(AppError::from)?;
+    remove_verified_regular(&finalized_path, &finalized_hash).map_err(AppError::from)?;
     remove_empty_managed_directories(&manifest);
     Ok(format!(
         "Uninstalled verified PixiEden resources for generation {}",

@@ -1,15 +1,18 @@
 use crate::{HomeMode, InstallArgs, ReinstallMode};
-use eden_core::atomic::{AtomicWrite, atomic_write_many};
+use eden_core::atomic::{
+    AtomicWrite, atomic_write, atomic_write_many, remove_verified_regular, restore_verified_backup,
+};
 use eden_core::lease::LeaseRegistry;
 use eden_core::safe_fs::{
     ensure_owned_directory, validate_absolute_path, validate_owned_directory,
+    validate_owned_regular_file,
 };
 use eden_core::state::{
     Artifact, HomeMode as StateHomeMode, ReleaseMetadata, STATE_VERSION, State, machine_id_is_safe,
 };
 use eden_core::{AppError, AppResult, ErrorKind, safe_fs::current_uid};
 use flate2::read::GzDecoder;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
@@ -25,6 +28,7 @@ const DIRENV_URL: &str =
     "https://github.com/direnv/direnv/releases/download/v2.38.2/direnv.linux-amd64";
 const DIRENV_SHA256: &str = "148820a187930d36ca6a204504e5cdb30d8396cd1a97e64c3b3f10d793c11247";
 const DOWNLOAD_LIMIT: u64 = 50 * 1024 * 1024;
+const TRANSACTION_NAME: &str = "install-transaction-v1.json";
 
 trait Downloader {
     fn fetch(&self, url: &str) -> AppResult<Vec<u8>>;
@@ -115,6 +119,24 @@ enum InstallAction {
     Initialize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallTransaction {
+    version: u32,
+    action: String,
+    state_dir: PathBuf,
+    entries: Vec<InstallTransactionEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallTransactionEntry {
+    path: PathBuf,
+    backup: PathBuf,
+    original_sha256: Option<String>,
+    replacement_sha256: String,
+}
+
 pub fn install(args: &InstallArgs) -> AppResult<String> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Err(AppError::new(
@@ -161,6 +183,7 @@ pub fn install(args: &InstallArgs) -> AppResult<String> {
         )
     })?;
     let paths = resolve_paths(&request)?;
+    recover_install_transaction(&paths)?;
     let action = select_install_action(args, &paths)?;
     install_with(
         &request,
@@ -179,6 +202,7 @@ fn install_with(
     action: InstallAction,
 ) -> AppResult<String> {
     let paths = resolve_paths(request)?;
+    recover_install_transaction(&paths)?;
     let existing = if paths.state_file.exists() || fs::symlink_metadata(&paths.state_file).is_ok() {
         Some(eden_core::state::load(&paths.state_file, &paths.state_dir).map_err(AppError::from)?)
     } else {
@@ -296,6 +320,28 @@ fn install_with(
         AtomicWrite::new(&paths.direnv_path, &direnv, 0o755),
         AtomicWrite::new(&paths.state_file, &state_bytes, 0o600),
     ];
+    let transaction = install_transaction(
+        &paths,
+        &existing,
+        &state_bytes,
+        &runtime_bytes,
+        cli,
+        &pixi,
+        &direnv,
+    );
+    let transaction_path = paths.state_dir.join(TRANSACTION_NAME);
+    let transaction_bytes = serde_json::to_vec_pretty(&transaction).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not encode install transaction: {error}"),
+        )
+    })?;
+    atomic_write(AtomicWrite::new(
+        &transaction_path,
+        &transaction_bytes,
+        0o600,
+    ))
+    .map_err(AppError::from)?;
     let deletion = if action == InstallAction::Initialize {
         let lease_dir =
             ensure_owned_directory(&paths.state_dir.join("leases")).map_err(AppError::from)?;
@@ -311,11 +357,30 @@ fn install_with(
     } else {
         None
     };
-    atomic_write_many(&writes).map_err(AppError::from)?;
+    if let Err(original) = atomic_write_many(&writes) {
+        if let Err(recovery) = recover_install_transaction(&paths) {
+            return Err(AppError::new(
+                ErrorKind::System,
+                format!("{original}; install recovery also failed: {recovery}"),
+            ));
+        }
+        return Err(AppError::from(original));
+    }
     if let Some(deletion) = deletion {
         deletion.finish().map_err(AppError::from)?;
     }
-    eden_core::state::load(&paths.state_file, &paths.state_dir).map_err(AppError::from)?;
+    if let Err(original) = eden_core::state::load(&paths.state_file, &paths.state_dir) {
+        if let Err(recovery) = recover_install_transaction(&paths) {
+            return Err(AppError::new(
+                ErrorKind::System,
+                format!("{original}; install recovery also failed: {recovery}"),
+            ));
+        }
+        return Err(AppError::from(original));
+    }
+    let transaction_hash =
+        eden_core::state::sha256_file(&transaction_path).map_err(AppError::from)?;
+    remove_verified_regular(&transaction_path, &transaction_hash).map_err(AppError::from)?;
     Ok(format!(
         "Installed Pixi {PIXI_VERSION} and direnv {DIRENV_VERSION} at {}",
         paths.data_dir.display()
@@ -352,6 +417,187 @@ fn resolve_paths(request: &InstallRequest) -> AppResult<InstallPaths> {
         state_dir,
         pixi_home,
     })
+}
+
+fn install_transaction(
+    paths: &InstallPaths,
+    existing: &Option<State>,
+    state_bytes: &[u8],
+    runtime_bytes: &[u8],
+    cli: &[u8],
+    pixi: &[u8],
+    direnv: &[u8],
+) -> InstallTransaction {
+    let originals = existing.as_ref().map(|state| {
+        vec![
+            Some(state.binary.sha256.clone()),
+            Some(state.runtime_artifact.sha256.clone()),
+            Some(state.pixi.sha256.clone()),
+            Some(state.direnv.sha256.clone()),
+            Some(
+                eden_core::state::sha256_file(&paths.state_file)
+                    .expect("existing state file is verified"),
+            ),
+        ]
+    });
+    let replacements = [
+        sha256_bytes(cli),
+        sha256_bytes(runtime_bytes),
+        sha256_bytes(pixi),
+        sha256_bytes(direnv),
+        sha256_bytes(state_bytes),
+    ];
+    let paths_to_write = [
+        &paths.binary_path,
+        &paths.runtime_path,
+        &paths.pixi_path,
+        &paths.direnv_path,
+        &paths.state_file,
+    ];
+    let entries = paths_to_write
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| InstallTransactionEntry {
+            path: path.clone(),
+            backup: append_suffix(path, ".bak"),
+            original_sha256: originals.as_ref().and_then(|hashes| hashes[index].clone()),
+            replacement_sha256: replacements[index].clone(),
+        })
+        .collect();
+    InstallTransaction {
+        version: 1,
+        action: if existing.is_some() {
+            "initialize"
+        } else {
+            "fresh"
+        }
+        .to_owned(),
+        state_dir: paths.state_dir.clone(),
+        entries,
+    }
+}
+
+fn recover_install_transaction(paths: &InstallPaths) -> AppResult {
+    let transaction_path = paths.state_dir.join(TRANSACTION_NAME);
+    if !transaction_path.exists() && fs::symlink_metadata(&transaction_path).is_err() {
+        return Ok(());
+    }
+    validate_owned_regular_file(&transaction_path).map_err(AppError::from)?;
+    let serialized = fs::read(&transaction_path).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!(
+                "could not read install transaction {}: {error}",
+                transaction_path.display()
+            ),
+        )
+    })?;
+    let transaction: InstallTransaction = serde_json::from_slice(&serialized).map_err(|error| {
+        AppError::new(
+            ErrorKind::User,
+            format!("invalid install transaction: {error}"),
+        )
+    })?;
+    if transaction.version != 1
+        || transaction.state_dir != paths.state_dir
+        || !matches!(transaction.action.as_str(), "fresh" | "initialize")
+        || transaction.entries.len() != 5
+    {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "install transaction identity is invalid",
+        ));
+    }
+    for entry in &transaction.entries {
+        validate_transaction_entry(entry, paths)?;
+        match &entry.original_sha256 {
+            Some(original) => recover_existing_entry(entry, original)?,
+            None => recover_fresh_entry(entry)?,
+        }
+    }
+    let transaction_hash =
+        eden_core::state::sha256_file(&transaction_path).map_err(AppError::from)?;
+    remove_verified_regular(&transaction_path, &transaction_hash).map_err(AppError::from)?;
+    Ok(())
+}
+
+fn validate_transaction_entry(entry: &InstallTransactionEntry, paths: &InstallPaths) -> AppResult {
+    let roots = [
+        &paths.data_dir,
+        &paths.config_dir,
+        &paths.state_dir,
+        &paths.pixi_home,
+    ];
+    if !roots.iter().any(|root| entry.path.starts_with(root))
+        || !roots.iter().any(|root| entry.backup.starts_with(root))
+        || append_suffix(&entry.path, ".bak") != entry.backup
+    {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "install transaction path is outside managed roots: {}",
+                entry.path.display()
+            ),
+        ));
+    }
+    if entry.replacement_sha256.len() != 64
+        || entry
+            .original_sha256
+            .as_deref()
+            .is_some_and(|hash| hash.len() != 64)
+    {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "install transaction contains malformed hashes",
+        ));
+    }
+    Ok(())
+}
+
+fn recover_existing_entry(entry: &InstallTransactionEntry, original: &str) -> AppResult {
+    if entry.backup.exists() || fs::symlink_metadata(&entry.backup).is_ok() {
+        restore_verified_backup(
+            &entry.path,
+            &entry.backup,
+            original,
+            Some(&entry.replacement_sha256),
+        )
+        .map_err(AppError::from)
+    } else if entry.path.exists() {
+        let actual = eden_core::state::sha256_file(&entry.path).map_err(AppError::from)?;
+        if actual == original {
+            Ok(())
+        } else {
+            Err(AppError::new(
+                ErrorKind::User,
+                format!(
+                    "cannot safely recover replaced artifact without backup: {}",
+                    entry.path.display()
+                ),
+            ))
+        }
+    } else {
+        Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "cannot safely recover missing artifact and backup: {}",
+                entry.path.display()
+            ),
+        ))
+    }
+}
+
+fn recover_fresh_entry(entry: &InstallTransactionEntry) -> AppResult {
+    if !entry.path.exists() && fs::symlink_metadata(&entry.path).is_err() {
+        return Ok(());
+    }
+    remove_verified_regular(&entry.path, &entry.replacement_sha256).map_err(AppError::from)
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    PathBuf::from(value)
 }
 
 fn select_install_action(args: &InstallArgs, paths: &InstallPaths) -> AppResult<InstallAction> {
@@ -1018,5 +1264,54 @@ mod tests {
         );
         assert_eq!(fs::read(paths.binary_path).unwrap(), before);
         lease.release().unwrap();
+    }
+
+    #[test]
+    fn install_transaction_recovers_a_crashed_fresh_commit() {
+        let context = TestContext::new();
+        let request = request(&context);
+        let pixi = pixi_archive(b"fake-pixi", Path::new("pixi"));
+        let downloader = FakeDownloader {
+            responses: HashMap::from([
+                ("test://pixi", pixi.clone()),
+                ("test://direnv", b"fake-direnv".to_vec()),
+            ]),
+        };
+        install_with(
+            &request,
+            &downloader,
+            fake_spec(&pixi, b"fake-direnv"),
+            b"pixi-eden-cli",
+            InstallAction::Fresh,
+        )
+        .unwrap();
+        let paths = resolve_paths(&request).unwrap();
+        let cli = fs::read(&paths.binary_path).unwrap();
+        let runtime = fs::read(&paths.runtime_path).unwrap();
+        let pixi = fs::read(&paths.pixi_path).unwrap();
+        let direnv = fs::read(&paths.direnv_path).unwrap();
+        let state_bytes = fs::read(&paths.state_file).unwrap();
+        let transaction =
+            install_transaction(&paths, &None, &state_bytes, &runtime, &cli, &pixi, &direnv);
+        let serialized = serde_json::to_vec(&transaction).unwrap();
+        atomic_write(AtomicWrite::new(
+            &paths.state_dir.join(TRANSACTION_NAME),
+            &serialized,
+            0o600,
+        ))
+        .unwrap();
+
+        recover_install_transaction(&paths).unwrap();
+
+        for path in [
+            paths.binary_path,
+            paths.runtime_path,
+            paths.pixi_path,
+            paths.direnv_path,
+            paths.state_file,
+        ] {
+            assert!(!path.exists());
+        }
+        assert!(!paths.state_dir.join(TRANSACTION_NAME).exists());
     }
 }

@@ -132,6 +132,76 @@ pub fn remove_verified_regular(path: &Path, expected_sha256: &str) -> Result<(),
     sync_directory(&handle, parent)
 }
 
+pub fn restore_verified_backup(
+    path: &Path,
+    backup: &Path,
+    original_sha256: &str,
+    replacement_sha256: Option<&str>,
+) -> Result<(), SafeFsError> {
+    let (parent, name) = split_path(path)?;
+    let (backup_parent, backup_name) = split_path(backup)?;
+    if parent != backup_parent {
+        return Err(SafeFsError::Conflict {
+            path: path.to_path_buf(),
+            reason: "backup must be a sibling of its destination",
+        });
+    }
+    let handle = DirectoryHandle::open(parent)?;
+    let backup_stat =
+        stat_optional(&handle, backup_name, backup)?.ok_or_else(|| SafeFsError::Io {
+            action: "inspect verified backup",
+            path: backup.to_path_buf(),
+            source: io::Error::from(io::ErrorKind::NotFound),
+        })?;
+    if stat_optional(&handle, name, path)?.is_some() {
+        let actual = sha256_regular_at(&handle, name, path)?;
+        if actual == original_sha256 {
+            let backup_hash = sha256_regular_at(&handle, backup_name, backup)?;
+            if backup_hash != original_sha256 {
+                return Err(SafeFsError::ReplacementDetected {
+                    path: backup.to_path_buf(),
+                });
+            }
+            unlinkat(&handle.descriptor, backup_name, AtFlags::empty())
+                .map_err(|source| io_error("remove duplicate backup", backup, source))?;
+            return sync_directory(&handle, parent);
+        }
+        if replacement_sha256.is_some_and(|expected| expected == actual) {
+            unlinkat(&handle.descriptor, name, AtFlags::empty())
+                .map_err(|source| io_error("remove replacement before restore", path, source))?;
+        } else {
+            return Err(SafeFsError::ReplacementDetected {
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    let restored_backup_hash = sha256_regular_at(&handle, backup_name, backup)?;
+    if restored_backup_hash != original_sha256 {
+        return Err(SafeFsError::ReplacementDetected {
+            path: backup.to_path_buf(),
+        });
+    }
+    let backup_current = stat_optional(&handle, backup_name, backup)?.ok_or_else(|| {
+        SafeFsError::ReplacementDetected {
+            path: backup.to_path_buf(),
+        }
+    })?;
+    if !same_inode(&backup_stat, &backup_current) {
+        return Err(SafeFsError::ReplacementDetected {
+            path: backup.to_path_buf(),
+        });
+    }
+    renameat_with(
+        &handle.descriptor,
+        backup_name,
+        &handle.descriptor,
+        name,
+        RenameFlags::NOREPLACE,
+    )
+    .map_err(|source| io_error("restore verified backup", path, source))?;
+    sync_directory(&handle, parent)
+}
+
 struct StagedWrite {
     parent: PathBuf,
     destination_name: PathBuf,
@@ -492,6 +562,31 @@ fn validate_mode(mode: u32, path: &Path) -> Result<(), SafeFsError> {
         });
     }
     Ok(())
+}
+
+fn sha256_regular_at(
+    handle: &DirectoryHandle,
+    name: &Path,
+    display_path: &Path,
+) -> Result<String, SafeFsError> {
+    use sha2::Digest;
+    use std::io::Read;
+
+    let mut file = handle.open_regular_file(name)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(|source| SafeFsError::Io {
+            action: "hash sibling file",
+            path: display_path.to_path_buf(),
+            source,
+        })?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn io_error(action: &'static str, path: &Path, source: rustix::io::Errno) -> SafeFsError {

@@ -11,6 +11,9 @@ path = "src/lib.rs"
 
 [dependencies]
 rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 eden-test-support.workspace = true

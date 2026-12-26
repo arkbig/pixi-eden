@@ -3,6 +3,7 @@ use std::process::ExitStatus;
 
 pub mod atomic;
 pub mod safe_fs;
+pub mod state;
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILURE: i32 = 1;

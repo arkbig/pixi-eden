@@ -6,6 +6,7 @@ use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fstat, fsync, openat, renameat_with,
     statat, unlinkat,
 };
+use sha2::Digest;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -81,6 +82,54 @@ pub fn quarantine(path: &Path, quarantine_path: &Path) -> Result<(), SafeFsError
         sync_directory(&destination_handle, destination_parent)?;
     }
     Ok(())
+}
+
+pub fn remove_verified_regular(path: &Path, expected_sha256: &str) -> Result<(), SafeFsError> {
+    use std::io::Read;
+
+    let (parent, name) = split_path(path)?;
+    let handle = DirectoryHandle::open(parent)?;
+    let before = stat_optional(&handle, name, path)?.ok_or_else(|| SafeFsError::Io {
+        action: "inspect verified removal source",
+        path: path.to_path_buf(),
+        source: io::Error::from(io::ErrorKind::NotFound),
+    })?;
+    if !FileType::from_raw_mode(before.st_mode).is_file() {
+        return Err(SafeFsError::UnsafeType {
+            path: path.to_path_buf(),
+            expected: "an owned regular file",
+        });
+    }
+    let mut file = handle.open_regular_file(name)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(|source| SafeFsError::Io {
+            action: "hash verified removal source",
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if count == 0 {
+            break;
+        }
+        sha2::Digest::update(&mut hasher, &buffer[..count]);
+    }
+    let actual = format!("{:x}", sha2::Digest::finalize(hasher));
+    if actual != expected_sha256 {
+        return Err(SafeFsError::ReplacementDetected {
+            path: path.to_path_buf(),
+        });
+    }
+    let opened =
+        fstat(&file).map_err(|source| io_error("inspect opened removal source", path, source))?;
+    if !same_inode(&before, &opened) {
+        return Err(SafeFsError::ReplacementDetected {
+            path: path.to_path_buf(),
+        });
+    }
+    unlinkat(&handle.descriptor, name, AtFlags::empty())
+        .map_err(|source| io_error("remove verified file", path, source))?;
+    sync_directory(&handle, parent)
 }
 
 struct StagedWrite {

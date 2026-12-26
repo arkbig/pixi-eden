@@ -375,7 +375,7 @@ fn invalid_path(path: &Path, reason: &'static str) -> SafeFsError {
     }
 }
 
-pub(crate) fn validate_single_component(path: &Path) -> Result<(), SafeFsError> {
+pub fn validate_single_component(path: &Path) -> Result<(), SafeFsError> {
     let mut components = path.components();
     let Some(Component::Normal(_)) = components.next() else {
         return Err(invalid_path(path, "expected one normal path component"));
@@ -386,7 +386,7 @@ pub(crate) fn validate_single_component(path: &Path) -> Result<(), SafeFsError> 
     Ok(())
 }
 
-pub(crate) fn stat_without_symlinks(path: &Path) -> Result<Stat, SafeFsError> {
+pub fn stat_without_symlinks(path: &Path) -> Result<Stat, SafeFsError> {
     statat(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW).map_err(|source| SafeFsError::Io {
         action: "inspect without following symlinks",
         path: path.to_path_buf(),
@@ -406,7 +406,7 @@ fn validate_owner(path: &Path, stat: &Stat) -> Result<(), SafeFsError> {
     Ok(())
 }
 
-pub(crate) fn same_inode(left: &Stat, right: &Stat) -> bool {
+pub fn same_inode(left: &Stat, right: &Stat) -> bool {
     left.st_dev == right.st_dev && left.st_ino == right.st_ino
 }
 

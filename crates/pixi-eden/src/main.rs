@@ -10,6 +10,7 @@ mod install;
 #[cfg(test)]
 mod paths;
 mod runtime;
+mod uninstall;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -28,7 +29,7 @@ enum Command {
     /// Install or repair the dedicated runtime.
     Install(InstallArgs),
     /// Remove verified PixiEden-managed resources.
-    Uninstall,
+    Uninstall(UninstallArgs),
     /// Start an interactive Bash shell in the dedicated runtime.
     Shell,
     /// Run one command in the dedicated runtime.
@@ -74,6 +75,16 @@ struct InstallArgs {
     /// Explicit confirmation required to initialize an existing installation.
     #[arg(long)]
     confirm_initialize: bool,
+}
+
+#[derive(Debug, Args)]
+struct UninstallArgs {
+    /// Skip the destructive confirmation prompt.
+    #[arg(long)]
+    yes: bool,
+    /// Explicitly recover one stale lease before uninstalling.
+    #[arg(long, value_name = "LEASE_ID")]
+    force_stale_lease: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -173,7 +184,10 @@ fn run() -> AppResult {
             println!("{}", install::install(&args)?);
             Ok(())
         }
-        Some(Command::Uninstall) => Err(AppError::not_implemented("uninstall")),
+        Some(Command::Uninstall(args)) => {
+            println!("{}", uninstall::uninstall(&args)?);
+            Ok(())
+        }
         Some(Command::Run(args)) => runtime::run(&args.command),
         Some(Command::Hook(args)) => {
             print!("{}", runtime::hook(args.shell)?);

@@ -7,7 +7,7 @@ use eden_core::{AppError, AppResult, ErrorKind};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 const INIT_STATE_VERSION: u32 = 1;
@@ -269,12 +269,34 @@ fn confirm_missing_local_home(local_home: &Path) -> AppResult {
             ),
         ));
     }
-    eprint!(
-        "[home-out] local home does not exist. Create {}? [y/N] ",
-        local_home.display()
-    );
+    create_missing_local_home_after_confirmation(local_home, io::stdin().lock(), io::stderr())
+}
+
+fn create_missing_local_home_after_confirmation(
+    local_home: &Path,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> AppResult {
+    writeln!(output, "[home-out] local home does not exist.").map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not write confirmation prompt: {error}"),
+        )
+    })?;
+    write!(output, "Create {}? [y/N] ", local_home.display()).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not write confirmation prompt: {error}"),
+        )
+    })?;
+    output.flush().map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not flush confirmation prompt: {error}"),
+        )
+    })?;
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer).map_err(|error| {
+    input.read_line(&mut answer).map_err(|error| {
         AppError::new(
             ErrorKind::User,
             format!("could not read confirmation: {error}"),
@@ -410,5 +432,18 @@ mod tests {
         let xdg_data_home = context.root().join("xdg-data-init");
 
         assert!(init(context.home(), &xdg_data_home, context.home()).is_err());
+    }
+
+    #[test]
+    fn interactive_confirmation_creates_only_after_approval() {
+        let context = TestContext::new();
+        let local_home = context.root().join("interactive-local-home");
+        let mut prompt = Vec::new();
+
+        create_missing_local_home_after_confirmation(&local_home, b"yes\n".as_slice(), &mut prompt)
+            .unwrap();
+
+        assert!(local_home.is_dir());
+        assert!(String::from_utf8(prompt).unwrap().contains("Create"));
     }
 }

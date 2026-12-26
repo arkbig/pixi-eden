@@ -6,6 +6,9 @@ use std::process::ExitCode;
 
 const PROGRAM: &str = "pixi-eden";
 
+#[cfg(test)]
+mod paths;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "pixi-eden",

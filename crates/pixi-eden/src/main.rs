@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 const PROGRAM: &str = "pixi-eden";
 
+mod install;
 #[cfg(test)]
 mod paths;
 
@@ -68,7 +69,7 @@ struct InstallArgs {
     yes: bool,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum HomeMode {
     Local,
     Nfs,
@@ -155,7 +156,10 @@ fn run() -> AppResult {
 
     match cli.command {
         None | Some(Command::Shell) => Err(AppError::not_implemented("shell")),
-        Some(Command::Install(_)) => Err(AppError::not_implemented("install")),
+        Some(Command::Install(args)) => {
+            println!("{}", install::install(&args)?);
+            Ok(())
+        }
         Some(Command::Uninstall) => Err(AppError::not_implemented("uninstall")),
         Some(Command::Run(_)) => Err(AppError::not_implemented("run")),
         Some(Command::Hook(_)) => Err(AppError::not_implemented("hook")),

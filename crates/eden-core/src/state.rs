@@ -49,6 +49,8 @@ pub struct State {
     pub pixi_home: PathBuf,
     pub binary: Artifact,
     pub runtime_artifact: Artifact,
+    pub pixi: Artifact,
+    pub direnv: Artifact,
     pub generation: u64,
     pub release: Option<ReleaseMetadata>,
     pub managed_roots: Vec<PathBuf>,
@@ -168,10 +170,15 @@ impl State {
         for root in &self.managed_roots {
             validate_owned_directory(root)?;
         }
-        validate_managed_path(&self.binary.path, &self.managed_roots)?;
-        validate_managed_path(&self.runtime_artifact.path, &self.managed_roots)?;
-        validate_artifact(&self.binary)?;
-        validate_artifact(&self.runtime_artifact)?;
+        for artifact in [
+            &self.binary,
+            &self.runtime_artifact,
+            &self.pixi,
+            &self.direnv,
+        ] {
+            validate_managed_path(&artifact.path, &self.managed_roots)?;
+            validate_artifact(artifact)?;
+        }
         Ok(())
     }
 }
@@ -351,8 +358,13 @@ mod tests {
         }
         let binary_path = data_dir.join("pixi-eden");
         let runtime_path = config_dir.join("runtime-hook.bash");
+        let pixi_path = pixi_home.join("bin/pixi");
+        let direnv_path = pixi_home.join("bin/direnv");
+        std::fs::create_dir_all(pixi_home.join("bin")).unwrap();
         std::fs::write(&binary_path, b"binary-v1").unwrap();
         std::fs::write(&runtime_path, b"runtime-v1").unwrap();
+        std::fs::write(&pixi_path, b"pixi-v1").unwrap();
+        std::fs::write(&direnv_path, b"direnv-v1").unwrap();
         State {
             state_version: STATE_VERSION,
             machine_id: "test-machine".to_owned(),
@@ -371,6 +383,16 @@ mod tests {
             runtime_artifact: Artifact {
                 path: runtime_path.clone(),
                 sha256: sha256_file(&runtime_path).unwrap(),
+                owner_uid: current_uid(),
+            },
+            pixi: Artifact {
+                path: pixi_path.clone(),
+                sha256: sha256_file(&pixi_path).unwrap(),
+                owner_uid: current_uid(),
+            },
+            direnv: Artifact {
+                path: direnv_path.clone(),
+                sha256: sha256_file(&direnv_path).unwrap(),
                 owner_uid: current_uid(),
             },
             generation: 1,

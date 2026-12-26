@@ -16,6 +16,8 @@ PRD (purpose and background)
 | US/AC | [user-stories.ja.md](user-stories.ja.md) | User value and acceptance conditions |
 | ADR | [adr.ja.md](adr.ja.md) | Decision reasons, alternatives, and trade-offs |
 
+The active Rust migration is documented in [rust-migration.md](rust-migration.md).
+
 ## Source of truth
 
 State format, runtime hooks, function contracts, and detailed failure paths are defined by the corresponding `bin/`, `lib/`, and `tests/` implementations. The product documents trace requirements to verification but do not duplicate implementation details.

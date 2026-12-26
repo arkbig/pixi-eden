@@ -79,6 +79,11 @@ fn generate_direnv_from(current: &Path) -> AppResult<String> {
             ));
         }
     };
+    if let Ok(existing) = fs::read(&envrc_path) {
+        if existing == contents.as_bytes() {
+            return Ok(format!("Generated {} (unchanged)", envrc_path.display()));
+        }
+    }
     atomic_write(AtomicWrite::new(&envrc_path, contents.as_bytes(), 0o600))
         .map_err(AppError::from)?;
     if !project.lock.exists() {
@@ -585,6 +590,9 @@ mod tests {
 
         assert_eq!(second.matches(BLOCK_BEGIN).count(), 1);
         assert_eq!(second, format!("user-prefix\n{first}user-suffix\n"));
+        assert!(!root.join(".envrc.bak").exists());
+        generate_direnv_from(&root).unwrap();
+        assert!(!root.join(".envrc.bak").exists());
         assert!(
             Command::new("bash")
                 .args(["-n", envrc.to_str().unwrap()])

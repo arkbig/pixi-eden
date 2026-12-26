@@ -243,7 +243,7 @@ pub(crate) fn ensure_no_global_exposures(state: &State) -> AppResult {
     }) {
         return Err(AppError::new(
             ErrorKind::User,
-            "remove PixiEden exposures with `pixi-eden unexpose` before initialize or uninstall",
+            "remove PixiEden exposures with `pixi-eden unexpose`, then remove their Pixi Global exposed names with `pixi global expose remove NAME`, before initialize or uninstall",
         ));
     }
     Ok(())
@@ -440,7 +440,7 @@ fn install_with(
     ))
 }
 
-fn acquire_installer_lock(path: &Path) -> AppResult<ShortLock> {
+pub(crate) fn acquire_installer_lock(path: &Path) -> AppResult<ShortLock> {
     match ShortLock::acquire(path, LockKind::State, "installer") {
         Ok(lock) => Ok(lock),
         Err(LockError::Unavailable {

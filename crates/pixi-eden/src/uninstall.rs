@@ -39,13 +39,31 @@ struct UninstallManifest {
 }
 
 pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
+    let state_dir = state_dir_from_environment()?;
+    ensure_owned_directory(&state_dir).map_err(AppError::from)?;
+    let lock = crate::install::acquire_installer_lock(&state_dir.join(".install.lock"))?;
+    let result = uninstall_locked(args, &state_dir);
+    match (result, lock.release()) {
+        (Ok(result), Ok(())) => Ok(result),
+        (Err(original), Ok(())) => Err(original),
+        (Ok(_), Err(release)) => Err(AppError::new(
+            ErrorKind::System,
+            format!("uninstall completed but maintenance lock release failed: {release}"),
+        )),
+        (Err(original), Err(release)) => Err(AppError::new(
+            original.kind(),
+            format!("{original}; maintenance lock release also failed: {release}"),
+        )),
+    }
+}
+
+fn uninstall_locked(args: &UninstallArgs, state_dir: &Path) -> AppResult<String> {
     if env::var_os("PIXI_EDEN_ACTIVE_RUNTIME").is_some() {
         return Err(AppError::new(
             ErrorKind::User,
             "cannot uninstall from an active PixiEden runtime",
         ));
     }
-    let state_dir = state_dir_from_environment()?;
     let manifest_path = state_dir.join(MANIFEST_NAME);
     let finalized_path = state_dir.join(FINALIZED_NAME);
     let finalized = finalized_path.exists();
@@ -54,7 +72,7 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     } else if manifest_path.exists() {
         load_manifest(&manifest_path)?
     } else {
-        let state = eden_core::state::load(&state_dir.join("state.json"), &state_dir)
+        let state = eden_core::state::load(&state_dir.join("state.json"), state_dir)
             .map_err(AppError::from)?;
         manifest_from_state(&state)?
     };
@@ -70,7 +88,7 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     recover_requested_lease(args.force_stale_lease.as_deref(), args.yes, &registry)?;
     let deletion = registry.begin_deletion().map_err(AppError::from)?;
     if state_dir.join("state.json").exists() {
-        let state = eden_core::state::load(&state_dir.join("state.json"), &state_dir)
+        let state = eden_core::state::load(&state_dir.join("state.json"), state_dir)
             .map_err(AppError::from)?;
         crate::install::ensure_no_global_exposures(&state)?;
     }
@@ -87,7 +105,7 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     }
 
     if !finalized {
-        purge_manifest(&manifest, &state_dir)?;
+        purge_manifest(&manifest, state_dir)?;
         let serialized = serde_json::to_vec_pretty(&manifest).map_err(|error| {
             AppError::new(
                 ErrorKind::System,
@@ -98,7 +116,7 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
             .map_err(AppError::from)?;
     }
     deletion.finish().map_err(AppError::from)?;
-    remove_completion_markers(&manifest, &state_dir)?;
+    remove_completion_markers(&manifest, state_dir)?;
     if manifest_path.exists() {
         let manifest_hash = sha256_file(&manifest_path).map_err(AppError::from)?;
         remove_verified_regular(&manifest_path, &manifest_hash).map_err(AppError::from)?;

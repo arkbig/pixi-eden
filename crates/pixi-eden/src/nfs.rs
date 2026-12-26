@@ -26,27 +26,29 @@ pub struct SharedRelease {
     pub release_dir: PathBuf,
 }
 
-pub fn publish(shared_root: &Path, version: &str, cli: &[u8]) -> AppResult<SharedRelease> {
-    if let Ok(current) = read_current(shared_root) {
-        if current.current_version == version {
-            let current_binary = current.release_dir.join("pixi-eden");
-            if fs::read(&current_binary).map_err(|error| {
-                AppError::new(
-                    ErrorKind::System,
-                    format!("could not read {}: {error}", current_binary.display()),
-                )
-            })? != cli
-            {
-                return Err(AppError::new(
-                    ErrorKind::User,
-                    format!(
-                        "shared release version {version} already exists with a different manifest"
-                    ),
-                ));
-            }
-            return Ok(current);
-        }
+#[cfg(test)]
+fn publish(shared_root: &Path, version: &str, cli: &[u8]) -> AppResult<SharedRelease> {
+    let operation_lock = acquire_operation_lock(shared_root)?;
+    let result = publish_under_operation_lock(shared_root, version, cli);
+    match (result, operation_lock.release()) {
+        (Ok(result), Ok(())) => Ok(result),
+        (Err(original), Ok(())) => Err(original),
+        (Ok(_), Err(release)) => Err(AppError::new(
+            ErrorKind::System,
+            format!("release operation completed but operation lock release failed: {release}"),
+        )),
+        (Err(original), Err(release)) => Err(AppError::new(
+            original.kind(),
+            format!("{original}; NFS operation lock release also failed: {release}"),
+        )),
     }
+}
+
+pub fn publish_under_operation_lock(
+    shared_root: &Path,
+    version: &str,
+    cli: &[u8],
+) -> AppResult<SharedRelease> {
     ensure_owned_directory(shared_root).map_err(AppError::from)?;
     let release_store = shared_root.join("releases");
     let lock_path = shared_root.join(".publish.lock");
@@ -73,6 +75,26 @@ fn publish_locked(
     version: &str,
     cli: &[u8],
 ) -> AppResult<SharedRelease> {
+    if let Ok(current) = read_current(shared_root) {
+        if current.current_version == version {
+            let current_binary = current.release_dir.join("pixi-eden");
+            if fs::read(&current_binary).map_err(|error| {
+                AppError::new(
+                    ErrorKind::System,
+                    format!("could not read {}: {error}", current_binary.display()),
+                )
+            })? != cli
+            {
+                return Err(AppError::new(
+                    ErrorKind::User,
+                    format!(
+                        "shared release version {version} already exists with a different manifest"
+                    ),
+                ));
+            }
+            return Ok(current);
+        }
+    }
     let binary_hash = sha256_bytes(cli);
     let release_dir = release_store.join(format!("{version}-{binary_hash}"));
     let manifest = ReleaseManifest {
@@ -174,20 +196,35 @@ pub fn read_current(shared_root: &Path) -> AppResult<SharedRelease> {
 }
 
 pub fn prune(shared_root: &Path, keep: usize) -> AppResult<Vec<PathBuf>> {
-    let release_store = shared_root.join("releases");
-    let current = read_current(shared_root)?;
-    let publish_lock = acquire_publish_lock(&shared_root.join(".publish.lock"))?;
-    let result = prune_locked(shared_root, &release_store, &current, keep);
-    match (result, publish_lock.release()) {
+    let operation_lock = acquire_operation_lock(shared_root)?;
+    let result = (|| {
+        let release_store = shared_root.join("releases");
+        let current = read_current(shared_root)?;
+        let publish_lock = acquire_publish_lock(&shared_root.join(".publish.lock"))?;
+        let result = prune_locked(shared_root, &release_store, &current, keep);
+        match (result, publish_lock.release()) {
+            (Ok(result), Ok(())) => Ok(result),
+            (Err(original), Ok(())) => Err(original),
+            (Ok(_), Err(release)) => Err(AppError::new(
+                ErrorKind::System,
+                format!("prune completed but publish lock release failed: {release}"),
+            )),
+            (Err(original), Err(release)) => Err(AppError::new(
+                original.kind(),
+                format!("{original}; publish lock release also failed: {release}"),
+            )),
+        }
+    })();
+    match (result, operation_lock.release()) {
         (Ok(result), Ok(())) => Ok(result),
         (Err(original), Ok(())) => Err(original),
         (Ok(_), Err(release)) => Err(AppError::new(
             ErrorKind::System,
-            format!("prune completed but publish lock release failed: {release}"),
+            format!("prune operation completed but operation lock release failed: {release}"),
         )),
         (Err(original), Err(release)) => Err(AppError::new(
             original.kind(),
-            format!("{original}; publish lock release also failed: {release}"),
+            format!("{original}; NFS operation lock release also failed: {release}"),
         )),
     }
 }
@@ -488,8 +525,18 @@ fn acquire_publish_lock(path: &Path) -> AppResult<ShortLock> {
     acquire_shared_lock(path, LockKind::Publish)
 }
 
-pub fn acquire_uninstall_lock(path: &Path) -> AppResult<ShortLock> {
-    acquire_shared_lock(path, LockKind::Delete)
+pub fn acquire_operation_lock(shared_root: &Path) -> AppResult<ShortLock> {
+    let parent = shared_root.parent().ok_or_else(|| {
+        AppError::new(
+            ErrorKind::User,
+            "shared NFS root must have a containing directory",
+        )
+    })?;
+    ensure_owned_directory(parent).map_err(AppError::from)?;
+    acquire_shared_lock(
+        &parent.join(".pixi-eden-nfs-operation.lock"),
+        LockKind::Operation,
+    )
 }
 
 fn acquire_shared_lock(path: &Path, kind: LockKind) -> AppResult<ShortLock> {
@@ -540,6 +587,20 @@ mod tests {
         publish(&shared, "0.10.0", b"binary-v1").unwrap();
 
         assert!(publish(&shared, "0.10.0", b"binary-v2").is_err());
+    }
+
+    #[test]
+    fn locked_publish_rechecks_same_version_identity() {
+        let context = TestContext::new();
+        let shared = context.root().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let first = publish(&shared, "0.10.0", b"binary-v1").unwrap();
+
+        let error =
+            publish_locked(&shared, &shared.join("releases"), "0.10.0", b"binary-v2").unwrap_err();
+
+        assert!(error.to_string().contains("different manifest"));
+        assert_eq!(read_current(&shared).unwrap(), first);
     }
 
     #[test]

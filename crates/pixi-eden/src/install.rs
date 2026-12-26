@@ -295,6 +295,41 @@ fn install_with(
     cli: &[u8],
     action: InstallAction,
 ) -> AppResult<String> {
+    let operation_lock = if request.home_mode == StateHomeMode::Nfs {
+        let paths = resolve_paths(request)?;
+        Some(crate::nfs::acquire_operation_lock(
+            paths
+                .shared_release_root
+                .as_deref()
+                .expect("NFS paths contain a shared release root"),
+        )?)
+    } else {
+        None
+    };
+    let result = install_with_locked(request, downloader, spec, cli, action);
+    match (
+        result,
+        operation_lock.map(|lock| lock.release()).transpose(),
+    ) {
+        (result, Ok(_)) => result,
+        (Ok(_), Err(release)) => Err(AppError::new(
+            ErrorKind::System,
+            format!("install completed but NFS operation lock release failed: {release}"),
+        )),
+        (Err(original), Err(release)) => Err(AppError::new(
+            original.kind(),
+            format!("{original}; NFS operation lock release also failed: {release}"),
+        )),
+    }
+}
+
+fn install_with_locked(
+    request: &InstallRequest,
+    downloader: &impl Downloader,
+    spec: DependencySpec,
+    cli: &[u8],
+    action: InstallAction,
+) -> AppResult<String> {
     let paths = resolve_paths(request)?;
     recover_install_transaction(&paths)?;
     let existing = if paths.state_file.exists() || fs::symlink_metadata(&paths.state_file).is_ok() {
@@ -361,7 +396,7 @@ fn install_with(
     let direnv = downloader.fetch(spec.direnv_url)?;
     verify_sha256("direnv binary", &direnv, &spec.direnv_sha256)?;
     let shared_release = if request.home_mode == StateHomeMode::Nfs {
-        Some(nfs::publish(
+        Some(nfs::publish_under_operation_lock(
             paths
                 .shared_release_root
                 .as_deref()
@@ -999,7 +1034,7 @@ fn validate_reinstall_identity(
             ),
         ));
     }
-    if state.home_mode != StateHomeMode::Local {
+    if state.home_mode != request.home_mode {
         return Err(AppError::new(
             ErrorKind::User,
             "cannot change home mode during reinstall",
@@ -1277,6 +1312,46 @@ mod tests {
         assert!(paths.data_dir.starts_with(&local_home));
         assert!(paths.config_dir.starts_with(&local_home));
         assert!(!paths.data_dir.starts_with(context.home()));
+    }
+
+    #[test]
+    fn nfs_merge_accepts_unchanged_install_identity() {
+        let context = TestContext::new();
+        let local_home = context.root().join("local-home");
+        std::fs::create_dir(&local_home).unwrap();
+        let mut request = request(&context);
+        request.home_mode = StateHomeMode::Nfs;
+        request.local_home = local_home.clone();
+        request.data_home = local_home.join(".local/share");
+        request.config_home = local_home.join(".local/config");
+        request.state_home = context.home().join(".local/state");
+        let archive = pixi_archive(b"fake-pixi", Path::new("pixi"));
+        let downloader = FakeDownloader {
+            responses: HashMap::from([
+                ("test://pixi", archive.clone()),
+                ("test://direnv", b"fake-direnv".to_vec()),
+            ]),
+        };
+        let spec = fake_spec(&archive, b"fake-direnv");
+
+        install_with(
+            &request,
+            &downloader,
+            spec.clone(),
+            b"pixi-eden-cli",
+            InstallAction::Fresh,
+        )
+        .unwrap();
+        let merged = install_with(
+            &request,
+            &downloader,
+            spec,
+            b"pixi-eden-cli",
+            InstallAction::Merge,
+        )
+        .unwrap();
+
+        assert!(merged.contains("merge kept all managed artifacts"));
     }
 
     #[test]

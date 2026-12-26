@@ -42,6 +42,11 @@ struct UninstallManifest {
     last_nfs_host: bool,
 }
 
+struct UninstallResult {
+    message: String,
+    shared_cleanup_root: Option<PathBuf>,
+}
+
 pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     let (state_file, state_dir, exists) = crate::runtime::state_location_from_environment()?;
     if !exists {
@@ -55,7 +60,7 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     let lock = crate::install::acquire_installer_lock(&state_dir.join(".install.lock"))?;
     let shared_lock = if state.home_mode == eden_core::state::HomeMode::Nfs {
         let root = state.account_home.join(".local/state/pixi-eden-nfs");
-        match crate::nfs::acquire_uninstall_lock(&root.join(".uninstall.lock")) {
+        match crate::nfs::acquire_operation_lock(&root) {
             Ok(shared) => Some(shared),
             Err(error) => {
                 lock.release().map_err(AppError::from)?;
@@ -65,12 +70,16 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     } else {
         None
     };
-    let result = uninstall_locked(args, &state_dir);
+    let result = uninstall_locked(args, &state_dir).and_then(|result| {
+        if let Some(shared_root) = result.shared_cleanup_root {
+            crate::nfs::remove_last_shared(&shared_root)?;
+        }
+        Ok(result.message)
+    });
     let local_release = lock.release();
     let shared_release = shared_lock.map(|lock| lock.release()).transpose();
     match (result, local_release, shared_release) {
-        (Ok(result), Ok(()), Ok(None)) => Ok(result),
-        (Ok(result), Ok(()), Ok(Some(()))) => Ok(result),
+        (Ok(result), Ok(()), Ok(None | Some(()))) => Ok(result),
         (Err(original), Ok(()), Ok(None)) => Err(original),
         (Err(original), Ok(()), Ok(Some(()))) => Err(original),
         (Ok(_), local, shared) => Err(AppError::new(
@@ -86,7 +95,7 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     }
 }
 
-fn uninstall_locked(args: &UninstallArgs, state_dir: &Path) -> AppResult<String> {
+fn uninstall_locked(args: &UninstallArgs, state_dir: &Path) -> AppResult<UninstallResult> {
     if env::var_os("PIXI_EDEN_ACTIVE_RUNTIME").is_some() {
         return Err(AppError::new(
             ErrorKind::User,
@@ -161,15 +170,16 @@ fn uninstall_locked(args: &UninstallArgs, state_dir: &Path) -> AppResult<String>
     let finalized_hash = sha256_file(&finalized_path).map_err(AppError::from)?;
     remove_verified_regular(&finalized_path, &finalized_hash).map_err(AppError::from)?;
     remove_empty_managed_directories(&manifest);
-    if manifest.last_nfs_host {
-        if let Some(shared_root) = &manifest.shared_release_root {
-            crate::nfs::remove_last_shared(shared_root)?;
-        }
-    }
-    Ok(format!(
-        "Uninstalled verified PixiEden resources for generation {}",
-        manifest.generation
-    ))
+    Ok(UninstallResult {
+        message: format!(
+            "Uninstalled verified PixiEden resources for generation {}",
+            manifest.generation
+        ),
+        shared_cleanup_root: manifest
+            .last_nfs_host
+            .then_some(manifest.shared_release_root)
+            .flatten(),
+    })
 }
 
 fn manifest_from_state(state: &State) -> AppResult<UninstallManifest> {
@@ -683,5 +693,46 @@ mod tests {
         std::fs::remove_file(&manifest.entries[0].original).unwrap();
 
         assert!(purge_manifest(&manifest, &manifest.state_dir).is_err());
+    }
+
+    #[test]
+    fn last_host_cleanup_is_deferred_until_shared_lock_release() {
+        let context = TestContext::new();
+        let shared_root = context.root().join("shared");
+        let state_dir = shared_root.join("machines/test-machine");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let state_file = state_dir.join("state.json");
+        let mut manifest = manifest(&context);
+        manifest.state_file = state_file.clone();
+        manifest.state_dir = state_dir.clone();
+        manifest.managed_roots = vec![state_dir.clone()];
+        manifest.entries = vec![UninstallEntry {
+            original: state_file.clone(),
+            quarantine: quarantine_path(&state_file, manifest.generation),
+            sha256: "0".repeat(64),
+        }];
+        manifest.shared_release_root = Some(shared_root.clone());
+        manifest.last_nfs_host = true;
+        std::fs::write(
+            state_dir.join(FINALIZED_NAME),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let lock = crate::nfs::acquire_operation_lock(&shared_root).unwrap();
+
+        let result = uninstall_locked(
+            &UninstallArgs {
+                yes: true,
+                force_stale_lease: None,
+            },
+            &state_dir,
+        )
+        .unwrap();
+
+        assert_eq!(result.shared_cleanup_root, Some(shared_root.clone()));
+        assert!(shared_root.exists());
+        crate::nfs::remove_last_shared(&shared_root).unwrap();
+        lock.release().unwrap();
+        assert!(!shared_root.exists());
     }
 }

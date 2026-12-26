@@ -23,6 +23,7 @@ pub enum LockKind {
     State,
     Apply,
     Publish,
+    Operation,
     Delete,
 }
 
@@ -280,8 +281,13 @@ pub fn lock_status(path: &Path) -> Result<LockStatus, LockError> {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        if record.kind == LockKind::Publish
-            && now.saturating_sub(record.acquired_unix_ms) >= 300_000
+        let stale_after_ms = match record.kind {
+            LockKind::Publish => Some(300_000),
+            LockKind::Operation => Some(3_600_000),
+            _ => None,
+        };
+        if stale_after_ms
+            .is_some_and(|timeout| now.saturating_sub(record.acquired_unix_ms) >= timeout)
         {
             return Ok(LockStatus::Stale);
         }
@@ -502,6 +508,38 @@ mod tests {
         };
         std::fs::write(path.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
 
+        assert_eq!(lock_status(&path).unwrap(), LockStatus::Stale);
+    }
+
+    #[test]
+    fn operation_lock_from_other_boot_is_only_recoverable_after_bounded_timeout() {
+        let context = TestContext::new();
+        let path = context.root().join("operation.lock");
+        fs::create_dir(&path).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let record = LockRecord {
+            token: "old-operation".to_owned(),
+            kind: LockKind::Operation,
+            machine_id: "peer-machine".to_owned(),
+            pid: 999_999_999,
+            boot_id: "another-boot".to_owned(),
+            process_start_ticks: 1,
+            owner_uid: current_uid(),
+            acquired_unix_ms: now.saturating_sub(60_000),
+        };
+        std::fs::write(path.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(lock_status(&path).unwrap(), LockStatus::Unknown);
+
+        let mut expired = record;
+        expired.acquired_unix_ms = 1;
+        std::fs::write(
+            path.join(RECORD_FILE),
+            serde_json::to_vec(&expired).unwrap(),
+        )
+        .unwrap();
         assert_eq!(lock_status(&path).unwrap(), LockStatus::Stale);
     }
 

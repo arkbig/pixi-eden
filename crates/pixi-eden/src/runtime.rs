@@ -248,6 +248,9 @@ pub fn state_from_environment() -> AppResult<State> {
 }
 
 pub fn state_location_from_environment() -> AppResult<(PathBuf, PathBuf, bool)> {
+    if let Some(state_file) = env::var_os("PIXI_EDEN_STATE_FILE") {
+        return explicit_state_location(PathBuf::from(state_file));
+    }
     let account_home = environment_path("HOME")?;
     let state_home =
         environment_path_with_default("XDG_STATE_HOME", account_home.join(".local/state"))?;
@@ -285,6 +288,24 @@ pub fn state_location_from_environment() -> AppResult<(PathBuf, PathBuf, bool)> 
     } else {
         Ok((local_state_file, local_state_dir, false))
     }
+}
+
+fn explicit_state_location(state_file: PathBuf) -> AppResult<(PathBuf, PathBuf, bool)> {
+    if !state_file.is_absolute() {
+        return Err(AppError::usage(format!(
+            "PIXI_EDEN_STATE_FILE must be an absolute path: {}",
+            state_file.display()
+        )));
+    }
+    if state_file.file_name() != Some(OsStr::new("state.json")) {
+        return Err(AppError::usage("PIXI_EDEN_STATE_FILE must name state.json"));
+    }
+    let state_dir = state_file
+        .parent()
+        .ok_or_else(|| AppError::usage("PIXI_EDEN_STATE_FILE must have a containing directory"))?
+        .to_path_buf();
+    let exists = state_file.exists() || std::fs::symlink_metadata(&state_file).is_ok();
+    Ok((state_file, state_dir, exists))
 }
 
 pub fn try_dispatch_local_payload() -> Option<i32> {
@@ -548,6 +569,22 @@ mod tests {
                 .unwrap()
                 < path.iter().position(|value| value == &host_pixi).unwrap()
         );
+    }
+
+    #[test]
+    fn explicit_state_file_survives_runtime_home_switch() {
+        let context = TestContext::new();
+        let state_file = context
+            .root()
+            .join("account/.local/state/pixi-eden-nfs/machines/test-machine/state.json");
+        std::fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+        std::fs::write(&state_file, b"state").unwrap();
+
+        let (resolved, state_dir, exists) = explicit_state_location(state_file.clone()).unwrap();
+
+        assert_eq!(resolved, state_file);
+        assert_eq!(state_dir, state_file.parent().unwrap());
+        assert!(exists);
     }
 
     #[test]

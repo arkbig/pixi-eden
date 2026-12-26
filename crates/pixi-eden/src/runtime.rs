@@ -1,0 +1,518 @@
+use crate::Shell;
+use eden_core::lease::{LeaseKind, LeaseRegistry};
+use eden_core::safe_fs::ensure_owned_directory;
+use eden_core::state::{State, load};
+use eden_core::{AppError, AppResult, ErrorKind};
+use std::collections::{BTreeMap, HashSet};
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeEnvironment {
+    pub values: BTreeMap<OsString, OsString>,
+}
+
+impl RuntimeEnvironment {
+    #[cfg(test)]
+    pub fn path(&self) -> Option<&OsStr> {
+        self.values.get(OsStr::new("PATH")).map(OsString::as_os_str)
+    }
+}
+
+pub fn run(command: &[OsString]) -> AppResult {
+    if command.is_empty() {
+        return Err(AppError::usage("run requires a command"));
+    }
+    let state = state_from_environment()?;
+    let runtime = environment_from_state(&state);
+    run_managed(command, &state, &runtime)
+}
+
+fn run_managed(command: &[OsString], state: &State, runtime: &RuntimeEnvironment) -> AppResult {
+    let lease_dir =
+        ensure_owned_directory(&state.state_dir.join("leases")).map_err(AppError::from)?;
+    let registry = LeaseRegistry::new(lease_dir, &state.machine_id, state.generation)
+        .map_err(AppError::from)?;
+    let lease = registry.acquire(LeaseKind::Run).map_err(AppError::from)?;
+    let result = run_with_environment(command, runtime);
+    match (result, lease.release()) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(original), Ok(())) => Err(original),
+        (Ok(()), Err(release)) => Err(AppError::new(
+            ErrorKind::System,
+            format!("run completed but lease release failed: {release}"),
+        )),
+        (Err(original), Err(release)) => Err(AppError::new(
+            original.kind(),
+            format!("{original}; lease release also failed: {release}"),
+        )),
+    }
+}
+
+fn run_with_environment(command: &[OsString], runtime: &RuntimeEnvironment) -> AppResult {
+    let status = Command::new(&command[0])
+        .args(&command[1..])
+        .env_clear()
+        .envs(&runtime.values)
+        .status()
+        .map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!(
+                    "could not execute {}: {error}",
+                    command[0].to_string_lossy()
+                ),
+            )
+        })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(AppError::external(
+            command
+                .iter()
+                .map(|argument| argument.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" "),
+            status,
+        ))
+    }
+}
+
+pub fn hook(shell: Shell) -> AppResult<String> {
+    let state = state_from_environment()?;
+    let runtime = environment_from_state(&state);
+    activation_from_environment(&runtime, shell)
+}
+
+pub fn activation_from_environment(
+    runtime: &RuntimeEnvironment,
+    shell: Shell,
+) -> AppResult<String> {
+    let names = [
+        "HOME",
+        "PIXI_HOME",
+        "PIXI_CACHE_DIR",
+        "PIXI_NO_PATH_UPDATE",
+        "PATH",
+        "PIXI_EDEN_ACTIVE_RUNTIME",
+        "PIXI_EDEN_STATE_FILE",
+    ];
+    let mut output = String::new();
+    for name in names {
+        let value = runtime.values.get(OsStr::new(name)).ok_or_else(|| {
+            AppError::new(
+                ErrorKind::System,
+                format!("runtime environment is missing {name}"),
+            )
+        })?;
+        output.push_str("export ");
+        output.push_str(name);
+        output.push('=');
+        output.push_str(&shell_quote(value));
+        output.push('\n');
+    }
+    let direnv_shell = match shell {
+        Shell::Bash => "bash",
+        Shell::Zsh => "zsh",
+    };
+    output.push_str("if [ -n \"${PS1-}\" ] && command -v direnv >/dev/null 2>&1; then\n");
+    output.push_str("  eval \"$(direnv hook ");
+    output.push_str(direnv_shell);
+    output.push_str(")\"\nfi\n");
+    Ok(output)
+}
+
+pub fn state_from_environment() -> AppResult<State> {
+    let account_home = environment_path("HOME")?;
+    let state_home =
+        environment_path_with_default("XDG_STATE_HOME", account_home.join(".local/state"))?;
+    let state_dir = state_home.join("pixi-eden");
+    load(&state_dir.join("state.json"), &state_dir).map_err(AppError::from)
+}
+
+pub fn environment_from_state(state: &State) -> RuntimeEnvironment {
+    environment_from_state_and_path(state, inherited_path())
+}
+
+fn environment_from_state_and_path(
+    state: &State,
+    inherited: impl IntoIterator<Item = PathBuf>,
+) -> RuntimeEnvironment {
+    let account_bin = account_home_bin(&state.account_home);
+    let path = deduplicate_path(
+        std::iter::once(state.data_dir.join("bin"))
+            .chain(std::iter::once(state.pixi_home.join("bin")))
+            .chain(std::iter::once(account_bin))
+            .chain(std::iter::once(state.local_home.join(".local/bin")))
+            .chain(inherited),
+    );
+    let mut values = BTreeMap::new();
+    values.insert(
+        OsString::from("HOME"),
+        state.local_home.clone().into_os_string(),
+    );
+    values.insert(
+        OsString::from("PIXI_HOME"),
+        state.pixi_home.clone().into_os_string(),
+    );
+    values.insert(
+        OsString::from("PIXI_CACHE_DIR"),
+        state.data_dir.join("cache").into_os_string(),
+    );
+    values.insert(OsString::from("PIXI_NO_PATH_UPDATE"), OsString::from("1"));
+    values.insert(OsString::from("PATH"), join_paths(path));
+    for (name, value) in env::vars_os() {
+        if matches!(
+            name.to_string_lossy().as_ref(),
+            "HOME" | "PIXI_HOME" | "PIXI_CACHE_DIR" | "PIXI_NO_PATH_UPDATE" | "PATH"
+        ) {
+            continue;
+        }
+        values.entry(name).or_insert(value);
+    }
+    values.insert(
+        OsString::from("PIXI_EDEN_ACTIVE_RUNTIME"),
+        OsString::from("1"),
+    );
+    values.insert(
+        OsString::from("PIXI_EDEN_STATE_FILE"),
+        state.state_dir.join("state.json").into_os_string(),
+    );
+    RuntimeEnvironment { values }
+}
+
+pub fn inherited_path() -> impl Iterator<Item = PathBuf> {
+    env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| env::split_paths(&path).collect::<Vec<_>>())
+}
+
+fn account_home_bin(account_home: &Path) -> PathBuf {
+    env::var_os("XDG_BIN_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| account_home.join(".local/bin"))
+}
+
+fn deduplicate_path(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| !path.as_os_str().is_empty() && seen.insert(path.clone()))
+        .collect()
+}
+
+fn join_paths(paths: Vec<PathBuf>) -> OsString {
+    env::join_paths(paths).unwrap_or_else(|_| OsString::new())
+}
+
+fn shell_quote(value: &OsStr) -> String {
+    let bytes = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            value.as_bytes()
+        }
+        #[cfg(not(unix))]
+        {
+            return format!("'{}'", value.to_string_lossy().replace('\'', "'\\''"));
+        }
+    };
+    let text = String::from_utf8_lossy(bytes);
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn environment_path(name: &str) -> AppResult<PathBuf> {
+    let path = env::var_os(name)
+        .ok_or_else(|| AppError::new(ErrorKind::User, format!("{name} is not set")))?;
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err(AppError::usage(format!(
+            "{name} must be an absolute path: {}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+fn environment_path_with_default(name: &str, default: PathBuf) -> AppResult<PathBuf> {
+    match env::var_os(name) {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err(AppError::usage(format!(
+                    "{name} must be an absolute path: {}",
+                    path.display()
+                )));
+            }
+            Ok(path)
+        }
+        None => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eden_core::child_exit_code;
+    use eden_core::state::{
+        Artifact, HomeMode as StateHomeMode, ReleaseMetadata, STATE_VERSION, sha256_file,
+    };
+    use eden_test_support::TestContext;
+
+    fn state(context: &TestContext) -> State {
+        let data_dir = context.root().join("data/pixi-eden");
+        let config_dir = context.root().join("config/pixi-eden");
+        let state_dir = context.root().join("state/pixi-eden");
+        let pixi_home = data_dir.join("pixi");
+        for path in [
+            data_dir.join("bin"),
+            config_dir.clone(),
+            state_dir.clone(),
+            pixi_home.join("bin"),
+            data_dir.join("cache"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let binary = data_dir.join("bin/pixi-eden");
+        let hook = config_dir.join("runtime.json");
+        let pixi = pixi_home.join("bin/pixi");
+        let direnv = pixi_home.join("bin/direnv");
+        std::fs::write(&binary, b"binary").unwrap();
+        std::fs::write(&hook, b"hook").unwrap();
+        std::fs::write(&pixi, b"pixi").unwrap();
+        std::fs::write(&direnv, b"direnv").unwrap();
+        let artifact = |path: &Path| Artifact {
+            path: path.to_path_buf(),
+            sha256: sha256_file(path).unwrap(),
+            owner_uid: eden_core::safe_fs::current_uid(),
+        };
+        State {
+            state_version: STATE_VERSION,
+            machine_id: "test-machine".to_owned(),
+            home_mode: StateHomeMode::Local,
+            account_home: context.home().to_path_buf(),
+            local_home: context.home().to_path_buf(),
+            data_dir,
+            config_dir,
+            state_dir,
+            pixi_home,
+            binary: artifact(&binary),
+            runtime_artifact: artifact(&hook),
+            pixi: artifact(&pixi),
+            direnv: artifact(&direnv),
+            generation: 1,
+            release: Some(ReleaseMetadata {
+                shared_release_version: None,
+                local_payload_version: env!("CARGO_PKG_VERSION").to_owned(),
+            }),
+            managed_roots: vec![
+                context.root().join("data/pixi-eden"),
+                context.root().join("config/pixi-eden"),
+                context.root().join("state/pixi-eden"),
+            ],
+        }
+    }
+
+    #[test]
+    fn builds_deduplicated_managed_path_in_contract_order() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let runtime = environment_from_state(&state);
+        let path = env::split_paths(runtime.path().unwrap()).collect::<Vec<_>>();
+
+        assert_eq!(path[0], state.data_dir.join("bin"));
+        assert_eq!(path[1], state.pixi_home.join("bin"));
+        assert_eq!(path[2], state.account_home.join(".local/bin"));
+        assert!(path.windows(2).all(|pair| pair[0] != pair[1]));
+        assert_eq!(
+            runtime.values.get(OsStr::new("HOME")),
+            Some(&state.local_home.clone().into_os_string())
+        );
+        assert_eq!(
+            runtime.values.get(OsStr::new("PIXI_HOME")),
+            Some(&state.pixi_home.clone().into_os_string())
+        );
+        assert_eq!(
+            runtime.values.get(OsStr::new("PIXI_CACHE_DIR")),
+            Some(&state.data_dir.join("cache").into_os_string())
+        );
+        assert_eq!(
+            runtime.values.get(OsStr::new("PIXI_NO_PATH_UPDATE")),
+            Some(&OsString::from("1"))
+        );
+    }
+
+    #[test]
+    fn managed_pixi_precedes_unrelated_host_pixi() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let host_pixi = context.root().join("host-pixi/bin");
+        std::fs::create_dir_all(&host_pixi).unwrap();
+        let runtime = environment_from_state_and_path(
+            &state,
+            [host_pixi.clone(), state.pixi_home.join("bin")],
+        );
+        let path = env::split_paths(runtime.path().unwrap()).collect::<Vec<_>>();
+        assert!(
+            path.iter()
+                .position(|value| value == &state.pixi_home.join("bin"))
+                .unwrap()
+                < path.iter().position(|value| value == &host_pixi).unwrap()
+        );
+    }
+
+    #[test]
+    fn exit_code_preserves_external_status() {
+        let status = Command::new("sh").args(["-c", "exit 23"]).status().unwrap();
+
+        assert_eq!(child_exit_code(status), 23);
+    }
+
+    #[test]
+    fn exit_code_preserves_signal_status() {
+        let status = Command::new("sh")
+            .args(["-c", "kill -TERM $$"])
+            .status()
+            .unwrap();
+
+        assert_eq!(child_exit_code(status), 143);
+    }
+
+    #[test]
+    fn hook_and_run_share_the_same_environment_values() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let runtime = environment_from_state(&state);
+
+        for shell in [Shell::Bash, Shell::Zsh] {
+            let activation = activation_from_environment(&runtime, shell).unwrap();
+            for name in [
+                "HOME",
+                "PIXI_HOME",
+                "PIXI_CACHE_DIR",
+                "PIXI_NO_PATH_UPDATE",
+                "PATH",
+                "PIXI_EDEN_ACTIVE_RUNTIME",
+                "PIXI_EDEN_STATE_FILE",
+            ] {
+                assert!(activation.contains(&format!("export {name}=")));
+                assert!(
+                    activation
+                        .contains(&shell_quote(runtime.values.get(OsStr::new(name)).unwrap()))
+                );
+            }
+            let expected = match shell {
+                Shell::Bash => "direnv hook bash",
+                Shell::Zsh => "direnv hook zsh",
+            };
+            assert!(activation.contains(expected));
+        }
+    }
+
+    #[test]
+    fn shell_quote_preserves_spaces_and_single_quotes() {
+        assert_eq!(
+            shell_quote(OsStr::new("/tmp/two words/it's")),
+            "'/tmp/two words/it'\\''s'"
+        );
+    }
+
+    #[test]
+    fn run_preserves_spaces_empty_arguments_and_quotes() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let output = context.root().join("arguments");
+        let script = format!(
+            r#"
+printf '<%s>\n' "$@" > '{}'
+"#,
+            output.display()
+        );
+        let command = context.fake_command("record-arguments", &script);
+        let runtime = environment_from_state_and_path(
+            &state,
+            [
+                command.parent().unwrap().to_path_buf(),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ],
+        );
+
+        run_with_environment(
+            &[
+                OsString::from("record-arguments"),
+                OsString::from("two words"),
+                OsString::new(),
+                OsString::from("it's quoted"),
+            ],
+            &runtime,
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(output).unwrap(),
+            "<two words>\n<>\n<it's quoted>\n"
+        );
+    }
+
+    #[test]
+    fn run_returns_child_failure_status() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let command = context.fake_command("failing-command", "exit 19");
+        let runtime = environment_from_state_and_path(
+            &state,
+            [
+                command.parent().unwrap().to_path_buf(),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ],
+        );
+
+        let error =
+            run_with_environment(&[OsString::from("failing-command")], &runtime).unwrap_err();
+
+        assert_eq!(error.exit_code(), 19);
+    }
+
+    #[test]
+    fn managed_run_registers_a_live_lease_during_child_execution() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let observed = context.root().join("lease-count");
+        let script = format!(
+            r#"
+find "$(dirname "$PIXI_EDEN_STATE_FILE")/leases" \
+  -maxdepth 1 -type f -name 'lease-*.json' | wc -l > '{}'
+"#,
+            observed.display()
+        );
+        let command = context.fake_command("observe-lease", &script);
+        let runtime = environment_from_state_and_path(
+            &state,
+            [
+                command.parent().unwrap().to_path_buf(),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ],
+        );
+
+        run_managed(&[OsString::from("observe-lease")], &state, &runtime).unwrap();
+
+        assert_eq!(std::fs::read_to_string(observed).unwrap().trim(), "1");
+        assert_eq!(
+            std::fs::read_dir(state.state_dir.join("leases"))
+                .unwrap()
+                .filter(|entry| {
+                    entry.as_ref().is_ok_and(|entry| {
+                        entry.file_name().to_string_lossy().starts_with("lease-")
+                    })
+                })
+                .count(),
+            0
+        );
+    }
+}

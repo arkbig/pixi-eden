@@ -54,3 +54,22 @@ fn rejects_direnv_force_without_creating_project_files() {
     assert!(!context.root().join(".envrc").exists());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--force"));
 }
+
+#[test]
+fn invalid_state_is_reported_without_partial_hook_output() {
+    let context = TestContext::new();
+    let output = run(&context, &["hook", "bash"], None);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
+}
+
+#[test]
+fn run_requires_a_command_with_usage_status() {
+    let context = TestContext::new();
+    let output = run(&context, &["run"], None);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}

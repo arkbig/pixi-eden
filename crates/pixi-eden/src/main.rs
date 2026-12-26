@@ -9,6 +9,7 @@ const PROGRAM: &str = "pixi-eden";
 mod install;
 #[cfg(test)]
 mod paths;
+mod runtime;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -161,8 +162,11 @@ fn run() -> AppResult {
             Ok(())
         }
         Some(Command::Uninstall) => Err(AppError::not_implemented("uninstall")),
-        Some(Command::Run(_)) => Err(AppError::not_implemented("run")),
-        Some(Command::Hook(_)) => Err(AppError::not_implemented("hook")),
+        Some(Command::Run(args)) => runtime::run(&args.command),
+        Some(Command::Hook(args)) => {
+            print!("{}", runtime::hook(args.shell)?);
+            Ok(())
+        }
         Some(Command::Generate(args)) => {
             if args.format == GenerateFormat::Direnv && args.force {
                 Err(AppError::usage("generate direnv does not accept --force"))

@@ -1,5 +1,6 @@
-use crate::{HomeMode, InstallArgs};
+use crate::{HomeMode, InstallArgs, ReinstallMode};
 use eden_core::atomic::{AtomicWrite, atomic_write_many};
+use eden_core::lease::LeaseRegistry;
 use eden_core::safe_fs::{
     ensure_owned_directory, validate_absolute_path, validate_owned_directory,
 };
@@ -12,6 +13,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use tar::EntryType;
 
@@ -106,6 +108,13 @@ struct InstallPaths {
     state_file: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallAction {
+    Fresh,
+    Merge,
+    Initialize,
+}
+
 pub fn install(args: &InstallArgs) -> AppResult<String> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Err(AppError::new(
@@ -151,7 +160,15 @@ pub fn install(args: &InstallArgs) -> AppResult<String> {
             format!("could not read current executable: {error}"),
         )
     })?;
-    install_with(&request, &HttpDownloader, DependencySpec::default(), &cli)
+    let paths = resolve_paths(&request)?;
+    let action = select_install_action(args, &paths)?;
+    install_with(
+        &request,
+        &HttpDownloader,
+        DependencySpec::default(),
+        &cli,
+        action,
+    )
 }
 
 fn install_with(
@@ -159,15 +176,40 @@ fn install_with(
     downloader: &impl Downloader,
     spec: DependencySpec,
     cli: &[u8],
+    action: InstallAction,
 ) -> AppResult<String> {
     let paths = resolve_paths(request)?;
-    if paths.state_file.exists() {
-        return Err(AppError::new(
-            ErrorKind::User,
-            format!(
-                "Rust PixiEden state already exists; reinstall is not implemented: {}",
-                paths.state_file.display()
-            ),
+    let existing = if paths.state_file.exists() || fs::symlink_metadata(&paths.state_file).is_ok() {
+        Some(eden_core::state::load(&paths.state_file, &paths.state_dir).map_err(AppError::from)?)
+    } else {
+        None
+    };
+    if let Some(state) = existing.as_ref() {
+        validate_reinstall_identity(request, &paths, state)?;
+        match action {
+            InstallAction::Fresh => {
+                return Err(AppError::usage(
+                    "existing Rust installation requires an explicit reinstall mode",
+                ));
+            }
+            InstallAction::Merge => {
+                return Ok(format!(
+                    "Existing Rust PixiEden installation is verified; merge kept all managed artifacts at generation {}",
+                    state.generation
+                ));
+            }
+            InstallAction::Initialize => {
+                if env::var_os("PIXI_EDEN_ACTIVE_RUNTIME").is_some() {
+                    return Err(AppError::new(
+                        ErrorKind::User,
+                        "cannot initialize an active PixiEden runtime",
+                    ));
+                }
+            }
+        }
+    } else if action != InstallAction::Fresh {
+        return Err(AppError::usage(
+            "reinstall mode requires an existing Rust installation",
         ));
     }
     for path in [
@@ -176,7 +218,7 @@ fn install_with(
         &paths.pixi_path,
         &paths.direnv_path,
     ] {
-        if path.exists() || fs::symlink_metadata(path).is_ok() {
+        if action == InstallAction::Fresh && (path.exists() || fs::symlink_metadata(path).is_ok()) {
             return Err(AppError::new(
                 ErrorKind::User,
                 format!(
@@ -229,7 +271,7 @@ fn install_with(
         runtime_artifact: artifact(&paths.runtime_path, &runtime_bytes),
         pixi: artifact(&paths.pixi_path, &pixi),
         direnv: artifact(&paths.direnv_path, &direnv),
-        generation: 1,
+        generation: existing.as_ref().map_or(1, |state| state.generation + 1),
         release: Some(ReleaseMetadata {
             shared_release_version: None,
             local_payload_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -254,7 +296,25 @@ fn install_with(
         AtomicWrite::new(&paths.direnv_path, &direnv, 0o755),
         AtomicWrite::new(&paths.state_file, &state_bytes, 0o600),
     ];
+    let deletion = if action == InstallAction::Initialize {
+        let lease_dir =
+            ensure_owned_directory(&paths.state_dir.join("leases")).map_err(AppError::from)?;
+        let existing = existing
+            .as_ref()
+            .expect("initialize requires an existing state");
+        Some(
+            LeaseRegistry::new(lease_dir, &request.machine_id, existing.generation)
+                .map_err(AppError::from)?
+                .begin_deletion()
+                .map_err(AppError::from)?,
+        )
+    } else {
+        None
+    };
     atomic_write_many(&writes).map_err(AppError::from)?;
+    if let Some(deletion) = deletion {
+        deletion.finish().map_err(AppError::from)?;
+    }
     eden_core::state::load(&paths.state_file, &paths.state_dir).map_err(AppError::from)?;
     Ok(format!(
         "Installed Pixi {PIXI_VERSION} and direnv {DIRENV_VERSION} at {}",
@@ -292,6 +352,169 @@ fn resolve_paths(request: &InstallRequest) -> AppResult<InstallPaths> {
         state_dir,
         pixi_home,
     })
+}
+
+fn select_install_action(args: &InstallArgs, paths: &InstallPaths) -> AppResult<InstallAction> {
+    let exists = paths.state_file.exists() || fs::symlink_metadata(&paths.state_file).is_ok();
+    if !exists {
+        if args.reinstall_mode.is_some() || args.confirm_initialize {
+            return Err(AppError::usage(
+                "reinstall options require an existing Rust installation",
+            ));
+        }
+        return Ok(InstallAction::Fresh);
+    }
+
+    let selected = match args.reinstall_mode {
+        Some(mode) => mode,
+        None if args.yes => {
+            return Err(AppError::usage(
+                "--yes alone does not choose merge or initialize for reinstall",
+            ));
+        }
+        None if io::stdin().is_terminal() && io::stderr().is_terminal() => {
+            choose_reinstall_mode(io::stdin().lock(), io::stderr())?
+        }
+        None => {
+            return Err(AppError::usage(
+                "reinstall requires --reinstall-mode merge or initialize",
+            ));
+        }
+    };
+    match selected {
+        ReinstallMode::Merge => Ok(InstallAction::Merge),
+        ReinstallMode::Initialize if args.confirm_initialize => Ok(InstallAction::Initialize),
+        ReinstallMode::Initialize if io::stdin().is_terminal() && io::stderr().is_terminal() => {
+            confirm_initialize(io::stdin().lock(), io::stderr())?;
+            Ok(InstallAction::Initialize)
+        }
+        ReinstallMode::Initialize => Err(AppError::usage(
+            "initialize reinstall requires --confirm-initialize in non-interactive mode",
+        )),
+    }
+}
+
+fn choose_reinstall_mode(
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> AppResult<ReinstallMode> {
+    write!(
+        output,
+        "[pixi-eden] Existing Rust state found. Choose merge / initialize / cancel: "
+    )
+    .and_then(|()| output.flush())
+    .map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not write reinstall prompt: {error}"),
+        )
+    })?;
+    let mut choice = String::new();
+    input.read_line(&mut choice).map_err(|error| {
+        AppError::new(
+            ErrorKind::User,
+            format!("could not read reinstall choice: {error}"),
+        )
+    })?;
+    match choice.trim().to_ascii_lowercase().as_str() {
+        "merge" | "m" => Ok(ReinstallMode::Merge),
+        "initialize" | "init" | "i" => Ok(ReinstallMode::Initialize),
+        "cancel" | "c" => Err(AppError::new(ErrorKind::User, "reinstall was cancelled")),
+        _ => Err(AppError::usage(
+            "reinstall choice must be merge, initialize, or cancel",
+        )),
+    }
+}
+
+fn confirm_initialize(mut input: impl BufRead, mut output: impl Write) -> AppResult {
+    write!(
+        output,
+        "[pixi-eden] Initialize replaces verified managed artifacts and keeps backups. Continue? [y/N] "
+    )
+    .and_then(|()| output.flush())
+    .map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not write initialize prompt: {error}"),
+        )
+    })?;
+    let mut answer = String::new();
+    input.read_line(&mut answer).map_err(|error| {
+        AppError::new(
+            ErrorKind::User,
+            format!("could not read initialize confirmation: {error}"),
+        )
+    })?;
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            ErrorKind::User,
+            "initialize reinstall was cancelled",
+        ))
+    }
+}
+
+fn validate_reinstall_identity(
+    request: &InstallRequest,
+    paths: &InstallPaths,
+    state: &State,
+) -> AppResult {
+    let checks = [
+        (
+            state.account_home.as_path(),
+            paths.account_home.as_path(),
+            "account home",
+        ),
+        (
+            state.data_dir.as_path(),
+            paths.data_dir.as_path(),
+            "data directory",
+        ),
+        (
+            state.config_dir.as_path(),
+            paths.config_dir.as_path(),
+            "config directory",
+        ),
+        (
+            state.state_dir.as_path(),
+            paths.state_dir.as_path(),
+            "state directory",
+        ),
+        (
+            state.pixi_home.as_path(),
+            paths.pixi_home.as_path(),
+            "Pixi home",
+        ),
+    ];
+    for (saved, requested, label) in checks {
+        if saved != requested {
+            return Err(AppError::new(
+                ErrorKind::User,
+                format!(
+                    "cannot change {label} during reinstall: {} != {}",
+                    saved.display(),
+                    requested.display()
+                ),
+            ));
+        }
+    }
+    if state.machine_id != request.machine_id {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "cannot change machine ID during reinstall: {} != {}",
+                state.machine_id, request.machine_id
+            ),
+        ));
+    }
+    if state.home_mode != StateHomeMode::Local {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "cannot change home mode during reinstall",
+        ));
+    }
+    Ok(())
 }
 
 fn extract_pixi(archive: &[u8]) -> AppResult<Vec<u8>> {
@@ -524,6 +747,7 @@ mod tests {
             &downloader,
             fake_spec(&archive, direnv_binary),
             b"pixi-eden-cli",
+            InstallAction::Fresh,
         )
         .unwrap();
 
@@ -551,6 +775,7 @@ mod tests {
             &downloader,
             spec.clone(),
             b"pixi-eden-cli",
+            InstallAction::Fresh,
         )
         .unwrap_err();
         assert!(error.to_string().contains("checksum mismatch"));
@@ -574,6 +799,7 @@ mod tests {
             &downloader,
             fake_spec(&archive, b"fake-direnv"),
             b"pixi-eden-cli",
+            InstallAction::Fresh,
         )
         .unwrap_err();
 
@@ -603,9 +829,194 @@ mod tests {
                 &downloader,
                 fake_spec(&archive, b"fake-direnv"),
                 b"pixi-eden-cli",
+                InstallAction::Fresh,
             )
             .is_err()
         );
         assert_eq!(fs::read(paths.binary_path).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn interactive_reinstall_choices_are_explicit() {
+        let mut output = Vec::new();
+        assert_eq!(
+            choose_reinstall_mode(b"merge\n".as_slice(), &mut output).unwrap(),
+            ReinstallMode::Merge
+        );
+        assert!(choose_reinstall_mode(b"cancel\n".as_slice(), &mut Vec::new()).is_err());
+        assert!(choose_reinstall_mode(b"unknown\n".as_slice(), &mut Vec::new()).is_err());
+
+        confirm_initialize(b"yes\n".as_slice(), &mut Vec::new()).unwrap();
+        assert!(confirm_initialize(b"no\n".as_slice(), &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn non_interactive_reinstall_requires_explicit_mode_and_initialize_confirmation() {
+        let context = TestContext::new();
+        let request = request(&context);
+        let paths = resolve_paths(&request).unwrap();
+        std::fs::create_dir_all(paths.state_file.parent().unwrap()).unwrap();
+        std::fs::write(&paths.state_file, b"{}").unwrap();
+        let base = InstallArgs {
+            home_mode: Some(HomeMode::Local),
+            local_home: None,
+            machine_id: Some(request.machine_id.clone()),
+            pixi_home: None,
+            yes: true,
+            reinstall_mode: None,
+            confirm_initialize: false,
+        };
+
+        assert!(
+            select_install_action(&base, &paths)
+                .unwrap_err()
+                .to_string()
+                .contains("--yes alone")
+        );
+        let initialize = InstallArgs {
+            reinstall_mode: Some(ReinstallMode::Initialize),
+            ..base
+        };
+        assert!(
+            select_install_action(&initialize, &paths)
+                .unwrap_err()
+                .to_string()
+                .contains("--confirm-initialize")
+        );
+        let confirmed = InstallArgs {
+            confirm_initialize: true,
+            ..initialize
+        };
+        assert_eq!(
+            select_install_action(&confirmed, &paths).unwrap(),
+            InstallAction::Initialize
+        );
+    }
+
+    #[test]
+    fn merge_validates_and_keeps_existing_installation() {
+        let context = TestContext::new();
+        let request = request(&context);
+        let pixi = pixi_archive(b"fake-pixi", Path::new("pixi"));
+        let downloader = FakeDownloader {
+            responses: HashMap::from([
+                ("test://pixi", pixi.clone()),
+                ("test://direnv", b"fake-direnv".to_vec()),
+            ]),
+        };
+        let spec = fake_spec(&pixi, b"fake-direnv");
+        install_with(
+            &request,
+            &downloader,
+            spec,
+            b"pixi-eden-cli",
+            InstallAction::Fresh,
+        )
+        .unwrap();
+        let paths = resolve_paths(&request).unwrap();
+        let before = fs::read(&paths.state_file).unwrap();
+
+        let result = install_with(
+            &request,
+            &FakeDownloader {
+                responses: HashMap::new(),
+            },
+            DependencySpec {
+                pixi_url: "unused://pixi",
+                pixi_sha256: "unused".to_owned(),
+                direnv_url: "unused://direnv",
+                direnv_sha256: "unused".to_owned(),
+            },
+            b"replacement-cli",
+            InstallAction::Merge,
+        )
+        .unwrap();
+
+        assert!(result.contains("merge kept all managed artifacts"));
+        assert_eq!(fs::read(paths.state_file).unwrap(), before);
+    }
+
+    #[test]
+    fn initialize_replaces_verified_artifacts_and_increments_generation() {
+        let context = TestContext::new();
+        let request = request(&context);
+        let pixi = pixi_archive(b"pixi-v2", Path::new("pixi"));
+        let downloader = FakeDownloader {
+            responses: HashMap::from([
+                ("test://pixi", pixi.clone()),
+                ("test://direnv", b"direnv-v2".to_vec()),
+            ]),
+        };
+        let spec = fake_spec(&pixi, b"direnv-v2");
+        install_with(
+            &request,
+            &downloader,
+            spec.clone(),
+            b"pixi-eden-v1",
+            InstallAction::Fresh,
+        )
+        .unwrap();
+        let paths = resolve_paths(&request).unwrap();
+        let state_before = eden_core::state::load(&paths.state_file, &paths.state_dir).unwrap();
+
+        install_with(
+            &request,
+            &downloader,
+            spec,
+            b"pixi-eden-v2",
+            InstallAction::Initialize,
+        )
+        .unwrap();
+
+        let state_after = eden_core::state::load(&paths.state_file, &paths.state_dir).unwrap();
+        assert_eq!(state_after.generation, state_before.generation + 1);
+        assert_eq!(fs::read(&paths.binary_path).unwrap(), b"pixi-eden-v2");
+        assert_eq!(
+            fs::read(paths.binary_path.with_extension("bak")).unwrap(),
+            b"pixi-eden-v1"
+        );
+        let mut state_backup = paths.state_file.into_os_string();
+        state_backup.push(".bak");
+        assert!(PathBuf::from(state_backup).exists());
+    }
+
+    #[test]
+    fn initialize_refuses_a_live_runtime_lease() {
+        let context = TestContext::new();
+        let request = request(&context);
+        let pixi = pixi_archive(b"pixi-v1", Path::new("pixi"));
+        let downloader = FakeDownloader {
+            responses: HashMap::from([
+                ("test://pixi", pixi.clone()),
+                ("test://direnv", b"direnv-v1".to_vec()),
+            ]),
+        };
+        let spec = fake_spec(&pixi, b"direnv-v1");
+        install_with(
+            &request,
+            &downloader,
+            spec.clone(),
+            b"pixi-eden-v1",
+            InstallAction::Fresh,
+        )
+        .unwrap();
+        let paths = resolve_paths(&request).unwrap();
+        let lease_dir = ensure_owned_directory(&paths.state_dir.join("leases")).unwrap();
+        let registry = LeaseRegistry::new(lease_dir, &request.machine_id, 1).unwrap();
+        let lease = registry.acquire(eden_core::lease::LeaseKind::Run).unwrap();
+        let before = fs::read(&paths.binary_path).unwrap();
+
+        assert!(
+            install_with(
+                &request,
+                &downloader,
+                spec,
+                b"pixi-eden-v2",
+                InstallAction::Initialize,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(paths.binary_path).unwrap(), before);
+        lease.release().unwrap();
     }
 }

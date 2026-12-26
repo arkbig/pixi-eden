@@ -68,12 +68,24 @@ struct InstallArgs {
     /// Accept interactive confirmations.
     #[arg(long)]
     yes: bool,
+    /// Reinstall strategy for an existing Rust state.
+    #[arg(long, value_enum, value_name = "MODE")]
+    reinstall_mode: Option<ReinstallMode>,
+    /// Explicit confirmation required to initialize an existing installation.
+    #[arg(long)]
+    confirm_initialize: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum HomeMode {
     Local,
     Nfs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ReinstallMode {
+    Merge,
+    Initialize,
 }
 
 #[derive(Debug, Args)]

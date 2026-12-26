@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 const PROGRAM: &str = "pixi-eden";
 
+mod diagnostics;
 mod install;
 #[cfg(test)]
 mod paths;
@@ -206,11 +207,14 @@ fn run() -> AppResult {
         Some(Command::Expose(_)) => Err(AppError::not_implemented("expose")),
         Some(Command::Unexpose(_)) => Err(AppError::not_implemented("unexpose")),
         Some(Command::Version) => {
-            println!("pixi-eden {}", env!("CARGO_PKG_VERSION"));
+            println!("{}", diagnostics::version()?);
             Ok(())
         }
         Some(Command::Prune(_)) => Err(AppError::not_implemented("prune")),
-        Some(Command::Status) => Err(AppError::not_implemented("status")),
+        Some(Command::Status) => {
+            println!("{}", diagnostics::status()?);
+            Ok(())
+        }
         Some(Command::Help) => Cli::command().print_help().map_err(|error| {
             AppError::new(
                 eden_core::ErrorKind::System,

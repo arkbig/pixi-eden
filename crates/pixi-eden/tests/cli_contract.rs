@@ -33,11 +33,31 @@ fn reports_invalid_options_with_usage_status() {
 #[test]
 fn reports_unimplemented_commands_as_failures() {
     let context = TestContext::new();
-    let output = run(&context, &["status"], None);
+    let output = run(&context, &["prune"], None);
 
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("not implemented"));
+}
+
+#[test]
+fn status_reports_uninstalled_state_without_failing() {
+    let context = TestContext::new();
+    let output = run(&context, &["status"], None);
+
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("state: not installed"));
+}
+
+#[test]
+fn version_reports_uninstalled_local_payload() {
+    let context = TestContext::new();
+    let output = run(&context, &["version"], None);
+
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("local payload: not installed"));
 }
 
 #[test]

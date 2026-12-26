@@ -1,0 +1,257 @@
+use eden_core::lease::LeaseRegistry;
+use eden_core::safe_fs::{validate_absolute_path, validate_owned_directory};
+use eden_core::state::{State, load};
+use eden_core::{AppError, AppResult, ErrorKind};
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const PROGRAM: &str = "pixi-eden";
+
+pub fn version() -> AppResult<String> {
+    let state_dir = state_dir_from_environment()?;
+    version_from_state_dir(&state_dir)
+}
+
+fn version_from_state_dir(state_dir: &Path) -> AppResult<String> {
+    let cli = format!("{PROGRAM} {}", env!("CARGO_PKG_VERSION"));
+    let state_file = state_dir.join("state.json");
+    if !state_file.exists() {
+        return Ok(format!("{cli}\nlocal payload: not installed"));
+    }
+    match load(&state_file, state_dir) {
+        Ok(state) => {
+            let payload = state
+                .release
+                .as_ref()
+                .map(|release| release.local_payload_version.as_str())
+                .unwrap_or("legacy");
+            Ok(format!("{cli}\nlocal payload: {payload}"))
+        }
+        Err(error) => Ok(format!("{cli}\nlocal payload: invalid ({error})")),
+    }
+}
+
+pub fn status() -> AppResult<String> {
+    let state_dir = state_dir_from_environment()?;
+    status_from_state_dir(&state_dir)
+}
+
+fn status_from_state_dir(state_dir: &Path) -> AppResult<String> {
+    let state_file = state_dir.join("state.json");
+    let mut lines = vec![
+        format!("cli: {}", env!("CARGO_PKG_VERSION")),
+        format!(
+            "platform: {}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    ];
+    if !state_file.exists() {
+        lines.push("state: not installed".to_owned());
+        lines.push(format!("state file: {}", state_file.display()));
+        return Ok(lines.join("\n"));
+    }
+    match load(&state_file, state_dir) {
+        Ok(state) => {
+            lines.push("state: healthy".to_owned());
+            append_healthy_status(&mut lines, &state);
+        }
+        Err(error) => {
+            lines.push(format!("state: invalid ({error})"));
+            lines.push(format!("state file: {}", state_file.display()));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+fn append_healthy_status(lines: &mut Vec<String>, state: &State) {
+    lines.push(format!(
+        "state file: {}",
+        state.state_dir.join("state.json").display()
+    ));
+    lines.push(format!("machine ID: {}", state.machine_id));
+    lines.push(format!("home mode: {:?}", state.home_mode));
+    lines.push(format!("generation: {}", state.generation));
+    lines.push(format!(
+        "binary: {} ({})",
+        state.binary.path.display(),
+        &state.binary.sha256[..12]
+    ));
+    lines.push(format!(
+        "runtime artifact: {} ({})",
+        state.runtime_artifact.path.display(),
+        &state.runtime_artifact.sha256[..12]
+    ));
+    lines.push(format!(
+        "Pixi: {} ({})",
+        state.pixi.path.display(),
+        &state.pixi.sha256[..12]
+    ));
+    lines.push(format!(
+        "direnv: {} ({})",
+        state.direnv.path.display(),
+        &state.direnv.sha256[..12]
+    ));
+    lines.push(format!(
+        "Pixi version: {}",
+        external_version(&state.pixi.path, &["--version"])
+    ));
+    lines.push(format!(
+        "direnv version: {}",
+        external_version(&state.direnv.path, &["version"])
+    ));
+    if let Some(release) = &state.release {
+        lines.push(format!("local payload: {}", release.local_payload_version));
+    }
+    append_lease_status(lines, state);
+}
+
+fn append_lease_status(lines: &mut Vec<String>, state: &State) {
+    let lease_dir = state.state_dir.join("leases");
+    if !lease_dir.exists() {
+        lines.push("leases: 0".to_owned());
+        return;
+    }
+    match LeaseRegistry::new(lease_dir, state.machine_id.clone(), state.generation)
+        .and_then(|registry| registry.list())
+    {
+        Ok(leases) => {
+            lines.push(format!("leases: {}", leases.len()));
+            for lease in leases {
+                lines.push(format!(
+                    "  {} {} generation={} ({:?})",
+                    lease.kind.as_str(),
+                    lease.lease_id,
+                    lease.generation,
+                    lease.status
+                ));
+            }
+        }
+        Err(error) => lines.push(format!("leases: unavailable ({error})")),
+    }
+}
+
+fn external_version(program: &Path, arguments: &[&str]) -> String {
+    match Command::new(program).args(arguments).output() {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+        Ok(output) => format!("unavailable (exit {})", output.status.code().unwrap_or(1)),
+        Err(error) => format!("unavailable ({error})"),
+    }
+}
+
+fn state_dir_from_environment() -> AppResult<PathBuf> {
+    let home =
+        env::var_os("HOME").ok_or_else(|| AppError::new(ErrorKind::User, "HOME is not set"))?;
+    let state_home = env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(home).join(".local/state"));
+    validate_absolute_path(&state_home).map_err(AppError::from)?;
+    let state_dir = state_home.join("pixi-eden");
+    if state_dir.exists() {
+        validate_owned_directory(&state_dir).map_err(AppError::from)?;
+    }
+    Ok(state_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eden_core::safe_fs::current_uid;
+    use eden_core::state::{Artifact, HomeMode, ReleaseMetadata, STATE_VERSION, sha256_file};
+    use eden_test_support::TestContext;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn state(context: &TestContext) -> State {
+        let data = context.root().join("data/pixi-eden");
+        let config = context.root().join("config/pixi-eden");
+        let state_dir = context.root().join("state/pixi-eden");
+        let pixi_home = data.join("pixi");
+        for directory in [
+            data.join("bin"),
+            config.clone(),
+            state_dir.clone(),
+            pixi_home.join("bin"),
+        ] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let paths = [
+            data.join("bin/pixi-eden"),
+            config.join("runtime.json"),
+            pixi_home.join("bin/pixi"),
+            pixi_home.join("bin/direnv"),
+        ];
+        for path in &paths {
+            if path.ends_with("pixi") {
+                std::fs::write(path, "#!/bin/sh\nprintf 'pixi 0.87.0\\\\n'\n").unwrap();
+            } else if path.ends_with("direnv") {
+                std::fs::write(path, "#!/bin/sh\nprintf '2.38.2\\\\n'\n").unwrap();
+            } else {
+                std::fs::write(path, b"artifact").unwrap();
+            }
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(path, permissions).unwrap();
+        }
+        let artifact = |path: &Path| Artifact {
+            path: path.to_path_buf(),
+            sha256: sha256_file(path).unwrap(),
+            owner_uid: current_uid(),
+        };
+        let state = State {
+            state_version: STATE_VERSION,
+            machine_id: "test-machine".to_owned(),
+            home_mode: HomeMode::Local,
+            account_home: context.home().to_path_buf(),
+            local_home: context.home().to_path_buf(),
+            data_dir: data.clone(),
+            config_dir: config.clone(),
+            state_dir: state_dir.clone(),
+            pixi_home: pixi_home.clone(),
+            binary: artifact(&paths[0]),
+            runtime_artifact: artifact(&paths[1]),
+            pixi: artifact(&paths[2]),
+            direnv: artifact(&paths[3]),
+            generation: 1,
+            release: Some(ReleaseMetadata {
+                shared_release_version: None,
+                local_payload_version: "0.10.0".to_owned(),
+            }),
+            managed_roots: vec![data, config, state_dir.clone(), pixi_home],
+        };
+        eden_core::state::write(&state_dir.join("state.json"), &state_dir, &state).unwrap();
+        state
+    }
+
+    #[test]
+    fn reports_healthy_state_versions_hashes_and_generation() {
+        let context = TestContext::new();
+        let state = state(&context);
+
+        let report = status_from_state_dir(&state.state_dir).unwrap();
+        let version = version_from_state_dir(&state.state_dir).unwrap();
+
+        assert!(report.contains("state: healthy"));
+        assert!(report.contains("Pixi version: pixi 0.87.0"));
+        assert!(report.contains("direnv version: 2.38.2"));
+        assert!(report.contains("generation: 1"));
+        assert!(report.contains(&state.pixi.sha256[..12]));
+        assert!(version.contains("local payload: 0.10.0"));
+    }
+
+    #[test]
+    fn reports_invalid_state_without_failing() {
+        let context = TestContext::new();
+        let state_dir = context.root().join("invalid-state");
+        std::fs::create_dir(&state_dir).unwrap();
+        std::fs::write(state_dir.join("state.json"), b"{invalid").unwrap();
+
+        let report = status_from_state_dir(&state_dir).unwrap();
+        let version = version_from_state_dir(&state_dir).unwrap();
+
+        assert!(report.contains("state: invalid"));
+        assert!(version.contains("local payload: invalid"));
+    }
+}

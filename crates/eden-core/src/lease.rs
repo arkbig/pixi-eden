@@ -29,6 +29,18 @@ pub enum LeaseKind {
     Publish,
 }
 
+impl LeaseKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Shell => "shell",
+            Self::HookParent => "hook-parent",
+            Self::Management => "management",
+            Self::Publish => "publish",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseStatus {
     Live,

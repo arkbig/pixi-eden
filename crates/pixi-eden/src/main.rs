@@ -7,6 +7,7 @@ use std::process::ExitCode;
 const PROGRAM: &str = "pixi-eden";
 
 mod diagnostics;
+mod expose;
 mod generate;
 mod install;
 #[cfg(test)]
@@ -218,8 +219,14 @@ fn run() -> AppResult {
                 Ok(())
             }
         }
-        Some(Command::Expose(_)) => Err(AppError::not_implemented("expose")),
-        Some(Command::Unexpose(_)) => Err(AppError::not_implemented("unexpose")),
+        Some(Command::Expose(args)) => {
+            println!("{}", expose::expose(&args)?);
+            Ok(())
+        }
+        Some(Command::Unexpose(args)) => {
+            println!("{}", expose::unexpose(&args.path)?);
+            Ok(())
+        }
         Some(Command::Version) => {
             println!("{}", diagnostics::version()?);
             Ok(())

@@ -43,6 +43,7 @@ impl ErrorKind {
 pub struct AppError {
     kind: ErrorKind,
     message: String,
+    exit_code_override: Option<i32>,
 }
 
 impl AppError {
@@ -50,6 +51,7 @@ impl AppError {
         Self {
             kind,
             message: message.into(),
+            exit_code_override: None,
         }
     }
 
@@ -64,12 +66,24 @@ impl AppError {
         Self::new(ErrorKind::Usage, message)
     }
 
+    pub fn external(command: impl fmt::Display, status: ExitStatus) -> Self {
+        let exit_code = child_exit_code(status);
+        Self {
+            kind: ErrorKind::External,
+            message: format!("{command} exited with status {exit_code}"),
+            exit_code_override: Some(exit_code),
+        }
+    }
+
     pub const fn kind(&self) -> ErrorKind {
         self.kind
     }
 
     pub const fn exit_code(&self) -> i32 {
-        self.kind.exit_code()
+        match self.exit_code_override {
+            Some(code) => code,
+            None => self.kind.exit_code(),
+        }
     }
 
     pub fn message(&self) -> &str {

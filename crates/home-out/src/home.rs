@@ -1,4 +1,6 @@
+use crate::chezmoi::Chezmoi;
 use eden_core::atomic::{AtomicWrite, atomic_write, atomic_write_many};
+use eden_core::lock::{LockKind, ShortLock};
 use eden_core::safe_fs::{
     DirectoryHandle, ensure_owned_directory, validate_canonical_path, validate_nfs_local_home,
     validate_owned_directory, validate_owned_regular_file,
@@ -132,6 +134,81 @@ pub fn init(account_home: &Path, xdg_data_home: &Path, local_home: &Path) -> App
             state.seeded_files.len()
         ))
     }
+}
+
+pub fn apply_from_environment(
+    local_home_override: Option<&Path>,
+    force: bool,
+    dry_run: bool,
+) -> AppResult<String> {
+    let local_home = match local_home_override {
+        Some(path) => path.to_path_buf(),
+        None => environment_path("HOME", None)?,
+    };
+    let local_home = validate_owned_directory(&local_home).map_err(AppError::from)?;
+    let state_file = local_home.join(".local/state/home-out/init.json");
+    let state = load_state(&state_file)?;
+    validate_apply_state(&state, &local_home)?;
+    apply_with_chezmoi(&state, &local_home, &Chezmoi::from_path(), force, dry_run)
+}
+
+fn apply_with_chezmoi(
+    state: &InitState,
+    local_home: &Path,
+    chezmoi: &Chezmoi,
+    force: bool,
+    dry_run: bool,
+) -> AppResult<String> {
+    validate_apply_state(state, local_home)?;
+    let state_file = local_home.join(".local/state/home-out/init.json");
+    let lock_path = state_file
+        .parent()
+        .expect("state file path has a parent")
+        .join(".apply.lock");
+    let lock =
+        ShortLock::acquire(&lock_path, LockKind::Apply, "home-out").map_err(AppError::from)?;
+    let apply = chezmoi.apply(state, force, dry_run);
+    match (apply, lock.release()) {
+        (Ok(()), Ok(())) => Ok(if dry_run {
+            "home-out apply dry-run completed".to_owned()
+        } else {
+            "home-out apply completed".to_owned()
+        }),
+        (Err(original), Ok(())) => Err(original),
+        (Ok(()), Err(release)) => Err(AppError::new(
+            ErrorKind::System,
+            format!("home-out apply completed but apply lock release failed: {release}"),
+        )),
+        (Err(original), Err(release)) => Err(AppError::new(
+            ErrorKind::System,
+            format!("{original}; apply lock release also failed: {release}"),
+        )),
+    }
+}
+
+fn validate_apply_state(state: &InitState, local_home: &Path) -> AppResult {
+    validate_nfs_local_home(&state.account_home, local_home).map_err(AppError::from)?;
+    if state.local_home != local_home {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "local home does not match initialization: {} != {}",
+                state.local_home.display(),
+                local_home.display()
+            ),
+        ));
+    }
+    validate_owned_directory(&state.source).map_err(AppError::from)?;
+    validate_owned_directory(&state.cache).map_err(AppError::from)?;
+    let state_parent = state
+        .persistent_state
+        .parent()
+        .ok_or_else(|| AppError::new(ErrorKind::User, "persistent state path has no parent"))?;
+    validate_owned_directory(state_parent).map_err(AppError::from)?;
+    if state.persistent_state.exists() {
+        validate_owned_regular_file(&state.persistent_state).map_err(AppError::from)?;
+    }
+    Ok(())
 }
 
 fn seed_source(account_home: &Path, source: &Path) -> AppResult<Vec<String>> {
@@ -445,5 +522,71 @@ mod tests {
 
         assert!(local_home.is_dir());
         assert!(String::from_utf8(prompt).unwrap().contains("Create"));
+    }
+
+    #[test]
+    fn concurrent_apply_is_rejected_without_running_chezmoi() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        init(&account_home, &xdg_data_home, &local_home).unwrap();
+        let state = load_state(&local_home.join(".local/state/home-out/init.json")).unwrap();
+        let lock = ShortLock::acquire(
+            &local_home.join(".local/state/home-out/.apply.lock"),
+            LockKind::Apply,
+            "home-out",
+        )
+        .unwrap();
+        let fake = context.fake_command("chezmoi", "printf 'should not run' >&2; exit 99");
+
+        let error =
+            apply_with_chezmoi(&state, &local_home, &Chezmoi::new(fake), false, false).unwrap_err();
+
+        assert_eq!(error.exit_code(), 1);
+        lock.release().unwrap();
+    }
+
+    #[test]
+    fn source_edits_are_applied_on_each_run_and_force_is_forwarded() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        std::fs::write(account_home.join(".bashrc"), b"first").unwrap();
+        init(&account_home, &xdg_data_home, &local_home).unwrap();
+        let state = load_state(&local_home.join(".local/state/home-out/init.json")).unwrap();
+        let log = context.root().join("chezmoi-args");
+        let script = format!(
+            r#"
+if [ "${{1:-}}" = "--version" ]; then
+  printf 'chezmoi version v2.75.0\n'
+  exit 0
+fi
+printf '%s\n' "$*" >> '{}'
+source_path=
+destination_path=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --source) source_path=$2; shift 2 ;;
+    --destination) destination_path=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
+"#,
+            log.display()
+        );
+        let chezmoi = Chezmoi::new(context.fake_command("chezmoi", &script));
+
+        apply_with_chezmoi(&state, &local_home, &chezmoi, true, false).unwrap();
+        assert_eq!(std::fs::read(local_home.join(".bashrc")).unwrap(), b"first");
+        std::fs::write(state.source.join("dot_bashrc"), b"second").unwrap();
+        apply_with_chezmoi(&state, &local_home, &chezmoi, true, false).unwrap();
+        assert_eq!(
+            std::fs::read(local_home.join(".bashrc")).unwrap(),
+            b"second"
+        );
+        assert!(
+            std::fs::read_to_string(log)
+                .unwrap()
+                .contains("--force=true")
+        );
     }
 }

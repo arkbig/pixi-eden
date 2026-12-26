@@ -3,6 +3,7 @@ use eden_core::{AppError, AppResult, report_error};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod chezmoi;
 mod home;
 
 const PROGRAM: &str = "home-out";
@@ -61,7 +62,13 @@ fn run() -> AppResult {
             println!("{}", home::init_from_environment(&args.local_home)?);
             Ok(())
         }
-        Some(Command::Apply(_)) => Err(AppError::not_implemented("apply")),
+        Some(Command::Apply(args)) => {
+            println!(
+                "{}",
+                home::apply_from_environment(args.local_home.as_deref(), args.force, args.dry_run)?
+            );
+            Ok(())
+        }
         Some(Command::Status) => Err(AppError::not_implemented("status")),
         Some(Command::Version) => {
             println!("home-out {}", env!("CARGO_PKG_VERSION"));

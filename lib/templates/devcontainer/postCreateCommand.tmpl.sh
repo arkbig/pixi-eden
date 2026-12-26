@@ -17,6 +17,7 @@ else
     manifest_path="$workspace_dir/pixi.toml"
 fi
 
+# @description Install the project Pixi environment and register its Bash hook.
 install_pixi() {
     local pixi_env="${DEVCONTAINER_PIXI_ENV:-default}"
     local env_args=()
@@ -35,6 +36,7 @@ install_pixi() {
     fi
 }
 
+# @description Run the optional user-maintained post-create script.
 run_local_script() {
     if [ -f "$local_script" ]; then
         /usr/bin/env bash "$local_script"

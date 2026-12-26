@@ -214,10 +214,8 @@ fn run() -> AppResult {
                     Ok(())
                 }
             } else {
-                Err(AppError::not_implemented(format!(
-                    "generate {}",
-                    format!("{:?}", args.format).to_lowercase()
-                )))
+                println!("{}", generate::generate_container(args.format, args.force)?);
+                Ok(())
             }
         }
         Some(Command::Expose(_)) => Err(AppError::not_implemented("expose")),

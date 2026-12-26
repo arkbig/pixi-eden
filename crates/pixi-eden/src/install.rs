@@ -3,6 +3,7 @@ use eden_core::atomic::{
     AtomicWrite, atomic_write, atomic_write_many, remove_verified_regular, restore_verified_backup,
 };
 use eden_core::lease::LeaseRegistry;
+use eden_core::lock::{LockError, LockKind, LockStatus, ShortLock, recover_stale_lock};
 use eden_core::safe_fs::{
     ensure_owned_directory, validate_absolute_path, validate_owned_directory,
     validate_owned_regular_file,
@@ -184,20 +185,32 @@ pub fn install(args: &InstallArgs) -> AppResult<String> {
         )
     })?;
     let paths = resolve_paths(&request)?;
-    recover_install_transaction(&paths)?;
-    let action = select_install_action(args, &paths)?;
-    if action == InstallAction::Initialize {
-        let state =
-            eden_core::state::load(&paths.state_file, &paths.state_dir).map_err(AppError::from)?;
-        ensure_no_global_exposures(&state)?;
+    ensure_owned_directory(&paths.state_dir).map_err(AppError::from)?;
+    let lock_path = paths.state_dir.join(".install.lock");
+    let lock = acquire_installer_lock(&lock_path)?;
+    let result = (|| {
+        recover_install_transaction(&paths)?;
+        let action = select_install_action(args, &paths)?;
+        install_with(
+            &request,
+            &HttpDownloader,
+            DependencySpec::default(),
+            &cli,
+            action,
+        )
+    })();
+    match (result, lock.release()) {
+        (Ok(result), Ok(())) => Ok(result),
+        (Err(original), Ok(())) => Err(original),
+        (Ok(_), Err(release)) => Err(AppError::new(
+            ErrorKind::System,
+            format!("install completed but installer lock release failed: {release}"),
+        )),
+        (Err(original), Err(release)) => Err(AppError::new(
+            original.kind(),
+            format!("{original}; installer lock release also failed: {release}"),
+        )),
     }
-    install_with(
-        &request,
-        &HttpDownloader,
-        DependencySpec::default(),
-        &cli,
-        action,
-    )
 }
 
 pub(crate) fn ensure_no_global_exposures(state: &State) -> AppResult {
@@ -390,12 +403,12 @@ fn install_with(
         let existing = existing
             .as_ref()
             .expect("initialize requires an existing state");
-        Some(
-            LeaseRegistry::new(lease_dir, &request.machine_id, existing.generation)
-                .map_err(AppError::from)?
-                .begin_deletion()
-                .map_err(AppError::from)?,
-        )
+        let deletion = LeaseRegistry::new(lease_dir, &request.machine_id, existing.generation)
+            .map_err(AppError::from)?
+            .begin_deletion()
+            .map_err(AppError::from)?;
+        ensure_no_global_exposures(existing)?;
+        Some(deletion)
     } else {
         None
     };
@@ -425,6 +438,20 @@ fn install_with(
         "Installed Pixi {PIXI_VERSION} and direnv {DIRENV_VERSION} at {}",
         paths.data_dir.display()
     ))
+}
+
+fn acquire_installer_lock(path: &Path) -> AppResult<ShortLock> {
+    match ShortLock::acquire(path, LockKind::State, "installer") {
+        Ok(lock) => Ok(lock),
+        Err(LockError::Unavailable {
+            status: LockStatus::Stale,
+            ..
+        }) => {
+            recover_stale_lock(path).map_err(AppError::from)?;
+            ShortLock::acquire(path, LockKind::State, "installer").map_err(AppError::from)
+        }
+        Err(error) => Err(AppError::from(error)),
+    }
 }
 
 fn resolve_paths(request: &InstallRequest) -> AppResult<InstallPaths> {
@@ -1294,7 +1321,7 @@ mod tests {
     fn initialize_replaces_verified_artifacts_and_increments_generation() {
         let context = TestContext::new();
         let request = request(&context);
-        let pixi = pixi_archive(b"pixi-v2", Path::new("pixi"));
+        let pixi = pixi_archive(b"#!/bin/sh\nprintf '[]\\n'\n", Path::new("pixi"));
         let downloader = FakeDownloader {
             responses: HashMap::from([
                 ("test://pixi", pixi.clone()),
@@ -1348,7 +1375,7 @@ mod tests {
     fn initialize_refuses_a_live_runtime_lease() {
         let context = TestContext::new();
         let request = request(&context);
-        let pixi = pixi_archive(b"pixi-v1", Path::new("pixi"));
+        let pixi = pixi_archive(b"#!/bin/sh\nprintf '[]\\n'\n", Path::new("pixi"));
         let downloader = FakeDownloader {
             responses: HashMap::from([
                 ("test://pixi", pixi.clone()),

@@ -56,7 +56,6 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     } else {
         let state = eden_core::state::load(&state_dir.join("state.json"), &state_dir)
             .map_err(AppError::from)?;
-        crate::install::ensure_no_global_exposures(&state)?;
         manifest_from_state(&state)?
     };
     validate_manifest(&manifest)?;
@@ -70,6 +69,11 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
         .map_err(AppError::from)?;
     recover_requested_lease(args.force_stale_lease.as_deref(), args.yes, &registry)?;
     let deletion = registry.begin_deletion().map_err(AppError::from)?;
+    if state_dir.join("state.json").exists() {
+        let state = eden_core::state::load(&state_dir.join("state.json"), &state_dir)
+            .map_err(AppError::from)?;
+        crate::install::ensure_no_global_exposures(&state)?;
+    }
 
     if !finalized && !manifest_path.exists() {
         let serialized = serde_json::to_vec_pretty(&manifest).map_err(|error| {

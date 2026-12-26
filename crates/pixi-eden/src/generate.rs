@@ -135,25 +135,36 @@ fn dockerfile_outputs(project: &Project) -> Vec<GeneratedFile> {
     } else {
         "pixi install"
     };
-    let copy = if lock_exists {
-        format!(
-            "COPY {} pixi.lock README* LICENSE* ./",
-            project
-                .manifest
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-        )
-    } else {
-        format!(
-            "COPY {} pixi.loc[k] README* LICENSE* ./",
-            project
-                .manifest
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-        )
-    };
+    let mut copy_sources = vec![
+        project
+            .manifest
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    if lock_exists {
+        copy_sources.push("pixi.lock".to_owned());
+    }
+    if let Ok(entries) = fs::read_dir(&project.root) {
+        let mut optional: Vec<_> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                if (name.starts_with("README") || name.starts_with("LICENSE"))
+                    && !name.chars().any(char::is_whitespace)
+                {
+                    Some(name.to_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        optional.sort();
+        copy_sources.extend(optional);
+    }
+    let copy = format!("COPY {} ./", copy_sources.join(" "));
     let dockerfile = DOCKERFILE_TEMPLATE
         .replace(
             "@@PIXI_VERSION_ARG@@",
@@ -666,6 +677,11 @@ mod tests {
             std::fs::read_to_string(root.join("Dockerfile"))
                 .unwrap()
                 .contains("ghcr.io/prefix-dev/pixi:${PIXI_VERSION}-trixie")
+        );
+        assert!(
+            !std::fs::read_to_string(root.join("Dockerfile"))
+                .unwrap()
+                .contains("pixi.loc[k]")
         );
         assert!(!root.join(".dockerignore.bak").exists());
     }

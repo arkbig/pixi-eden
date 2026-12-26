@@ -104,18 +104,9 @@ pub fn init(account_home: &Path, xdg_data_home: &Path, local_home: &Path) -> App
         Vec::new()
     } else {
         ensure_owned_directory(&source).map_err(AppError::from)?;
-        match seed_source(&account_home, &source) {
+        match seed_source(&account_home, &source, marker_existed) {
             Ok(files) => files,
             Err(original) => {
-                if let Err(cleanup) = fs::remove_dir(&source) {
-                    return Err(AppError::new(
-                        ErrorKind::System,
-                        format!(
-                            "{original}; could not remove incomplete source {}: {cleanup}",
-                            source.display()
-                        ),
-                    ));
-                }
                 return Err(original);
             }
         }
@@ -305,7 +296,7 @@ fn validate_apply_state(state: &InitState, local_home: &Path) -> AppResult {
     Ok(())
 }
 
-fn seed_source(account_home: &Path, source: &Path) -> AppResult<Vec<String>> {
+fn seed_source(account_home: &Path, source: &Path, recovering: bool) -> AppResult<Vec<String>> {
     let account = DirectoryHandle::open(account_home).map_err(AppError::from)?;
     let mut files = Vec::new();
     for (shell_name, source_name) in SHELL_FILES {
@@ -344,11 +335,49 @@ fn seed_source(account_home: &Path, source: &Path) -> AppResult<Vec<String>> {
         .iter()
         .map(|(path, contents, _)| AtomicWrite::new(path, contents, 0o600))
         .collect();
+    if recovering {
+        for (path, _, _) in &files {
+            reconcile_seed_backup(path)?;
+        }
+    }
     atomic_write_many(&writes).map_err(AppError::from)?;
+    for (path, _, _) in &files {
+        remove_seed_backup(path)?;
+    }
     Ok(files
         .into_iter()
         .map(|(_, _, shell_name)| shell_name.to_owned())
         .collect())
+}
+
+fn reconcile_seed_backup(path: &Path) -> AppResult {
+    let backup = append_suffix(path, ".bak");
+    if !backup.exists() && fs::symlink_metadata(&backup).is_err() {
+        return Ok(());
+    }
+    if path.exists() || fs::symlink_metadata(path).is_ok() {
+        let hash = eden_core::state::sha256_file(&backup).map_err(AppError::from)?;
+        remove_verified_regular(&backup, &hash).map_err(AppError::from)
+    } else {
+        let hash = eden_core::state::sha256_file(&backup).map_err(AppError::from)?;
+        eden_core::atomic::restore_verified_backup(path, &backup, &hash, None)
+            .map_err(AppError::from)
+    }
+}
+
+fn remove_seed_backup(path: &Path) -> AppResult {
+    let backup = append_suffix(path, ".bak");
+    if !backup.exists() && fs::symlink_metadata(&backup).is_err() {
+        return Ok(());
+    }
+    let hash = eden_core::state::sha256_file(&backup).map_err(AppError::from)?;
+    remove_verified_regular(&backup, &hash).map_err(AppError::from)
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    PathBuf::from(value)
 }
 
 fn validate_source_marker(marker: &Path, source: &Path) -> AppResult {
@@ -605,7 +634,8 @@ mod tests {
 
         assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
         assert!(!xdg_data_home.join("home-out/source/dot_bashrc").exists());
-        assert!(!xdg_data_home.join("home-out/source").exists());
+        assert!(xdg_data_home.join("home-out/source").exists());
+        assert!(xdg_data_home.join("home-out/.source-init-v1").exists());
 
         std::fs::remove_file(account_home.join(".bashrc")).unwrap();
         std::fs::write(account_home.join(".bashrc"), b"unreadable").unwrap();
@@ -615,7 +645,7 @@ mod tests {
         )
         .unwrap();
         assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
-        assert!(!xdg_data_home.join("home-out/source").exists());
+        assert!(xdg_data_home.join("home-out/source").exists());
 
         std::fs::remove_file(account_home.join(".bashrc")).unwrap();
         rustix::fs::mkfifoat(
@@ -625,7 +655,7 @@ mod tests {
         )
         .unwrap();
         assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
-        assert!(!xdg_data_home.join("home-out/source").exists());
+        assert!(xdg_data_home.join("home-out/source").exists());
     }
 
     #[test]
@@ -722,6 +752,8 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
         std::fs::write(account_home.join(".bashrc"), b"seeded").unwrap();
         let management_root = ensure_owned_directory(&xdg_data_home.join("home-out")).unwrap();
         let source = ensure_owned_directory(&management_root.join("source")).unwrap();
+        std::fs::write(source.join("dot_bashrc"), b"partial").unwrap();
+        std::fs::write(source.join("dot_bashrc.bak"), b"older").unwrap();
         atomic_write(AtomicWrite::new(
             &management_root.join(SOURCE_MARKER),
             source.as_os_str().as_encoded_bytes(),
@@ -732,6 +764,7 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
         init(&account_home, &xdg_data_home, &local_home).unwrap();
 
         assert_eq!(std::fs::read(source.join("dot_bashrc")).unwrap(), b"seeded");
+        assert!(!source.join("dot_bashrc.bak").exists());
         assert!(!management_root.join(SOURCE_MARKER).exists());
     }
 

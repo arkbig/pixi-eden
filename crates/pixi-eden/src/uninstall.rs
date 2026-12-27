@@ -2,8 +2,8 @@ use crate::UninstallArgs;
 use eden_core::atomic::{AtomicWrite, atomic_write, quarantine, remove_verified_regular};
 use eden_core::lease::{LeaseRegistry, LeaseStatus};
 use eden_core::safe_fs::{
-    ensure_owned_directory, validate_absolute_path, validate_owned_directory,
-    validate_owned_regular_file,
+    ensure_owned_directory, validate_absolute_path, validate_canonical_path,
+    validate_owned_directory, validate_owned_regular_file,
 };
 use eden_core::state::{State, sha256_file};
 use eden_core::{AppError, AppResult, ErrorKind};
@@ -70,7 +70,7 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     } else {
         None
     };
-    let uninstall_result = uninstall_locked(args, &state_dir);
+    let uninstall_result = uninstall_locked(args, &state_dir, &state);
     let local_release = lock.release();
     let result = match (uninstall_result, local_release) {
         (Ok(result), Ok(())) => {
@@ -106,7 +106,11 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
     }
 }
 
-fn uninstall_locked(args: &UninstallArgs, state_dir: &Path) -> AppResult<UninstallResult> {
+fn uninstall_locked(
+    args: &UninstallArgs,
+    state_dir: &Path,
+    state: &State,
+) -> AppResult<UninstallResult> {
     if env::var_os("PIXI_EDEN_ACTIVE_RUNTIME").is_some() {
         return Err(AppError::new(
             ErrorKind::User,
@@ -121,11 +125,9 @@ fn uninstall_locked(args: &UninstallArgs, state_dir: &Path) -> AppResult<Uninsta
     } else if manifest_path.exists() {
         load_manifest(&manifest_path)?
     } else {
-        let state = eden_core::state::load(&state_dir.join("state.json"), state_dir)
-            .map_err(AppError::from)?;
-        manifest_from_state(&state)?
+        manifest_from_state(state)?
     };
-    validate_manifest(&manifest)?;
+    validate_manifest(&manifest, state)?;
     if !args.yes {
         confirm_uninstall(&manifest, io::stdin().lock(), io::stderr())?;
     }
@@ -137,9 +139,7 @@ fn uninstall_locked(args: &UninstallArgs, state_dir: &Path) -> AppResult<Uninsta
     recover_requested_lease(args.force_stale_lease.as_deref(), args.yes, &registry)?;
     let deletion = registry.begin_deletion().map_err(AppError::from)?;
     if state_dir.join("state.json").exists() {
-        let state = eden_core::state::load(&state_dir.join("state.json"), state_dir)
-            .map_err(AppError::from)?;
-        if let Err(original) = crate::install::ensure_no_global_exposures(&state) {
+        if let Err(original) = crate::install::ensure_no_global_exposures(state) {
             if let Err(cleanup) = deletion.finish() {
                 return Err(AppError::new(
                     ErrorKind::System,
@@ -412,7 +412,7 @@ fn remove_empty_managed_directories(manifest: &UninstallManifest) {
     }
 }
 
-fn validate_manifest(manifest: &UninstallManifest) -> AppResult {
+fn validate_manifest(manifest: &UninstallManifest, state: &State) -> AppResult {
     if manifest.manifest_version != MANIFEST_VERSION {
         return Err(AppError::new(
             ErrorKind::User,
@@ -428,6 +428,43 @@ fn validate_manifest(manifest: &UninstallManifest) -> AppResult {
             "uninstall manifest is incomplete",
         ));
     }
+    if !eden_core::state::machine_id_is_safe(&manifest.machine_id)
+        || manifest.machine_id != state.machine_id
+        || manifest.generation != state.generation
+        || manifest.managed_roots != state.managed_roots
+        || manifest.state_dir != state.state_dir
+        || manifest.state_file != state.state_dir.join("state.json")
+    {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "uninstall manifest does not match the current runtime state",
+        ));
+    }
+    let expected_shared_root = (state.home_mode == eden_core::state::HomeMode::Nfs)
+        .then(|| state.account_home.join(".local/state/pixi-eden-nfs"));
+    if manifest.shared_release_root != expected_shared_root
+        || (manifest.last_nfs_host && expected_shared_root.is_none())
+    {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "uninstall manifest shared release path does not match the current runtime",
+        ));
+    }
+    if manifest.last_nfs_host {
+        let shared_root = manifest.shared_release_root.as_deref().ok_or_else(|| {
+            AppError::new(
+                ErrorKind::User,
+                "last-host uninstall manifest has no shared release root",
+            )
+        })?;
+        if valid_peer_count(shared_root, &state.machine_id, &state.account_home)? != 0 {
+            return Err(AppError::new(
+                ErrorKind::User,
+                "uninstall manifest cannot remove shared releases while peer machines remain",
+            ));
+        }
+    }
+    validate_canonical_path(&manifest.state_dir).map_err(AppError::from)?;
     validate_owned_directory(&manifest.state_dir).map_err(AppError::from)?;
     for root in &manifest.managed_roots {
         if !root.exists() {
@@ -439,6 +476,12 @@ fn validate_manifest(manifest: &UninstallManifest) -> AppResult {
         return Err(AppError::new(
             ErrorKind::User,
             "uninstall manifest state path is inconsistent",
+        ));
+    }
+    if manifest.state_dir != state_dir_from_state(state)? {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "uninstall manifest state directory is inconsistent",
         ));
     }
     for entry in &manifest.entries {
@@ -463,6 +506,14 @@ fn validate_manifest_path(entry: &UninstallEntry, roots: &[PathBuf]) -> AppResul
             .parent()
             .ok_or_else(|| AppError::new(ErrorKind::User, "uninstall path has no parent"))?;
         validate_owned_directory(parent).map_err(AppError::from)?;
+        if let Some(name) = path.file_name() {
+            if matches!(name.to_string_lossy().as_ref(), "." | "..") {
+                return Err(AppError::new(
+                    ErrorKind::User,
+                    "uninstall manifest contains a non-canonical path",
+                ));
+            }
+        }
     }
     if entry.sha256.len() != 64 || !entry.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(AppError::new(
@@ -471,6 +522,10 @@ fn validate_manifest_path(entry: &UninstallEntry, roots: &[PathBuf]) -> AppResul
         ));
     }
     Ok(())
+}
+
+fn state_dir_from_state(state: &State) -> AppResult<PathBuf> {
+    validate_canonical_path(&state.state_dir).map_err(AppError::from)
 }
 
 fn load_manifest(path: &Path) -> AppResult<UninstallManifest> {
@@ -492,7 +547,7 @@ fn load_manifest(path: &Path) -> AppResult<UninstallManifest> {
     })
 }
 
-fn recover_requested_lease(
+pub(crate) fn recover_requested_lease(
     lease_id: Option<&str>,
     assume_yes: bool,
     registry: &LeaseRegistry,
@@ -514,7 +569,10 @@ fn recover_requested_lease(
         .ok_or_else(|| {
             AppError::new(ErrorKind::User, format!("lease was not found: {lease_id}"))
         })?;
-    if lease.status != LeaseStatus::Stale {
+    if !matches!(
+        lease.status,
+        LeaseStatus::Stale | LeaseStatus::PidReuseSuspected
+    ) {
         return Err(AppError::new(
             ErrorKind::User,
             format!(
@@ -624,6 +682,7 @@ fn completion_marker(state_dir: &Path, index: usize) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eden_core::state::{Artifact, HomeMode, STATE_VERSION};
     use eden_test_support::TestContext;
 
     fn manifest(context: &TestContext) -> UninstallManifest {
@@ -656,6 +715,84 @@ mod tests {
             shared_release_root: None,
             last_nfs_host: false,
         }
+    }
+
+    fn state_for_manifest(context: &TestContext, manifest: &UninstallManifest) -> State {
+        let root = context.root();
+        let artifact = |name: &str| Artifact {
+            path: root.join(name),
+            sha256: "0".repeat(64),
+            owner_uid: eden_core::safe_fs::current_uid(),
+        };
+        State {
+            state_version: STATE_VERSION,
+            machine_id: manifest.machine_id.clone(),
+            home_mode: if manifest.shared_release_root.is_some() {
+                HomeMode::Nfs
+            } else {
+                HomeMode::Local
+            },
+            account_home: context.home().to_path_buf(),
+            local_home: root.join("local-home"),
+            data_dir: root.join("data"),
+            config_dir: root.join("config"),
+            state_dir: manifest.state_dir.clone(),
+            pixi_home: root.join("pixi"),
+            binary: artifact("binary"),
+            launcher: artifact("launcher"),
+            runtime_artifact: artifact("runtime"),
+            pixi: artifact("pixi-bin"),
+            direnv: artifact("direnv"),
+            generation: manifest.generation,
+            release: None,
+            managed_roots: manifest.managed_roots.clone(),
+        }
+    }
+
+    #[test]
+    fn manifest_must_match_current_runtime_identity_and_managed_roots() {
+        let context = TestContext::new();
+        let manifest = manifest(&context);
+        let state = state_for_manifest(&context, &manifest);
+
+        validate_manifest(&manifest, &state).unwrap();
+
+        let mut tampered = manifest.clone();
+        tampered.machine_id = "other-machine".to_owned();
+        assert!(validate_manifest(&tampered, &state).is_err());
+
+        let mut tampered = manifest.clone();
+        tampered.generation += 1;
+        assert!(validate_manifest(&tampered, &state).is_err());
+
+        let mut tampered = manifest;
+        tampered.managed_roots.push(context.home().to_path_buf());
+        assert!(validate_manifest(&tampered, &state).is_err());
+    }
+
+    #[test]
+    fn last_host_manifest_fails_closed_for_an_unknown_peer() {
+        let context = TestContext::new();
+        let mut manifest = manifest(&context);
+        let shared_root = context.home().join(".local/state/pixi-eden-nfs");
+        let machines = shared_root.join("machines");
+        let state_dir = machines.join("test-machine");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(machines.join("peer-host")).unwrap();
+        let state_file = state_dir.join("state.json");
+        manifest.state_file = state_file.clone();
+        manifest.state_dir = state_dir.clone();
+        manifest.managed_roots = vec![state_dir.clone()];
+        manifest.entries = vec![UninstallEntry {
+            original: state_file.clone(),
+            quarantine: quarantine_path(&state_file, manifest.generation),
+            sha256: "0".repeat(64),
+        }];
+        manifest.shared_release_root = Some(shared_root);
+        manifest.last_nfs_host = true;
+        let state = state_for_manifest(&context, &manifest);
+
+        assert!(validate_manifest(&manifest, &state).is_err());
     }
 
     #[test]
@@ -710,7 +847,7 @@ mod tests {
     #[test]
     fn last_host_cleanup_is_deferred_until_shared_lock_release() {
         let context = TestContext::new();
-        let shared_root = context.root().join("shared");
+        let shared_root = context.home().join(".local/state/pixi-eden-nfs");
         let state_dir = shared_root.join("machines/test-machine");
         std::fs::create_dir_all(&state_dir).unwrap();
         let state_file = state_dir.join("state.json");
@@ -732,12 +869,14 @@ mod tests {
         .unwrap();
         let lock = crate::nfs::acquire_operation_lock(&shared_root).unwrap();
 
+        let state = state_for_manifest(&context, &manifest);
         let result = uninstall_locked(
             &UninstallArgs {
                 yes: true,
                 force_stale_lease: None,
             },
             &state_dir,
+            &state,
         )
         .unwrap();
 

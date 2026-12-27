@@ -84,7 +84,7 @@ fn expose_with_state(args: &ExposeArgs, state: &State) -> AppResult<String> {
 
 pub fn unexpose(path: &Path) -> AppResult<String> {
     let state = state_from_environment()?;
-    unexpose_with_state(path, &state)
+    with_management_lease(&state, || unexpose_with_state(path, &state))
 }
 
 fn unexpose_with_state(path: &Path, state: &State) -> AppResult<String> {
@@ -115,34 +115,40 @@ fn unexpose_with_state(path: &Path, state: &State) -> AppResult<String> {
             ),
         ));
     }
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
-        AppError::new(
-            ErrorKind::User,
-            format!("could not inspect exposure {}: {error}", path.display()),
-        )
-    })?;
-    if !metadata.file_type().is_symlink() {
-        return Err(AppError::new(
-            ErrorKind::User,
-            format!("exposure is not a symlink: {}", path.display()),
-        ));
-    }
-    let actual_target = fs::read_link(path).map_err(|error| {
-        AppError::new(
-            ErrorKind::User,
-            format!("could not read exposure target {}: {error}", path.display()),
-        )
-    })?;
-    let expected_launcher = record.launcher.as_ref().unwrap_or(&record.target);
-    if actual_target != *expected_launcher {
-        return Err(AppError::new(
-            ErrorKind::User,
-            format!(
-                "symlink target changed; refusing to remove: {}",
-                path.display()
-            ),
-        ));
-    }
+    let remove_link = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let actual_target = fs::read_link(path).map_err(|error| {
+                AppError::new(
+                    ErrorKind::User,
+                    format!("could not read exposure target {}: {error}", path.display()),
+                )
+            })?;
+            let expected_launcher = record.launcher.as_ref().unwrap_or(&record.target);
+            if actual_target != *expected_launcher {
+                return Err(AppError::new(
+                    ErrorKind::User,
+                    format!(
+                        "symlink target changed; refusing to remove: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            true
+        }
+        Ok(_) => {
+            return Err(AppError::new(
+                ErrorKind::User,
+                format!("exposure is not a symlink: {}", path.display()),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(AppError::new(
+                ErrorKind::User,
+                format!("could not inspect exposure {}: {error}", path.display()),
+            ));
+        }
+    };
     if let Some(launcher) = &record.launcher {
         let launcher_hash = record.launcher_sha256.as_deref().ok_or_else(|| {
             AppError::new(
@@ -160,12 +166,14 @@ fn unexpose_with_state(path: &Path, state: &State) -> AppResult<String> {
             ));
         }
     }
-    fs::remove_file(path).map_err(|error| {
-        AppError::new(
-            ErrorKind::System,
-            format!("could not remove exposure {}: {error}", path.display()),
-        )
-    })?;
+    if remove_link {
+        fs::remove_file(path).map_err(|error| {
+            AppError::new(
+                ErrorKind::System,
+                format!("could not remove exposure {}: {error}", path.display()),
+            )
+        })?;
+    }
     let record_hash = sha256_file(&record_path).map_err(AppError::from)?;
     remove_verified_regular(&record_path, &record_hash).map_err(AppError::from)?;
     Ok(format!("Removed exposure {}", path.display()))
@@ -907,6 +915,56 @@ mod tests {
     }
 
     #[test]
+    fn unexpose_can_resume_after_symlink_removal() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let destination = context.root().join("dest/retry-tool");
+        ensure_owned_directory(destination.parent().unwrap()).unwrap();
+        expose_symlink(
+            &state,
+            "docker-buildx",
+            "build-env",
+            &destination,
+            &state.pixi_home.join("bin/docker-buildx"),
+        )
+        .unwrap();
+        let record_path = record_path(&destination).unwrap();
+        fs::remove_file(&destination).unwrap();
+
+        unexpose_with_state(&destination, &state).unwrap();
+
+        assert!(!record_path.exists());
+    }
+
+    #[test]
+    fn unexpose_holds_a_management_lease() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let destination = context.root().join("dest/leased-tool");
+        ensure_owned_directory(destination.parent().unwrap()).unwrap();
+        expose_symlink(
+            &state,
+            "docker-buildx",
+            "build-env",
+            &destination,
+            &state.pixi_home.join("bin/docker-buildx"),
+        )
+        .unwrap();
+
+        with_management_lease(&state, || {
+            let registry = LeaseRegistry::new(
+                state.state_dir.join("leases"),
+                &state.machine_id,
+                state.generation,
+            )
+            .unwrap();
+            assert_eq!(registry.list().unwrap()[0].kind, LeaseKind::Management);
+            unexpose_with_state(&destination, &state)
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn refuses_existing_destination_and_changed_symlink() {
         let context = TestContext::new();
         let state = state(&context);
@@ -1068,6 +1126,11 @@ mod tests {
         ];
         let normalized = docker_plugin_arguments("docker-buildx", &docker_arguments);
         assert_eq!(normalized[0], "version");
+
+        let launcher = record.launcher.as_ref().unwrap();
+        fs::write(launcher, b"modified launcher").unwrap();
+        assert!(unexpose_with_state(&destination, &state).is_err());
+        assert_eq!(fs::read_link(&destination).unwrap(), launcher.clone());
     }
 
     #[test]

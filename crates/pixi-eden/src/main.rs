@@ -39,6 +39,9 @@ enum Command {
     Run(RunArgs),
     /// Print shell activation code.
     Hook(HookArgs),
+    /// Register the current shell as an active runtime parent.
+    #[command(name = "hook-lease-acquire", hide = true)]
+    HookLeaseAcquire(HookLeaseAcquireArgs),
     /// Generate a project integration.
     Generate(GenerateArgs),
     /// Expose a verified Pixi Global command.
@@ -75,6 +78,9 @@ struct InstallArgs {
     /// Reinstall strategy for an existing Rust state.
     #[arg(long, value_enum, value_name = "MODE")]
     reinstall_mode: Option<ReinstallMode>,
+    /// Explicitly recover one stale lease before initialization.
+    #[arg(long, value_name = "LEASE_ID")]
+    force_stale_lease: Option<String>,
     /// Explicit confirmation required to initialize an existing installation.
     #[arg(long)]
     confirm_initialize: bool,
@@ -119,6 +125,14 @@ struct HookArgs {
     /// Shell that will evaluate the activation code.
     #[arg(value_enum)]
     shell: Shell,
+}
+
+#[derive(Debug, Args)]
+struct HookLeaseAcquireArgs {
+    #[arg(long, value_name = "PID")]
+    pid: u32,
+    #[arg(long, value_name = "LEASE_ID")]
+    existing_lease_id: String,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -197,6 +211,13 @@ fn run() -> AppResult {
         Some(Command::Run(args)) => runtime::run(&args.command),
         Some(Command::Hook(args)) => {
             print!("{}", runtime::hook(args.shell)?);
+            Ok(())
+        }
+        Some(Command::HookLeaseAcquire(args)) => {
+            println!(
+                "{}",
+                runtime::acquire_hook_parent_lease(args.pid, &args.existing_lease_id)?
+            );
             Ok(())
         }
         Some(Command::Generate(args)) => {

@@ -156,6 +156,11 @@ struct InstallTransactionPayload<'a> {
 }
 
 pub fn install(args: &InstallArgs) -> AppResult<String> {
+    if args.force_stale_lease.is_some() && args.reinstall_mode != Some(ReinstallMode::Initialize) {
+        return Err(AppError::usage(
+            "--force-stale-lease requires --reinstall-mode initialize",
+        ));
+    }
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Err(AppError::new(
             ErrorKind::System,
@@ -230,12 +235,14 @@ pub fn install(args: &InstallArgs) -> AppResult<String> {
     let result = (|| {
         recover_install_transaction(&paths)?;
         let action = select_install_action(args, &paths)?;
-        install_with(
+        install_with_recovery(
             &request,
             &HttpDownloader,
             DependencySpec::default(),
             &cli,
             action,
+            args.force_stale_lease.as_deref(),
+            args.yes,
         )
     })();
     match (result, lock.release()) {
@@ -288,12 +295,25 @@ pub(crate) fn ensure_no_global_exposures(state: &State) -> AppResult {
     Ok(())
 }
 
+#[cfg(test)]
 fn install_with(
     request: &InstallRequest,
     downloader: &impl Downloader,
     spec: DependencySpec,
     cli: &[u8],
     action: InstallAction,
+) -> AppResult<String> {
+    install_with_recovery(request, downloader, spec, cli, action, None, false)
+}
+
+fn install_with_recovery(
+    request: &InstallRequest,
+    downloader: &impl Downloader,
+    spec: DependencySpec,
+    cli: &[u8],
+    action: InstallAction,
+    force_stale_lease: Option<&str>,
+    assume_yes: bool,
 ) -> AppResult<String> {
     let operation_lock = if request.home_mode == StateHomeMode::Nfs {
         let paths = resolve_paths(request)?;
@@ -306,7 +326,15 @@ fn install_with(
     } else {
         None
     };
-    let result = install_with_locked(request, downloader, spec, cli, action);
+    let result = install_with_locked(
+        request,
+        downloader,
+        spec,
+        cli,
+        action,
+        force_stale_lease,
+        assume_yes,
+    );
     match (
         result,
         operation_lock.map(|lock| lock.release()).transpose(),
@@ -329,6 +357,8 @@ fn install_with_locked(
     spec: DependencySpec,
     cli: &[u8],
     action: InstallAction,
+    force_stale_lease: Option<&str>,
+    assume_yes: bool,
 ) -> AppResult<String> {
     let paths = resolve_paths(request)?;
     recover_install_transaction(&paths)?;
@@ -559,10 +589,10 @@ fn install_with_locked(
         let existing = existing
             .as_ref()
             .expect("initialize requires an existing state");
-        let deletion = LeaseRegistry::new(lease_dir, &request.machine_id, existing.generation)
-            .map_err(AppError::from)?
-            .begin_deletion()
+        let registry = LeaseRegistry::new(lease_dir, &request.machine_id, existing.generation)
             .map_err(AppError::from)?;
+        crate::uninstall::recover_requested_lease(force_stale_lease, assume_yes, &registry)?;
+        let deletion = registry.begin_deletion().map_err(AppError::from)?;
         if let Err(original) = ensure_no_global_exposures(existing) {
             if let Err(cleanup) = deletion.finish() {
                 return Err(AppError::new(
@@ -1232,9 +1262,18 @@ fn resolve_machine_id(requested: Option<&str>) -> AppResult<String> {
     let machine_id = if let Some(value) = requested {
         value.to_owned()
     } else if let Ok(value) = fs::read_to_string("/etc/machine-id") {
-        value.trim().to_owned()
+        let value = value.trim();
+        if value.is_empty() {
+            eden_core::state::fallback_machine_id().ok_or_else(|| {
+                AppError::usage("set --machine-id because no stable host identity is available")
+            })?
+        } else {
+            value.to_owned()
+        }
     } else {
-        format!("fallback-{}", current_uid())
+        eden_core::state::fallback_machine_id().ok_or_else(|| {
+            AppError::usage("set --machine-id because no stable host identity is available")
+        })?
     };
     if !machine_id_is_safe(&machine_id) {
         return Err(AppError::usage(format!("unsafe machine ID: {machine_id}")));
@@ -1543,6 +1582,7 @@ mod tests {
             pixi_home: None,
             yes: true,
             reinstall_mode: None,
+            force_stale_lease: None,
             confirm_initialize: false,
         };
 
@@ -1707,6 +1747,39 @@ mod tests {
         );
         assert_eq!(fs::read(paths.binary_path).unwrap(), before);
         lease.release().unwrap();
+    }
+
+    #[test]
+    fn explicit_stale_lease_recovery_removes_only_the_requested_lease() {
+        let context = TestContext::new();
+        let lease_dir = ensure_owned_directory(&context.root().join("leases")).unwrap();
+        let registry = LeaseRegistry::new(&lease_dir, "test-machine", 1).unwrap();
+        let stale = registry
+            .acquire(eden_core::lease::LeaseKind::Shell)
+            .unwrap();
+        let stale_id = stale.record().lease_id.clone();
+        let stale_path = lease_dir.join(format!("{stale_id}.json"));
+        let mut stale_record = stale.record().clone();
+        stale_record.pid = 999_999_999;
+        stale_record.process_start_ticks = 1;
+        std::fs::write(&stale_path, serde_json::to_vec(&stale_record).unwrap()).unwrap();
+        std::mem::forget(stale);
+        let other = registry
+            .acquire(eden_core::lease::LeaseKind::Shell)
+            .unwrap();
+        let other_id = other.record().lease_id.clone();
+        let other_path = lease_dir.join(format!("{other_id}.json"));
+        let mut other_record = other.record().clone();
+        other_record.pid = 999_999_998;
+        other_record.process_start_ticks = 1;
+        std::fs::write(&other_path, serde_json::to_vec(&other_record).unwrap()).unwrap();
+        std::mem::forget(other);
+
+        crate::uninstall::recover_requested_lease(Some(&stale_id), true, &registry).unwrap();
+
+        let remaining = registry.list().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].lease_id, other_id);
     }
 
     #[test]

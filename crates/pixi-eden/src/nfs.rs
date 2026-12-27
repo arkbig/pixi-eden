@@ -15,6 +15,8 @@ const FORMAT: &str = "pixi-eden-rust-release-v1";
 pub struct ReleaseManifest {
     format: String,
     version: String,
+    target_os: String,
+    target_arch: String,
     binary_sha256: String,
 }
 
@@ -75,24 +77,39 @@ fn publish_locked(
     version: &str,
     cli: &[u8],
 ) -> AppResult<SharedRelease> {
-    if let Ok(current) = read_current(shared_root) {
-        if current.current_version == version {
-            let current_binary = current.release_dir.join("pixi-eden");
-            if fs::read(&current_binary).map_err(|error| {
-                AppError::new(
-                    ErrorKind::System,
-                    format!("could not read {}: {error}", current_binary.display()),
-                )
-            })? != cli
-            {
-                return Err(AppError::new(
-                    ErrorKind::User,
-                    format!(
-                        "shared release version {version} already exists with a different manifest"
-                    ),
-                ));
+    validate_release_version(version)?;
+    let current_path = shared_root.join("current.json");
+    match fs::symlink_metadata(&current_path) {
+        Ok(_) => {
+            let current = read_current(shared_root)?;
+            if current.current_version == version {
+                let current_binary = current.release_dir.join("pixi-eden");
+                if fs::read(&current_binary).map_err(|error| {
+                    AppError::new(
+                        ErrorKind::System,
+                        format!("could not read {}: {error}", current_binary.display()),
+                    )
+                })? != cli
+                {
+                    return Err(AppError::new(
+                        ErrorKind::User,
+                        format!(
+                            "shared release version {version} already exists with a different manifest"
+                        ),
+                    ));
+                }
+                return Ok(current);
             }
-            return Ok(current);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(AppError::new(
+                ErrorKind::System,
+                format!(
+                    "could not inspect current NFS release {}: {error}",
+                    current_path.display()
+                ),
+            ));
         }
     }
     let binary_hash = sha256_bytes(cli);
@@ -100,6 +117,8 @@ fn publish_locked(
     let manifest = ReleaseManifest {
         format: FORMAT.to_owned(),
         version: version.to_owned(),
+        target_os: std::env::consts::OS.to_owned(),
+        target_arch: std::env::consts::ARCH.to_owned(),
         binary_sha256: binary_hash,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| {
@@ -143,7 +162,6 @@ fn publish_locked(
         current_manifest_sha256: manifest_hash,
         release_dir,
     };
-    let current_path = shared_root.join("current.json");
     atomic_write(AtomicWrite::new(
         &current_path,
         &serde_json::to_vec_pretty(&selected).map_err(|error| {
@@ -166,6 +184,31 @@ fn publish_locked(
 }
 
 pub fn read_current(shared_root: &Path) -> AppResult<SharedRelease> {
+    let canonical_root = shared_root.canonicalize().map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!(
+                "could not canonicalize NFS shared root {}: {error}",
+                shared_root.display()
+            ),
+        )
+    })?;
+    let release_store = canonical_root.join("releases");
+    let canonical_release_store = release_store.canonicalize().map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!(
+                "could not canonicalize NFS release store {}: {error}",
+                release_store.display()
+            ),
+        )
+    })?;
+    if canonical_release_store != release_store {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "NFS release store is not a canonical directory",
+        ));
+    }
     let path = shared_root.join("current.json");
     validate_owned_regular_file(&path).map_err(AppError::from)?;
     let selected: SharedRelease = serde_json::from_slice(&fs::read(&path).map_err(|error| {
@@ -180,6 +223,23 @@ pub fn read_current(shared_root: &Path) -> AppResult<SharedRelease> {
             format!("invalid NFS current release {}: {error}", path.display()),
         )
     })?;
+    let canonical_release_dir = selected.release_dir.canonicalize().map_err(|error| {
+        AppError::new(
+            ErrorKind::User,
+            format!(
+                "invalid NFS current release directory {}: {error}",
+                selected.release_dir.display()
+            ),
+        )
+    })?;
+    if canonical_release_dir != selected.release_dir
+        || canonical_release_dir.parent() != Some(canonical_release_store.as_path())
+    {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "NFS current release directory is outside the canonical release store",
+        ));
+    }
     let manifest_path = selected.release_dir.join("manifest.json");
     let actual = sha256_file(&manifest_path).map_err(AppError::from)?;
     if actual != selected.current_manifest_sha256 {
@@ -188,10 +248,23 @@ pub fn read_current(shared_root: &Path) -> AppResult<SharedRelease> {
             "NFS current release manifest hash mismatch",
         ));
     }
-    validate_release_binary(
+    let manifest = validate_release_binary(
         &selected.release_dir,
         &selected.release_dir.join("pixi-eden"),
     )?;
+    let expected_release_name = format!("{}-{}", manifest.version, manifest.binary_sha256);
+    if selected.current_version != manifest.version
+        || selected
+            .release_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some(expected_release_name.as_str())
+    {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "NFS current release path or version does not match its manifest",
+        ));
+    }
     Ok(selected)
 }
 
@@ -521,7 +594,14 @@ fn live_release_versions(shared_root: &Path, account_home: &Path) -> AppResult<V
 
 fn validate_release(release_dir: &Path, expected_cli: &[u8]) -> AppResult {
     let binary = release_dir.join("pixi-eden");
-    validate_release_binary(release_dir, &binary)?;
+    let manifest = validate_release_binary(release_dir, &binary)?;
+    let expected_name = format!("{}-{}", manifest.version, manifest.binary_sha256);
+    if release_dir.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str()) {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!("invalid immutable release path: {}", release_dir.display()),
+        ));
+    }
     if fs::read(&binary).map_err(|error| {
         AppError::new(
             ErrorKind::System,
@@ -537,7 +617,7 @@ fn validate_release(release_dir: &Path, expected_cli: &[u8]) -> AppResult {
     Ok(())
 }
 
-fn validate_release_binary(release_dir: &Path, binary: &Path) -> AppResult {
+fn validate_release_binary(release_dir: &Path, binary: &Path) -> AppResult<ReleaseManifest> {
     validate_owned_regular_file(binary).map_err(AppError::from)?;
     let manifest_path = release_dir.join("manifest.json");
     validate_owned_regular_file(&manifest_path).map_err(AppError::from)?;
@@ -554,12 +634,29 @@ fn validate_release_binary(release_dir: &Path, binary: &Path) -> AppResult {
                 format!("invalid release manifest: {error}"),
             )
         })?;
+    validate_release_version(&manifest.version)?;
     if manifest.format != FORMAT
+        || manifest.target_os != std::env::consts::OS
+        || manifest.target_arch != std::env::consts::ARCH
         || manifest.binary_sha256 != sha256_file(binary).map_err(AppError::from)?
     {
         return Err(AppError::new(
             ErrorKind::User,
             format!("invalid immutable release: {}", release_dir.display()),
+        ));
+    }
+    Ok(manifest)
+}
+
+fn validate_release_version(version: &str) -> AppResult {
+    if version.is_empty()
+        || !version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-'))
+    {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!("invalid NFS release version: {version}"),
         ));
     }
     Ok(())
@@ -655,6 +752,37 @@ mod tests {
         let release = publish(&shared, "0.10.0", b"binary-v1").unwrap();
         std::fs::write(release.release_dir.join("manifest.json"), b"{}").unwrap();
 
+        assert!(read_current(&shared).is_err());
+    }
+
+    #[test]
+    fn publish_does_not_replace_a_corrupt_current_pointer() {
+        let context = TestContext::new();
+        let shared = context.root().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        publish(&shared, "0.10.0", b"binary-v1").unwrap();
+        std::fs::write(shared.join("current.json"), b"{}").unwrap();
+
+        assert!(publish(&shared, "0.11.0", b"binary-v2").is_err());
+        assert_eq!(fs::read(shared.join("current.json")).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn current_release_must_be_a_canonical_child_with_matching_version() {
+        let context = TestContext::new();
+        let shared = context.root().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let release = publish(&shared, "0.10.0", b"binary-v1").unwrap();
+        let current_path = shared.join("current.json");
+
+        let mut selected = release.clone();
+        selected.release_dir = context.root().join("outside");
+        std::fs::write(&current_path, serde_json::to_vec(&selected).unwrap()).unwrap();
+        assert!(read_current(&shared).is_err());
+
+        selected = release;
+        selected.current_version = "0.11.0".to_owned();
+        std::fs::write(&current_path, serde_json::to_vec(&selected).unwrap()).unwrap();
         assert!(read_current(&shared).is_err());
     }
 

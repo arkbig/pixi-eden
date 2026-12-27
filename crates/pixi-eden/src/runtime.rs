@@ -285,6 +285,10 @@ pub fn activation_from_environment(
     shell: Shell,
 ) -> AppResult<String> {
     let mut output = activation_exports(runtime)?;
+    output.push_str(
+        "PIXI_EDEN_HOOK_LEASE_ID=\"$(pixi-eden hook-lease-acquire --pid \"$$\" --existing-lease-id \"${PIXI_EDEN_HOOK_LEASE_ID-}\")\" || return 1\n\
+export PIXI_EDEN_HOOK_LEASE_ID\n",
+    );
     let direnv_shell = match shell {
         Shell::Bash => "bash",
         Shell::Zsh => "zsh",
@@ -294,6 +298,31 @@ pub fn activation_from_environment(
     output.push_str(direnv_shell);
     output.push_str(")\"\nfi\n");
     Ok(output)
+}
+
+pub fn acquire_hook_parent_lease(pid: u32, existing_lease_id: &str) -> AppResult<String> {
+    let state = state_from_environment()?;
+    if env::var_os("PIXI_EDEN_ACTIVE_RUNTIME").is_none() {
+        return Err(AppError::new(
+            ErrorKind::User,
+            "hook parent lease requires an active PixiEden runtime",
+        ));
+    }
+    let lease_dir =
+        ensure_owned_directory(&state.state_dir.join("leases")).map_err(AppError::from)?;
+    let registry = LeaseRegistry::new(lease_dir, &state.machine_id, state.generation)
+        .map_err(AppError::from)?;
+    if !existing_lease_id.is_empty()
+        && registry
+            .has_live_hook_parent_lease(existing_lease_id, pid)
+            .map_err(AppError::from)?
+    {
+        return Ok(existing_lease_id.to_owned());
+    }
+    let lease = registry
+        .acquire_for_process(LeaseKind::HookParent, pid)
+        .map_err(AppError::from)?;
+    Ok(lease.record().lease_id.clone())
 }
 
 pub(crate) fn activation_exports(runtime: &RuntimeEnvironment) -> AppResult<String> {
@@ -354,6 +383,7 @@ pub fn state_location_from_environment() -> AppResult<(PathBuf, PathBuf, bool)> 
                 .ok()
                 .map(|value| value.trim().to_owned())
         })
+        .or_else(eden_core::state::fallback_machine_id)
         .ok_or_else(|| {
             AppError::new(
                 ErrorKind::System,
@@ -731,7 +761,25 @@ mod tests {
                 Shell::Zsh => "direnv hook zsh",
             };
             assert!(activation.contains(expected));
+            let mut process = Command::new("bash")
+                .args(["-n"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            process
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(activation.as_bytes())
+                .unwrap();
+            assert!(process.wait().unwrap().success());
         }
+        let bash_activation = activation_from_environment(&runtime, Shell::Bash).unwrap();
+        assert!(bash_activation.contains("hook-lease-acquire"));
+        assert!(bash_activation.contains("--pid \"$$\""));
     }
 
     #[test]

@@ -261,13 +261,13 @@ fn commit_with(
     let mut committed = 0;
     let result = (|| -> Result<(), SafeFsError> {
         for (index, entry) in staged.iter_mut().enumerate() {
-            if entry.original.is_some() {
+            if let Some(original) = entry.original.as_ref() {
                 hook(CommitStep::BeforeBackup, index)?;
                 verify_file_at(
                     &entry.handle,
                     &entry.destination_name,
                     &entry.destination,
-                    entry.original.as_ref().expect("original stat exists"),
+                    original,
                     entry
                         .original_sha256
                         .as_deref()
@@ -286,7 +286,7 @@ fn commit_with(
                     &entry.handle,
                     &entry.backup_name,
                     &entry.parent.join(&entry.backup_name),
-                    entry.original.as_ref().expect("original stat exists"),
+                    original,
                     entry
                         .original_sha256
                         .as_deref()
@@ -297,7 +297,7 @@ fn commit_with(
                     &entry.handle,
                     &entry.backup_name,
                     &entry.parent.join(&entry.backup_name),
-                    entry.original.as_ref().expect("original stat exists"),
+                    original,
                     entry
                         .original_sha256
                         .as_deref()

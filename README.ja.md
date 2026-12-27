@@ -19,7 +19,7 @@ PixiEdenは、x86_64 Linux、WSL2、およびNFS共有ホームの非特権サ�
   + Bash / zsh 起動フック（`pixi-eden hook bash|zsh`）
   + 読み取り専用診断（`pixi-eden status`、`pixi-eden version`）
 - 非特権ユーザー向けNFS共有ホーム対応
-  + host-localなpayload、`PIXI_HOME`、キャッシュ、leaseを共有アカウントregistryから分離
+  + host-localなpayload、`PIXI_HOME`、キャッシュを共有アカウントregistryから分離し、machine別lease registryはpeer操作保護のため共有
   + immutableな共有リリース、atomicな`current`切替、host-localのdrift通知
   + `home-out` + `chezmoi`によるdotfiles管理
 - バイナリ埋め込みテンプレートによるプロジェクト連携生成

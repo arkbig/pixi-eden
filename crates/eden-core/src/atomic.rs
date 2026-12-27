@@ -210,13 +210,16 @@ struct StagedWrite {
     temporary_name: PathBuf,
     handle: DirectoryHandle,
     original: Option<Stat>,
+    original_sha256: Option<String>,
     temporary: Option<Stat>,
+    replacement_sha256: String,
     backed_up: bool,
     installed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommitStep {
+    BeforeBackup,
     AfterBackup,
     AfterInstall,
 }
@@ -259,6 +262,17 @@ fn commit_with(
     let result = (|| -> Result<(), SafeFsError> {
         for (index, entry) in staged.iter_mut().enumerate() {
             if entry.original.is_some() {
+                hook(CommitStep::BeforeBackup, index)?;
+                verify_file_at(
+                    &entry.handle,
+                    &entry.destination_name,
+                    &entry.destination,
+                    entry.original.as_ref().expect("original stat exists"),
+                    entry
+                        .original_sha256
+                        .as_deref()
+                        .expect("original hash exists"),
+                )?;
                 rename_noreplace(
                     &entry.handle,
                     &entry.destination_name,
@@ -268,7 +282,36 @@ fn commit_with(
                     &entry.destination,
                 )?;
                 entry.backed_up = true;
+                verify_file_at(
+                    &entry.handle,
+                    &entry.backup_name,
+                    &entry.parent.join(&entry.backup_name),
+                    entry.original.as_ref().expect("original stat exists"),
+                    entry
+                        .original_sha256
+                        .as_deref()
+                        .expect("original hash exists"),
+                )?;
                 hook(CommitStep::AfterBackup, index)?;
+                verify_file_at(
+                    &entry.handle,
+                    &entry.backup_name,
+                    &entry.parent.join(&entry.backup_name),
+                    entry.original.as_ref().expect("original stat exists"),
+                    entry
+                        .original_sha256
+                        .as_deref()
+                        .expect("original hash exists"),
+                )?;
+            } else {
+                hook(CommitStep::BeforeBackup, index)?;
+                if stat_optional(&entry.handle, &entry.destination_name, &entry.destination)?
+                    .is_some()
+                {
+                    return Err(SafeFsError::ReplacementDetected {
+                        path: entry.destination.clone(),
+                    });
+                }
             }
 
             rename_noreplace(
@@ -280,6 +323,13 @@ fn commit_with(
                 &entry.destination,
             )?;
             entry.installed = true;
+            verify_file_at(
+                &entry.handle,
+                &entry.destination_name,
+                &entry.destination,
+                entry.temporary.as_ref().expect("temporary stat exists"),
+                &entry.replacement_sha256,
+            )?;
             hook(CommitStep::AfterInstall, index)?;
             committed = index + 1;
         }
@@ -304,6 +354,11 @@ fn stage_write(write: AtomicWrite<'_>) -> Result<StagedWrite, SafeFsError> {
     let handle = DirectoryHandle::open(parent)?;
     validate_mode(write.mode, write.path)?;
     let original = inspect_existing_destination(write.path, &handle, name)?;
+    let original_sha256 = original
+        .as_ref()
+        .map(|_| sha256_regular_at(&handle, name, write.path))
+        .transpose()?;
+    let replacement_sha256 = format!("{:x}", sha2::Sha256::digest(write.contents));
     let backup_name = append_suffix(name, ".bak");
     if stat_optional(&handle, &backup_name, &parent.join(&backup_name))?.is_some() {
         return Err(SafeFsError::Conflict {
@@ -323,10 +378,42 @@ fn stage_write(write: AtomicWrite<'_>) -> Result<StagedWrite, SafeFsError> {
         temporary_name,
         handle,
         original,
+        original_sha256,
         temporary: Some(temporary_stat),
+        replacement_sha256,
         backed_up: false,
         installed: false,
     })
+}
+
+fn verify_file_at(
+    handle: &DirectoryHandle,
+    name: &Path,
+    path: &Path,
+    expected_stat: &Stat,
+    expected_sha256: &str,
+) -> Result<(), SafeFsError> {
+    let actual_stat =
+        stat_optional(handle, name, path)?.ok_or_else(|| SafeFsError::ReplacementDetected {
+            path: path.to_path_buf(),
+        })?;
+    if !same_inode(expected_stat, &actual_stat)
+        || sha256_regular_at(handle, name, path)? != expected_sha256
+    {
+        return Err(SafeFsError::ReplacementDetected {
+            path: path.to_path_buf(),
+        });
+    }
+    let after_hash_stat =
+        stat_optional(handle, name, path)?.ok_or_else(|| SafeFsError::ReplacementDetected {
+            path: path.to_path_buf(),
+        })?;
+    if !same_inode(&actual_stat, &after_hash_stat) {
+        return Err(SafeFsError::ReplacementDetected {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
 }
 
 fn create_temporary_file(
@@ -692,6 +779,23 @@ mod tests {
         assert!(atomic_write(AtomicWrite::new(&path, b"state-v2", 0o600)).is_err());
 
         assert_eq!(std::fs::read(path).unwrap(), b"state-v1");
+    }
+
+    #[test]
+    fn detects_destination_content_change_after_staging() {
+        let context = TestContext::new();
+        let path = context.write_fixture("state", "state-v1");
+
+        let result = commit_with(&[AtomicWrite::new(&path, b"state-v2", 0o600)], |step, _| {
+            if step == CommitStep::BeforeBackup {
+                std::fs::write(&path, b"external update").unwrap();
+            }
+            Ok(())
+        });
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"external update");
+        assert!(!context.root().join("state.bak").exists());
     }
 
     #[test]

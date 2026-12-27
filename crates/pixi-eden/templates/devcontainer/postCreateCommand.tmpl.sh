@@ -18,14 +18,22 @@ else
 fi
 
 # @description Install the project Pixi environment and register its Bash hook.
+# @set pixi_shell_hook The shell-safe Pixi activation command written to `.bashrc`.
+# @stderr Pixi installation and sudo errors.
+# @exitcode 0 The environment was installed and the Bash hook was registered.
 install_pixi() {
     local pixi_env="${DEVCONTAINER_PIXI_ENV:-default}"
     local env_args=()
     if [ "$pixi_env" != "default" ]; then
         env_args=(-e "$pixi_env")
     fi
-    local pixi_shell_hook
-    pixi_shell_hook="eval \"\$(pixi shell-hook ${env_args[*]} --manifest-path $manifest_path 2>/dev/null)\""
+    local pixi_shell_hook quoted_manifest quoted_argument quoted_env_args="" argument
+    printf -v quoted_manifest '%q' "$manifest_path"
+    for argument in "${env_args[@]}"; do
+        printf -v quoted_argument '%q' "$argument"
+        quoted_env_args+=" ${quoted_argument}"
+    done
+    pixi_shell_hook="eval \"\$(pixi shell-hook${quoted_env_args} --manifest-path ${quoted_manifest} 2>/dev/null)\""
 
     sudo chown -R vscode:vscode "$workspace_dir/.pixi"
     pixi install "${env_args[@]}"
@@ -37,6 +45,9 @@ install_pixi() {
 }
 
 # @description Run the optional user-maintained post-create script.
+# @stdout Output from the user-maintained script.
+# @stderr Errors from the user-maintained script.
+# @exitcode The user-maintained script's exit status, or 0 when it is absent.
 run_local_script() {
     if [ -f "$local_script" ]; then
         /usr/bin/env bash "$local_script"

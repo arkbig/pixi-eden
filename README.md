@@ -19,7 +19,7 @@ Initial supported platforms: x86_64 Ubuntu 24.04 LTS, WSL2 Ubuntu 24.04, and NFS
   + Bash and zsh activation hooks (`pixi-eden hook bash|zsh`)
   + Read-only diagnostics (`pixi-eden status`, `pixi-eden version`)
 - NFS-shared home support for unprivileged users
-  + Host-local payload, `PIXI_HOME`, cache, and leases separated from the shared account registry
+  + Host-local payload, `PIXI_HOME`, and cache separated from the shared account registry; machine-scoped leases remain shared to protect peer operations
   + Immutable shared releases with atomic `current` selection and host-local drift detection
   + Dotfiles management delegated to `home-out` and `chezmoi`
 - Project integration generators (templates embedded in the binary)

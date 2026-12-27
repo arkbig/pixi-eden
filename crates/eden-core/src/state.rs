@@ -215,7 +215,7 @@ impl State {
             &self.config_dir,
             &self.pixi_home,
         ] {
-            validate_absolute_path(path)?;
+            validate_peer_path(path)?;
         }
         if self.account_home == self.local_home {
             return Err(StateError::Invalid(
@@ -226,7 +226,7 @@ impl State {
             return Err(StateError::Invalid("managed_roots is empty"));
         }
         for root in &self.managed_roots {
-            validate_absolute_path(root)?;
+            validate_peer_path(root)?;
         }
         for artifact in [
             &self.binary,
@@ -235,7 +235,7 @@ impl State {
             &self.pixi,
             &self.direnv,
         ] {
-            validate_absolute_path(&artifact.path)?;
+            validate_peer_path(&artifact.path)?;
             if !self
                 .managed_roots
                 .iter()
@@ -263,6 +263,37 @@ impl State {
         }
         Ok(())
     }
+}
+
+fn validate_peer_path(path: &Path) -> Result<(), StateError> {
+    validate_absolute_path(path)?;
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) {
+        return Err(StateError::Invalid(
+            "peer path contains a non-canonical component",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if path
+            .as_os_str()
+            .as_bytes()
+            .windows(2)
+            .any(|bytes| bytes == b"//")
+            || path.as_os_str().as_bytes().len() > 1
+                && path.as_os_str().as_bytes().last() == Some(&b'/')
+        {
+            return Err(StateError::Invalid(
+                "peer path contains a non-canonical separator",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn parse(serialized: &[u8], expected_state_dir: &Path) -> Result<State, StateError> {
@@ -377,6 +408,20 @@ pub fn machine_id_is_safe(machine_id: &str) -> bool {
         && characters.all(|character| {
             character.is_ascii_alphanumeric() || matches!(character, b'.' | b'_' | b'-')
         })
+}
+
+pub fn fallback_machine_id() -> Option<String> {
+    let hostname = std::fs::read_to_string("/etc/hostname").ok()?;
+    fallback_machine_id_for(current_uid(), &hostname)
+}
+
+fn fallback_machine_id_for(uid: u32, hostname: &str) -> Option<String> {
+    let hostname = hostname.trim();
+    if hostname.is_empty() {
+        return None;
+    }
+    let digest = format!("{:x}", Sha256::digest(hostname.as_bytes()));
+    Some(format!("fallback-{uid}-{}", &digest[..16]))
 }
 
 fn validate_artifact(artifact: &Artifact) -> Result<(), StateError> {
@@ -563,6 +608,19 @@ mod tests {
     }
 
     #[test]
+    fn fallback_machine_id_is_host_specific() {
+        assert_ne!(
+            fallback_machine_id_for(1000, "host-a"),
+            fallback_machine_id_for(1000, "host-b")
+        );
+        assert_eq!(
+            fallback_machine_id_for(1000, "  host-a\n"),
+            fallback_machine_id_for(1000, "host-a")
+        );
+        assert!(fallback_machine_id_for(1000, "  ").is_none());
+    }
+
+    #[test]
     fn rejects_malformed_and_noncanonical_state() {
         let context = TestContext::new();
         let state = fixture(&context);
@@ -648,5 +706,19 @@ mod tests {
         assert_eq!(loaded, state);
         assert!(load(&state_file, &peer_state_dir).is_err());
         assert!(load_peer(&state_file, &peer_state_dir, &account_home, "other-host").is_err());
+
+        let mut malformed_path = state.clone();
+        malformed_path.local_home = PathBuf::from("/tmp/../peer-home");
+        assert!(
+            malformed_path
+                .validate_peer(&peer_state_dir, &account_home, "peer-host")
+                .is_err()
+        );
+        malformed_path.local_home = PathBuf::from("/tmp//peer-home");
+        assert!(
+            malformed_path
+                .validate_peer(&peer_state_dir, &account_home, "peer-host")
+                .is_err()
+        );
     }
 }

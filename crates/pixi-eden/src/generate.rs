@@ -5,7 +5,6 @@ use eden_core::safe_fs::{
 };
 use eden_core::{AppError, AppResult, ErrorKind};
 use std::env;
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -77,6 +76,11 @@ fn generate_direnv_from(current: &Path) -> AppResult<String> {
             ));
         }
     };
+    if !project.lock.exists() {
+        eprintln!(
+            "[pixi-eden] WARN pixi.lock is missing; run `pixi lock`, then run `direnv allow` manually"
+        );
+    }
     if let Ok(existing) = fs::read(&envrc_path) {
         if existing == contents.as_bytes() {
             return Ok(format!("Generated {} (unchanged)", envrc_path.display()));
@@ -84,11 +88,6 @@ fn generate_direnv_from(current: &Path) -> AppResult<String> {
     }
     atomic_write(AtomicWrite::new(&envrc_path, contents.as_bytes(), 0o600))
         .map_err(AppError::from)?;
-    if !project.lock.exists() {
-        eprintln!(
-            "[pixi-eden] WARN pixi.lock is missing; run `pixi lock`, then run `direnv allow` manually"
-        );
-    }
     Ok(format!("Generated {}", envrc_path.display()))
 }
 
@@ -341,12 +340,9 @@ fn cleanup_created_directories(directories: &[PathBuf]) {
 
 fn activation_for_project(project: &Project, state: &eden_core::state::State) -> AppResult<String> {
     let runtime = environment_from_state(state);
-    let path = runtime
-        .values
-        .get(OsStr::new("PATH"))
-        .ok_or_else(|| AppError::new(ErrorKind::System, "validated runtime PATH is unavailable"))?;
+    let exports = crate::runtime::activation_exports(&runtime)?;
     Ok(format!(
-        "export PATH={path}\n\
+        "{exports}\
 watch_file {manifest}\n\
 if [ ! -f {lock} ]; then\n\
   log_error 'pixi.lock is missing; run `pixi lock`, then `direnv allow` manually'\n\
@@ -354,7 +350,6 @@ if [ ! -f {lock} ]; then\n\
 fi\n\
 watch_file {lock}\n\
 layout pixi\n",
-        path = shell_quote(path),
         manifest = shell_quote(project.manifest.as_os_str()),
         lock = shell_quote(project.lock.as_os_str())
     ))
@@ -641,6 +636,17 @@ mod tests {
         assert!(activation.contains("watch_file"));
         assert!(activation.contains("pixi.toml"));
         assert!(activation.contains("pixi.lock"));
+        for name in [
+            "HOME",
+            "PIXI_HOME",
+            "PIXI_CACHE_DIR",
+            "PIXI_NO_PATH_UPDATE",
+            "PIXI_EDEN_ACTIVE_RUNTIME",
+            "PIXI_EDEN_STATE_FILE",
+            "PIXI_EDEN_MACHINE_ID",
+        ] {
+            assert!(activation.contains(&format!("export {name}=")));
+        }
         assert!(activation.contains("return 1"));
         assert!(activation.contains("layout pixi"));
         assert!(

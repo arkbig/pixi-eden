@@ -94,21 +94,7 @@ fn prepare_nfs_home(state: &State) -> AppResult {
         return Ok(());
     }
     warn_nfs_drift(state);
-    let home_out = state
-        .launcher
-        .path
-        .parent()
-        .ok_or_else(|| AppError::new(ErrorKind::System, "NFS launcher has no parent directory"))?
-        .join("home-out");
-    if !home_out.exists() {
-        return Err(AppError::new(
-            ErrorKind::User,
-            format!(
-                "home-out is required in NFS mode but was not found at {}",
-                home_out.display()
-            ),
-        ));
-    }
+    let home_out = validate_nfs_home_out(state)?;
 
     fn warn_nfs_drift(state: &State) {
         let shared_root = state.account_home.join(".local/state/pixi-eden-nfs");
@@ -190,6 +176,25 @@ fn prepare_nfs_home(state: &State) -> AppResult {
     }
 }
 
+fn validate_nfs_home_out(state: &State) -> AppResult<PathBuf> {
+    let home_out = state
+        .launcher
+        .path
+        .parent()
+        .ok_or_else(|| AppError::new(ErrorKind::System, "NFS launcher has no parent directory"))?
+        .join("home-out");
+    if !home_out.is_file() {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "home-out is required in NFS mode but was not found at {}",
+                home_out.display()
+            ),
+        ));
+    }
+    Ok(home_out)
+}
+
 fn read_and_cleanup_home_out_result(path: &Path) -> AppResult<Option<HomeOutApplyResult>> {
     if !path.exists() && std::fs::symlink_metadata(path).is_err() {
         return Ok(None);
@@ -268,6 +273,9 @@ fn run_with_environment(command: &[OsString], runtime: &RuntimeEnvironment) -> A
 
 pub fn hook(shell: Shell) -> AppResult<String> {
     let state = state_from_environment()?;
+    if state.home_mode == eden_core::state::HomeMode::Nfs {
+        validate_nfs_home_out(&state)?;
+    }
     let runtime = environment_from_state(&state);
     activation_from_environment(&runtime, shell)
 }
@@ -276,6 +284,19 @@ pub fn activation_from_environment(
     runtime: &RuntimeEnvironment,
     shell: Shell,
 ) -> AppResult<String> {
+    let mut output = activation_exports(runtime)?;
+    let direnv_shell = match shell {
+        Shell::Bash => "bash",
+        Shell::Zsh => "zsh",
+    };
+    output.push_str("if [ -n \"${PS1-}\" ] && command -v direnv >/dev/null 2>&1; then\n");
+    output.push_str("  eval \"$(direnv hook ");
+    output.push_str(direnv_shell);
+    output.push_str(")\"\nfi\n");
+    Ok(output)
+}
+
+pub(crate) fn activation_exports(runtime: &RuntimeEnvironment) -> AppResult<String> {
     let names = [
         "HOME",
         "PIXI_HOME",
@@ -284,6 +305,7 @@ pub fn activation_from_environment(
         "PATH",
         "PIXI_EDEN_ACTIVE_RUNTIME",
         "PIXI_EDEN_STATE_FILE",
+        "PIXI_EDEN_MACHINE_ID",
     ];
     let mut output = String::new();
     for name in names {
@@ -299,14 +321,6 @@ pub fn activation_from_environment(
         output.push_str(&shell_quote(value));
         output.push('\n');
     }
-    let direnv_shell = match shell {
-        Shell::Bash => "bash",
-        Shell::Zsh => "zsh",
-    };
-    output.push_str("if [ -n \"${PS1-}\" ] && command -v direnv >/dev/null 2>&1; then\n");
-    output.push_str("  eval \"$(direnv hook ");
-    output.push_str(direnv_shell);
-    output.push_str(")\"\nfi\n");
     Ok(output)
 }
 
@@ -461,6 +475,10 @@ fn environment_from_state_and_path(
     values.insert(
         OsString::from("PIXI_EDEN_STATE_FILE"),
         state.state_dir.join("state.json").into_os_string(),
+    );
+    values.insert(
+        OsString::from("PIXI_EDEN_MACHINE_ID"),
+        OsString::from(&state.machine_id),
     );
     RuntimeEnvironment { values }
 }
@@ -700,6 +718,7 @@ mod tests {
                 "PATH",
                 "PIXI_EDEN_ACTIVE_RUNTIME",
                 "PIXI_EDEN_STATE_FILE",
+                "PIXI_EDEN_MACHINE_ID",
             ] {
                 assert!(activation.contains(&format!("export {name}=")));
                 assert!(
@@ -721,6 +740,20 @@ mod tests {
             shell_quote(OsStr::new("/tmp/two words/it's")),
             "'/tmp/two words/it'\\''s'"
         );
+    }
+
+    #[test]
+    fn nfs_hook_preflight_requires_home_out_without_applying_it() {
+        let context = TestContext::new();
+        let mut state = state(&context);
+        state.home_mode = eden_core::state::HomeMode::Nfs;
+        let home_out = state.launcher.path.parent().unwrap().join("home-out");
+        std::fs::write(&home_out, b"not executed").unwrap();
+
+        assert_eq!(validate_nfs_home_out(&state).unwrap(), home_out);
+
+        std::fs::remove_file(home_out).unwrap();
+        assert!(validate_nfs_home_out(&state).is_err());
     }
 
     #[test]

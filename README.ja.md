@@ -24,6 +24,7 @@ PixiEdenは、x86_64 Linux、WSL2、およびNFS共有ホームの非特権サ�
   + `eden-home` + `chezmoi`によるdotfiles管理
 - バイナリ埋め込みテンプレートによるプロジェクト連携生成
   + direnvネイティブの`layout pixi`連携（`pixi-eden generate direnv`）
+    生成される`.envrc`には`layout pixi`に対応したdirenvが必要です。PixiEdenがhookまたは`pixi-eden shell`経由で提供する2.38.2を使用してください（Ubuntu 24.04が提供するdirenv 2.32.1は非対応です）。初回利用時は`direnv allow`を2回実行する必要があります。1回目は`.envrc`、2回目は`pixi.toml` / `pixi.lock`に対してです。
   + マルチステージ`Dockerfile`と`.dockerignore`（`pixi-eden generate dockerfile`）
   + DevContainer定義一式（`pixi-eden generate devcontainer`）
 - 安全なコマンド公開
@@ -42,6 +43,8 @@ curl -fsSL https://raw.githubusercontent.com/arkbig/pixi-eden/main/install.sh | 
 
 ### ソースからビルドしてインストールする
 
+ビルドにはRust 1.85以降が必要です。
+
 ```bash
 bash scripts/package-release.sh
 PIXI_EDEN_RELEASE_BASE="file://$PWD/dist" bash ./install.sh
@@ -57,6 +60,10 @@ pixi-eden run pixi --version
 
 ローカルモードでは`eden-home`は不要です。
 
+`$HOME`およびPixiEdenが使用するディレクトリ（`XDG_BIN_HOME`、`XDG_DATA_HOME`、`XDG_CONFIG_HOME`、`XDG_STATE_HOME`、指定した場合の`--pixi-home`）はシンボリックリンクであってはなりません。リンクになっている場合は、`HOME`または対応する変数に実体のパスを指定してください。
+
+ダウンロードではシステムの証明書を信頼します。独自CAのproxyで失敗する場合は、[Behind a Proxy with a Private CA](docs/operations.md#behind-a-proxy-with-a-private-ca)を参照してください。
+
 ### シェル起動フックを設定する（任意）
 
 PixiEdenはシェル設定ファイルを自動編集しません。必要に応じて`~/.bashrc`（zshは`~/.zshrc`で`hook zsh`）へ手動追加してください。
@@ -70,7 +77,7 @@ if command -v pixi-eden >/dev/null; then
 fi
 ```
 
-専用runtimeでは管理binディレクトリがaccount側およびlocal側の`~/.local/bin`より優先されます。hook評価後に`$HOME/.local/bin`をPATH先頭へ追加する記述がある場合は、`PIXI_EDEN_ACTIVE_RUNTIME`でガードしてください。
+専用runtimeでは、Pixi Globalツールを含む管理binディレクトリがaccount側およびlocal側の`~/.local/bin`より優先されます。有効なPixiプロジェクト環境は、`pixi-eden run`や子シェルでも管理binディレクトリよりさらに優先されます。hook評価後に`$HOME/.local/bin`をPATH先頭へ追加する記述がある場合は、`PIXI_EDEN_ACTIVE_RUNTIME`でガードしてください。
 
 ```bash
 if [ -z "${PIXI_EDEN_ACTIVE_RUNTIME:-}" ] && [ -d "$HOME/.local/bin" ]; then
@@ -96,6 +103,7 @@ eden-home status --local-home "/scratch/$USER"
 
 - `eden-home init`はaccount homeに存在する8つのシェル設定ファイル（`.bashrc`、`.bash_profile`、`.profile`、`.bash_logout`、`.zshrc`、`.zprofile`、`.zlogin`、`.zlogout`）だけを`$XDG_DATA_HOME/eden-home/source`へシードし、`init.json`、`chezmoi`永続state、キャッシュはすべてマシンローカルホーム配下へ配置します。
 - `pixi-eden shell`および`pixi-eden run`は起動時に`eden-home apply`を一度実行します。競合するdotfiles（`eden-home`がまだ管理していない既存ファイルを含む）は警告を出して残し、安全性エラーや`chezmoi`異常終了時は起動を停止します。
+- `eden-home`は`chezmoi`のバージョンが2.75.0と完全一致する場合のみ使用します。それ以外のバージョンは外部エラーとして扱われ、`pixi-eden shell`および`pixi-eden run`は起動時に停止し、`eden-home status`は`chezmoi`を利用不可と表示します。
 - `pixi-eden hook`および`pixi-eden install`は`eden-home apply`を実行しません。
 
 ### 複数NFSホストでのリリース運用
@@ -127,6 +135,7 @@ eden-home status --local-home "/scratch/$USER"
 
 - 更新: `install.sh`を再実行し、`pixi-eden install --reinstall-mode merge`を実行します。
 - 変更・削除された管理ファイルの修復: `pixi-eden install --reinstall-mode initialize`
+- NFSモードでは、更新と修復のどちらにも、最初のインストール時と同じ`--home-mode nfs --local-home <path>`を付けます。
 - アンインストール: `pixi-eden uninstall`
 
 フックを評価したシェルは、終了するまでruntimeを使用します。いずれの操作も、フックの行を外して新しいシェルを開いてから実行してください。詳細、復旧方法、`eden-home`の削除方法は[docs/operations.md](docs/operations.md)を参照してください。
@@ -138,3 +147,9 @@ eden-home status --local-home "/scratch/$USER"
 ```bash
 bash scripts/verify-release-gate.sh --mode fast
 ```
+
+## ライセンス
+
+PixiEdenは BSD 3-Clause License の下で配布されています。詳細は[LICENSE](LICENSE)を参照してください。
+
+リリースには、同梱ライブラリのライセンスをまとめた`THIRD-PARTY-LICENSES.txt`が含まれます。

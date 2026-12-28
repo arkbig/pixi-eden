@@ -78,9 +78,9 @@ bash scripts/verify-release-gate.sh --mode full
 - 共有account home側: `machines/<machine-id>/state.json`、`machines/<machine-id>/leases/`、`releases/<version>-<sha256>/`、`current.json`、および共有launcher（`~/.local/bin/pixi-eden`）のみを置く。launcherは自ホストのlocal payloadを実行する。
 - host-local側: local payload（`bin/pixi-eden`）、`runtime.json`、専用`PIXI_HOME`、キャッシュ、および`eden-home`の`init.json` / `chezmoi`永続state / キャッシュを置く。
 - peer stateの検査（`prune`や`uninstall`時）は`eden_core::state::load_peer`で行い、他ホストのlocal pathを自ホスト上でstatしない。
-- NFSv4.1で`renameat2(..., RENAME_NOREPLACE)`が`EINVAL`を返す環境では、`eden-core::atomic`が`linkat` + inode再検証 + `unlinkat`へ自動フォールバックする。
-- `expose`はNFSモードで`account_home`配下・symlink経由・NFSファイルシステム上の宛先を拒否し、host-localな代替先を案内する。
-- `eden-home apply`は`--result-file`へ`applied` / `conflict` / `safety-failure` / `external-failure`をatomicに記録し、`pixi-eden`はその結果ファイルのみでdegraded継続か起動停止かを判定する。
+- NFSv4.1で`renameat2(..., RENAME_NOREPLACE)`が`EINVAL`・`ENOSYS`・`EOPNOTSUPP`を返す環境では、`eden-core::atomic`が`linkat` + inode再検証 + `unlinkat`へ自動フォールバックする。
+- `expose`はNFSモードで`account_home`配下（symlinkの先が配下になる場合を含む）とNFSファイルシステム上の宛先を拒否し、host-localな代替先を案内する。
+- `eden-home apply`は`--result-file`へ`applied` / `conflict` / `safety-failure` / `external-failure`をatomicに記録し、`pixi-eden`はその結果と終了コードでdegraded継続か起動停止かを判定する。
 
 ## 固定する外部依存バージョン
 

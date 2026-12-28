@@ -38,14 +38,17 @@ gate_fail() {
 # @exitcode 0 When all tracked shell scripts pass bash -n, shellcheck, and shfmt.
 # @exitcode 1 When any tool is missing or any script fails.
 gate_shell_lint() {
-    local scripts=()
+    local scripts=() script
     command -v shellcheck >/dev/null 2>&1 || gate_fail "shellcheck is required"
     command -v shfmt >/dev/null 2>&1 || gate_fail "shfmt is required"
     mapfile -d '' scripts < <(git -C "$ROOT" ls-files -z '*.sh')
     [ "${#scripts[@]}" -gt 0 ] || gate_fail "no shell scripts discovered"
     (
         cd "$ROOT"
-        bash -n "${scripts[@]}"
+        # bash -n reads only its first file and takes the others as arguments.
+        for script in "${scripts[@]}"; do
+            bash -n "$script"
+        done
         shellcheck -x "${scripts[@]}"
         shfmt -d -i 4 "${scripts[@]}"
     )

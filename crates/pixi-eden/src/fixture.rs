@@ -63,7 +63,7 @@ impl Fixture {
                     global.display()
                 ),
             ),
-            direnv: artifact(&pixi_home.join("bin/direnv"), "#!/bin/sh\necho 2.38.2\n"),
+            direnv: artifact(&data_dir.join("bin/direnv"), "#!/bin/sh\necho 2.38.2\n"),
             generation: 1,
             release: ReleaseMetadata {
                 shared_release_version: None,

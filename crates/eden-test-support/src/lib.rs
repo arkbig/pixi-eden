@@ -116,6 +116,16 @@ pub fn write_executable(path: &Path, contents: impl AsRef<[u8]>) {
     assert!(writer.wait().expect("wait for executable writer").success());
 }
 
+/// Put a new file where one is, as another process that takes over a lock does.
+///
+/// Renaming over the old file guarantees a new inode, unlike removing and creating it.
+pub fn replace_file(path: &Path) {
+    let mut replacement = path.as_os_str().to_owned();
+    replacement.push(".replacement");
+    fs::write(&replacement, "replaced").expect("write replacement");
+    fs::rename(&replacement, path).expect("replace file");
+}
+
 fn assert_safe_relative_path(path: &Path) {
     assert!(!path.as_os_str().is_empty());
     assert!(

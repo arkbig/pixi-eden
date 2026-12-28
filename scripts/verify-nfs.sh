@@ -15,6 +15,8 @@ readonly SERVER="pixi-eden-nfs-server-$$"
 readonly CLIENT="pixi-eden-nfs-client-$$"
 readonly SYSTEM_PATH=/usr/sbin:/usr/bin:/sbin:/bin
 readonly RELEASES=/account/.local/state/pixi-eden-nfs/releases
+readonly OPERATION_LOCK=/account/.local/state/.pixi-eden-nfs-operation.lock
+readonly SOURCE=/account/.local/share/eden-home/source
 readonly NFS_INSTALL=(pixi-eden install --home-mode nfs --local-home /local)
 readonly REPAIR=(--reinstall-mode initialize --confirm-initialize)
 SERVER_IP=
@@ -221,6 +223,7 @@ nfs_check_install() {
     local client unexpected
     nfs_run a sh -c 'echo "# account" >/account/.bashrc'
     nfs_install_launcher 0
+    nfs_check_shared_local_home
     for client in a b; do
         nfs_expect "$client" "Installed PixiEden ${VERSIONS[0]}" "${NFS_INSTALL[@]}"
         nfs_expect "$client" 'eden-home initialized' eden-home init --local-home /local
@@ -233,7 +236,86 @@ nfs_check_install() {
         -not -path '/account/.local/share/eden-home/source/*' \
         -not -path '/account/.local/state/pixi-eden-nfs/*')
     [ -z "$unexpected" ] || nfs_fail "unexpected files in the account home: $unexpected"
+    nfs_expect a 'install --home-mode nfs --local-home PATH --reinstall-mode merge' \
+        env PIXI_EDEN_RELEASE_BASE=file:///releases/0 bash /releases/install.sh
     nfs_pass 'two clients share one release and keep their own payload'
+}
+
+# @description Refuse a machine-local home that is itself on NFS.
+# @exitcode 0 When both programs refuse it and leave it empty.
+# @exitcode 1 Otherwise.
+nfs_check_shared_local_home() {
+    local program output
+    nfs_run a mkdir -m 0700 /account/shared
+    for program in 'eden-home init' 'pixi-eden install --home-mode nfs'; do
+        # shellcheck disable=SC2086 # The words of the program are its arguments.
+        if output=$(nfs_run a $program --local-home /account/shared 2>&1); then
+            nfs_fail "'$program' accepted a local home on NFS: $output"
+        fi
+        [[ $output = *'not on a supported local filesystem: /account/shared'* ]] ||
+            nfs_fail "'$program' did not name the filesystem of the local home: $output"
+    done
+    # This fails when anything was written.
+    nfs_run a rmdir /account/shared || nfs_fail 'a refused local home was changed'
+    nfs_pass 'a local home on NFS is refused'
+}
+
+# @description Assert that a file in a client has exactly the expected line.
+# @arg $1 string The client.
+# @arg $2 string The file.
+# @arg $3 string The expected contents without the final newline.
+# @exitcode 0 When the contents match.
+# @exitcode 1 When the file is missing or differs.
+nfs_expect_contents() {
+    local client=$1 file=$2 expected=$3 output
+    output=$(nfs_run "$client" cat "$file" 2>&1) ||
+        nfs_fail "$file is missing on $client: $output"
+    [ "$output" = "$expected" ] ||
+        nfs_fail "$file on $client is '$output' instead of '$expected'"
+}
+
+# @description Apply edits of the shared source to the machine-local home of each client.
+# @exitcode 0 When both local homes follow the source and unmanaged files survive.
+# @exitcode 1 Otherwise.
+nfs_check_dotfiles() {
+    local client output
+    # shellcheck disable=SC2016 # The client expands it.
+    nfs_run a sh -c 'echo first >"$0/dot_eden-check"' "$SOURCE"
+    nfs_expect a works pixi-eden run echo works
+    nfs_expect b 'eden-home apply completed' eden-home apply --local-home /local
+    for client in a b; do
+        nfs_expect_contents "$client" /local/.eden-check first
+    done
+    # shellcheck disable=SC2016 # The client expands it.
+    nfs_run b sh -c 'echo second >"$0/dot_eden-check"' "$SOURCE"
+    nfs_expect a 'eden-home apply completed' eden-home apply --local-home /local
+    nfs_expect b works pixi-eden run echo works
+    for client in a b; do
+        nfs_expect_contents "$client" /local/.eden-check second
+    done
+
+    nfs_run a rm -rf /local/.cache
+    nfs_expect a works pixi-eden run echo works
+
+    nfs_run a sh -c 'echo mine >/local/.eden-conflict'
+    # shellcheck disable=SC2016 # The client expands it.
+    nfs_run a sh -c 'echo shared >"$0/dot_eden-conflict"' "$SOURCE"
+    output=$(nfs_run a pixi-eden run echo works 2>&1) ||
+        nfs_fail "'pixi-eden run' failed on a with a conflicting local file: $output"
+    [[ $output = *'WARN continuing with the dotfiles that were applied last'* &&
+        $output = *works* ]] ||
+        nfs_fail "'pixi-eden run' on a did not warn about the conflict and run: $output"
+    if output=$(nfs_run a eden-home apply --local-home /local 2>&1); then
+        nfs_fail "eden-home apply on a ignored a conflicting local file: $output"
+    fi
+    [[ $output = *'were not written by eden-home: .eden-conflict'* ]] ||
+        nfs_fail "eden-home apply on a did not name the conflicting file: $output"
+    nfs_expect_contents a /local/.eden-conflict mine
+    nfs_expect b 'eden-home apply completed' eden-home apply --local-home /local
+    nfs_expect_contents b /local/.eden-conflict shared
+    nfs_expect a 'eden-home apply completed' eden-home apply --local-home /local --force
+    nfs_expect_contents a /local/.eden-conflict shared
+    nfs_pass 'edits of the shared source reach both local homes and keep unmanaged files'
 }
 
 # @description Update from a while b uses the old release and loses its connection.
@@ -273,9 +355,69 @@ nfs_check_concurrent_updates() {
             nfs_expect "$client" works pixi-eden run echo works
         done
     done
+    nfs_pass 'simultaneous updates succeed'
+}
+
+# @description Print the type, mode, path, and checksum of every shared and local file.
+# @stdout The listing of the account home and of the local home of each client.
+# @exitcode 0 When both homes can be listed on both clients.
+nfs_snapshot() {
+    local client
+    for client in a b; do
+        printf 'client %s\n' "$client"
+        # shellcheck disable=SC2016 # The client expands it.
+        nfs_run "$client" bash -c 'set -o pipefail
+            find /account /local -printf "%y %m %p %l\n" | LC_ALL=C sort &&
+            find /account /local -type f -exec sha256sum {} + | LC_ALL=C sort'
+    done
+}
+
+# @description Hold the shared operation lock as a third host while both clients change releases.
+#
+# The record is fresh and names a host that no client can inspect, so the lock stays valid for an
+# hour. The operations run at the same time and therefore share one lock wait.
+# @exitcode 0 When each operation is refused without a change and works after the lock is gone.
+# @exitcode 1 Otherwise.
+nfs_check_operation_lock() {
+    local index before after
+    local -a clients=(a a b) pids=() statuses=()
+    local -a operations=(
+        'pixi-eden prune --keep 0 --yes'
+        "${NFS_INSTALL[*]} ${REPAIR[*]}"
+        'pixi-eden uninstall --yes'
+    )
+    # shellcheck disable=SC2016 # The client expands it.
+    nfs_run a sh -c 'printf "%s%s%s" \
+        "{\"kind\":\"operation\",\"process\":{\"host\":\"host-c\",\"boot_id\":\"boot-c\"," \
+        "\"pid_namespace\":\"pid:[1]\",\"pid\":1,\"start_ticks\":1}," \
+        "\"acquired_unix_ms\":$(date +%s%3N)}" >"$0" && chmod 0600 "$0"' "$OPERATION_LOCK"
+    before=$(nfs_snapshot) || nfs_fail 'the homes cannot be listed'
+    for index in "${!operations[@]}"; do
+        # shellcheck disable=SC2086 # The words of the operation are its arguments.
+        nfs_run "${clients[index]}" ${operations[index]} >"$WORK_ROOT/locked-$index.log" 2>&1 &
+        pids[index]=$!
+    done
+    # Failing while an operation still runs would unmount its account home under it.
+    for index in "${!operations[@]}"; do
+        statuses[index]=0
+        wait "${pids[index]}" || statuses[index]=$?
+    done
+    for index in "${!operations[@]}"; do
+        [ "${statuses[index]}" != 0 ] ||
+            nfs_fail "'${operations[index]}' on ${clients[index]} ignored the NFS operation lock of another host: $(cat "$WORK_ROOT/locked-$index.log")"
+        grep -qF "timed out waiting for $OPERATION_LOCK; it is held by process 1 on another host or container (host-c)" \
+            "$WORK_ROOT/locked-$index.log" ||
+            nfs_fail "'${operations[index]}' on ${clients[index]} did not fail on the NFS operation lock: $(cat "$WORK_ROOT/locked-$index.log")"
+    done
+    after=$(nfs_snapshot) || nfs_fail 'the homes cannot be listed'
+    [ "$before" = "$after" ] ||
+        nfs_fail "a refused operation changed files: $(diff <(echo "$before") <(echo "$after"))"
+
+    nfs_run a rm "$OPERATION_LOCK"
     nfs_expect a 'Removed shared releases' pixi-eden prune --keep 0 --yes
     [ "$(nfs_releases | wc -l)" = 1 ] || nfs_fail 'prune left releases that nobody uses'
-    nfs_pass 'simultaneous updates succeed and old releases are pruned'
+    nfs_expect a 'Installed PixiEden' "${NFS_INSTALL[@]}" "${REPAIR[@]}"
+    nfs_pass 'the operation lock of another host stops install, prune, and uninstall'
 }
 
 # @description Interrupt installs by a lost connection and by SIGKILL at different moments.
@@ -322,8 +464,10 @@ nfs_prepare_releases
 nfs_build_image
 nfs_start
 nfs_check_install
+nfs_check_dotfiles
 nfs_check_update_in_use
 nfs_check_concurrent_updates
+nfs_check_operation_lock
 nfs_check_interruptions
 nfs_check_uninstall
 printf '[nfs] ALL NFS CHECKS PASSED\n'

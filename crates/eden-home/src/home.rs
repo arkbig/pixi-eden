@@ -1,18 +1,21 @@
 use crate::chezmoi::{ApplyFailureKind, Chezmoi};
+use eden_core::apply_scope;
 use eden_core::atomic::{AtomicWrite, atomic_write};
 use eden_core::environment::{account_home, environment_directory};
 use eden_core::lock::{LockKind, ShortLock};
 use eden_core::prompt::resolve_local_home;
 use eden_core::safe_fs::{
-    ensure_owned_directory, path_is_occupied, read_owned_file, validate_absolute_path,
-    validate_nfs_local_home, validate_owned_directory, validate_owned_regular_file,
+    ensure_owned_directory, path_is_occupied, read_owned_file, try_path_is_occupied,
+    validate_absolute_path, validate_nfs_local_home, validate_owned_directory,
+    validate_owned_regular_file,
 };
-use eden_core::{AppError, AppResult, ErrorKind, finish_with};
+use eden_core::{AppError, AppResult, ErrorKind, finish_with, print_stdout};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const INIT_STATE_VERSION: u32 = 1;
@@ -209,7 +212,23 @@ fn apply_with_chezmoi(
     force: bool,
     dry_run: bool,
 ) -> AppResult<String> {
-    if let Err(error) = validate_apply_state(state, local_home) {
+    let usable = validate_apply_state(state, local_home).and_then(|()| {
+        if apply_scope::is_inside(local_home) {
+            // Waiting for the lock would only end once that apply gave up on this script.
+            return Err(AppError::new(
+                ErrorKind::User,
+                format!(
+                    "an apply to {} is running this command; a script of an apply cannot apply again",
+                    local_home.display()
+                ),
+            ));
+        }
+        if !dry_run {
+            ensure_owned_directory(&state.cache)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = usable {
         record_apply_result(result_file, "safety-failure", error.exit_code())?;
         return Err(error);
     }
@@ -226,8 +245,8 @@ fn apply_with_chezmoi(
     let applied = chezmoi.apply(state, force, dry_run);
     let released = lock.release();
     let outcome = match (&applied, &released) {
-        (Ok(()), Ok(())) => "applied",
-        (Ok(()), Err(_)) => "safety-failure",
+        (Ok(_), Ok(())) => "applied",
+        (Ok(_), Err(_)) => "safety-failure",
         (Err((ApplyFailureKind::Conflict, _)), Ok(())) => "conflict",
         (Err(_), _) => "external-failure",
     };
@@ -236,14 +255,14 @@ fn apply_with_chezmoi(
         released,
         "apply lock release",
     );
-    let exit_code = result.as_ref().map_or_else(AppError::exit_code, |()| 0);
+    let exit_code = result.as_ref().map_or_else(AppError::exit_code, |_| 0);
     record_apply_result(result_file, outcome, exit_code)?;
-    result.map(|()| {
-        if dry_run {
-            "eden-home apply dry-run completed".to_owned()
-        } else {
-            "eden-home apply completed".to_owned()
-        }
+    let preview = result?;
+    print_stdout(&preview)?;
+    Ok(if dry_run {
+        "eden-home apply dry-run completed".to_owned()
+    } else {
+        "eden-home apply completed".to_owned()
     })
 }
 
@@ -368,7 +387,10 @@ fn validate_apply_state(state: &InitState, local_home: &Path) -> AppResult {
         ));
     }
     validate_owned_directory(&state.source)?;
-    validate_owned_directory(&state.cache)?;
+    // People clear `~/.cache`, and applying creates the directory again.
+    if try_path_is_occupied(&state.cache)? {
+        validate_owned_directory(&state.cache)?;
+    }
     let state_parent = state
         .persistent_state
         .parent()
@@ -406,9 +428,12 @@ fn seed_source(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
+    // Threads can read the same time, and must not write into the stage of each other.
+    static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
     let stage = management_root.join(format!(
-        "{SOURCE_STAGE_PREFIX}{}-{stamp}",
-        std::process::id()
+        "{SOURCE_STAGE_PREFIX}{}-{stamp}-{}",
+        std::process::id(),
+        NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
     ));
     ensure_owned_directory(&stage)?;
     let promoted = write_stage(&stage, &files).and_then(|()| {
@@ -785,6 +810,29 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
     }
 
     #[test]
+    fn a_cleared_cache_is_created_again_but_a_foreign_one_is_refused() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        init(&account_home, &xdg_data_home, &local_home).unwrap();
+        let state = load_state(&LocalPaths::new(&local_home).state_file()).unwrap();
+        let chezmoi = Chezmoi::new(context.fake_command(
+            "chezmoi",
+            "[ \"$1\" != --version ] || echo 'chezmoi version v2.75.0'",
+        ));
+        let apply = || apply_with_chezmoi(&state, &local_home, &chezmoi, None, false, false);
+        fs::remove_dir_all(local_home.join(".cache")).unwrap();
+
+        status_for_state(&state, &local_home, &chezmoi).unwrap();
+        assert!(!state.cache.exists());
+        apply().unwrap();
+        assert!(state.cache.is_dir());
+
+        fs::remove_dir(&state.cache).unwrap();
+        std::os::unix::fs::symlink(context.root(), &state.cache).unwrap();
+        assert!(apply().is_err());
+    }
+
+    #[test]
     fn init_replaces_only_abandoned_stages() {
         let context = TestContext::new();
         let (account_home, xdg_data_home, local_home) = paths(&context);
@@ -938,5 +986,53 @@ exit 1
             serde_json::from_slice(&std::fs::read(&crash_result).unwrap()).unwrap();
         assert_eq!(parsed.outcome, "external-failure");
         assert_eq!(parsed.exit_code, 1);
+    }
+
+    #[test]
+    fn records_safety_failures_of_the_apply_step_in_the_result_file() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        init(&account_home, &xdg_data_home, &local_home).unwrap();
+        let local_paths = LocalPaths::new(&local_home);
+        let state = load_state(&local_paths.state_file()).unwrap();
+        let apply_lock = local_paths.apply_lock();
+        let result_file = context.root().join("result.json");
+        let expect_safety_failure = |state: &InitState, chezmoi: &Chezmoi| {
+            let error = apply_with_chezmoi(
+                state,
+                &local_home,
+                chezmoi,
+                Some(&result_file),
+                false,
+                false,
+            )
+            .unwrap_err();
+            let record: ApplyResultRecord =
+                serde_json::from_slice(&fs::read(&result_file).unwrap()).unwrap();
+            assert_eq!(record.outcome, "safety-failure");
+            assert_eq!(record.exit_code, error.exit_code());
+            fs::remove_file(&result_file).unwrap();
+        };
+        let unused = Chezmoi::new(context.root().join("missing-chezmoi"));
+
+        // The state does not describe this local home.
+        let mut moved = state.clone();
+        moved.local_home = context.root().join("other");
+        expect_safety_failure(&moved, &unused);
+
+        // The lock cannot be taken.
+        fs::create_dir(&apply_lock).unwrap();
+        expect_safety_failure(&state, &unused);
+        fs::remove_dir(&apply_lock).unwrap();
+
+        // The apply succeeds, but the lock was lost meanwhile.
+        let lock_remover = context.fake_command(
+            "chezmoi",
+            &format!(
+                "case \"$*\" in --version) printf 'chezmoi version v2.75.0\\n' ;; *\" status\") ;; *) rm -f '{}' ;; esac",
+                apply_lock.display()
+            ),
+        );
+        expect_safety_failure(&state, &Chezmoi::new(lock_remover));
     }
 }

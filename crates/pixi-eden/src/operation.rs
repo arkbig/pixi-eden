@@ -58,36 +58,43 @@ pub fn exclusively<T>(
     }
 }
 
-/// Recover the single lease that the user named, after confirmation.
-pub fn recover_requested_lease(
+/// Recover the leases that the user named, after confirmation, or none if any is unsuitable.
+pub fn recover_requested_leases(
     registry: &LeaseRegistry,
-    lease_id: Option<&str>,
+    lease_ids: &[String],
     assume_yes: bool,
 ) -> AppResult {
-    let Some(lease_id) = lease_id else {
+    if lease_ids.is_empty() {
         return Ok(());
-    };
-    let lease = registry
-        .list()?
-        .into_iter()
-        .find(|lease| lease.record.lease_id == lease_id)
-        .ok_or_else(|| {
-            AppError::new(ErrorKind::User, format!("lease was not found: {lease_id}"))
-        })?;
-    if lease.status == LeaseStatus::Live {
-        return Err(AppError::new(
-            ErrorKind::User,
-            format!("the lease is in use and cannot be recovered: {lease}"),
-        ));
     }
+    let mut leases = registry.list()?;
+    for lease_id in lease_ids {
+        let lease = leases
+            .iter()
+            .find(|lease| lease.record.lease_id == *lease_id)
+            .ok_or_else(|| {
+                AppError::new(ErrorKind::User, format!("lease was not found: {lease_id}"))
+            })?;
+        if lease.status == LeaseStatus::Live {
+            return Err(AppError::new(
+                ErrorKind::User,
+                format!("the lease is in use and cannot be recovered: {lease}"),
+            ));
+        }
+    }
+    leases.retain(|lease| lease_ids.contains(&lease.record.lease_id));
     if !assume_yes {
+        let list: String = leases.iter().map(|lease| format!("\n  {lease}")).collect();
         confirm(
             crate::PROGRAM,
-            &format!("Has the process of this lease ended? {lease}"),
+            &format!("Have the processes of all these leases ended?{list}\n"),
             "--yes",
         )?;
     }
-    Ok(registry.recover_unverifiable_lease(&lease.path)?)
+    for lease in leases {
+        registry.recover_unverifiable_lease(&lease.path)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -116,27 +123,29 @@ mod tests {
     }
 
     #[test]
-    fn only_the_named_unverifiable_lease_is_recovered() {
+    fn only_the_named_unverifiable_leases_are_recovered() {
         let context = TestContext::new();
         let lease_dir = context.root().join("leases");
         fs::create_dir(&lease_dir).unwrap();
         let registry = LeaseRegistry::new(&lease_dir, "test-machine", 1).unwrap();
         let mut elsewhere = ProcessIdentity::current().unwrap();
         elsewhere.host = "another-host".to_owned();
-        let named = abandon(&registry, &context, elsewhere.clone());
+        let named = [0, 1].map(|_| abandon(&registry, &context, elsewhere.clone()));
         let other = abandon(&registry, &context, elsewhere);
         let live = registry.acquire(LeaseKind::Shell).unwrap();
 
-        let refused = recover_requested_lease(&registry, Some(&named), false).unwrap_err();
+        let refused = recover_requested_leases(&registry, &named, false).unwrap_err();
         assert_eq!(refused.exit_code(), eden_core::EXIT_USAGE);
-        assert!(recover_requested_lease(&registry, Some("missing"), true).is_err());
-        assert!(
-            recover_requested_lease(&registry, Some(&live.record().lease_id), true)
-                .unwrap_err()
-                .message()
-                .contains("in use")
-        );
-        recover_requested_lease(&registry, Some(&named), true).unwrap();
+        for (unsuitable, reason) in [
+            ("missing", "not found"),
+            (live.record().lease_id.as_str(), "in use"),
+        ] {
+            let requested = [named[0].clone(), unsuitable.to_owned()];
+            let error = recover_requested_leases(&registry, &requested, true).unwrap_err();
+            assert!(error.message().contains(reason), "{error}");
+        }
+        assert_eq!(registry.list().unwrap().len(), 4);
+        recover_requested_leases(&registry, &named, true).unwrap();
 
         let mut remaining: Vec<_> = registry
             .list()
@@ -167,5 +176,27 @@ mod tests {
             assert!(!installation.state_dir.exists());
         }
         assert!(!shared_root.exists());
+    }
+
+    #[test]
+    fn a_replaced_machine_or_shared_lock_fails_verification() {
+        let context = TestContext::new();
+        let shared_root = nfs::shared_root(context.home());
+        let installation = nfs::installation(&shared_root, "host");
+        let shared_lock = shared_root
+            .parent()
+            .unwrap()
+            .join(".pixi-eden-nfs-operation.lock");
+        for lock in [installation.lock_file(), shared_lock] {
+            let result = exclusively(&installation, |operation| {
+                operation.verify()?;
+                eden_test_support::replace_file(&lock);
+                assert!(operation.verify().is_err(), "{}", lock.display());
+                Ok(())
+            });
+            // The release notices the replacement too, and leaves the file of the new holder.
+            assert!(result.is_err());
+            fs::remove_file(&lock).unwrap();
+        }
     }
 }

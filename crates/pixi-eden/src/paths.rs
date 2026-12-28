@@ -1,8 +1,10 @@
 use crate::nfs;
 use eden_core::environment::{account_home, environment_directory};
-use eden_core::machine::{MACHINE_ID_VARIABLE, machine_id, machine_id_is_safe};
-use eden_core::safe_fs::{ensure_owned_directory, path_is_occupied};
-use eden_core::state::{State, load_declared};
+use eden_core::machine::{
+    MACHINE_ID_VARIABLE, declare_machine_id, detect_machine_id, machine_id, machine_id_is_safe,
+};
+use eden_core::safe_fs::{ensure_owned_directory, path_is_occupied, try_path_is_occupied};
+use eden_core::state::{HomeMode, State, load_declared};
 use eden_core::{AppError, AppResult, ErrorKind};
 use std::env;
 use std::ffi::OsStr;
@@ -59,25 +61,28 @@ impl Installation {
     }
 
     /// Whether anything is recorded here, including interrupted operations.
-    pub fn exists(&self) -> bool {
-        [
+    pub fn exists(&self) -> AppResult<bool> {
+        for path in [
             self.state_file(),
             self.transaction_file(),
             self.uninstall_file(),
-        ]
-        .iter()
-        .any(|path| path_is_occupied(path))
+        ] {
+            if try_path_is_occupied(&path)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Describe an operation that must be completed before the runtime can be trusted.
-    pub fn interruption(&self) -> Option<&'static str> {
-        if path_is_occupied(&self.uninstall_file()) {
+    pub fn interruption(&self) -> AppResult<Option<&'static str>> {
+        Ok(if try_path_is_occupied(&self.uninstall_file())? {
             Some("an uninstall was interrupted; run `pixi-eden uninstall` again to finish it")
-        } else if path_is_occupied(&self.transaction_file()) {
+        } else if try_path_is_occupied(&self.transaction_file())? {
             Some("an install was interrupted; run the same `pixi-eden install` again to recover")
         } else {
             None
-        }
+        })
     }
 
     /// Load the state with every payload artifact verified.
@@ -86,7 +91,10 @@ impl Installation {
         state.validate(&self.state_dir).map_err(|error| {
             self.explain(
                 error.into(),
-                "restore the installed files with `pixi-eden install --reinstall-mode initialize`",
+                &format!(
+                    "restore the installed files with `{}`",
+                    nfs::repair_command(&state)
+                ),
             )
         })?;
         Ok(state)
@@ -106,17 +114,17 @@ impl Installation {
 
     /// Add what to do about a state that cannot be used.
     fn explain(&self, error: AppError, hint: &str) -> AppError {
-        let hint = self.interruption().unwrap_or(hint);
+        let hint = self.interruption().ok().flatten().unwrap_or(hint);
         AppError::new(error.kind(), format!("{}; {hint}", error.message()))
     }
 
     fn require(&self) -> AppResult {
-        if path_is_occupied(&self.state_file()) {
+        if try_path_is_occupied(&self.state_file())? {
             return Ok(());
         }
         Err(AppError::new(
             ErrorKind::User,
-            match self.interruption() {
+            match self.interruption()? {
                 Some(interruption) => interruption.to_owned(),
                 None => {
                     let state_file = self.state_file();
@@ -141,7 +149,7 @@ pub fn discover() -> AppResult<Installation> {
     let account_home = account_home()?;
     let local = local_installation(&account_home)?;
     let shared_root = nfs::shared_root(&account_home);
-    if local.exists() || !path_is_occupied(&shared_root) {
+    if local.exists()? || !try_path_is_occupied(&shared_root)? {
         return Ok(local);
     }
     Ok(nfs::installation(&shared_root, &resolve_machine_id(None)?))
@@ -166,6 +174,16 @@ pub fn resolve_machine_id(explicit: Option<&str>) -> AppResult<String> {
         return Err(AppError::usage(format!("unsafe machine ID: {machine_id}")));
     }
     Ok(machine_id)
+}
+
+/// Let this process act under the machine ID of an installation.
+///
+/// Only NFS mode gives every host an ID of its own. Hosts that share a local installation by
+/// accident read the same ID, and one of them would take the processes of the other for exited.
+pub fn adopt_machine_id(home_mode: &HomeMode, machine_id: &str) {
+    if *home_mode == HomeMode::Nfs || detect_machine_id().is_none() {
+        declare_machine_id(machine_id);
+    }
 }
 
 pub fn refuse_active_runtime(action: &str) -> AppResult {
@@ -242,7 +260,7 @@ mod tests {
         let context = TestContext::new();
         let installation = Installation::new(context.root().join("state"));
         fs::create_dir(&installation.state_dir).unwrap();
-        assert!(!installation.exists());
+        assert!(!installation.exists().unwrap());
         assert!(
             installation
                 .load()
@@ -252,7 +270,7 @@ mod tests {
         );
 
         fs::write(installation.uninstall_file(), b"{}").unwrap();
-        assert!(installation.exists());
+        assert!(installation.exists().unwrap());
         assert!(
             installation
                 .load()

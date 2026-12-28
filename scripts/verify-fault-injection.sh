@@ -109,7 +109,7 @@ PY
 # @exitcode 0 When every fault is refused.
 # @exitcode 1 Otherwise.
 fault_check_installer() {
-    local home="$WORK_ROOT/installer" bin="$WORK_ROOT/installer/.local/bin" before
+    local home="$WORK_ROOT/installer" bin="$WORK_ROOT/installer/.local/bin" before attempt next
     local eden_home="eden-home-$TARGET"
     mkdir -p "$home"
 
@@ -138,7 +138,12 @@ fault_check_installer() {
     rm -- "$bin/eden-home"
     fault_pass 'the installer refuses to replace a foreign file'
 
-    fault_run "$home" PIXI_EDEN_RELEASE_BASE="file://$DIST" bash "$ROOT/install.sh" >/dev/null
+    for attempt in first repeated; do
+        next=$(fault_run "$home" PIXI_EDEN_RELEASE_BASE="file://$DIST" bash "$ROOT/install.sh" |
+            grep '^Next: ')
+        [[ $next = */pixi-eden\ install ]] ||
+            fault_fail "the $attempt run of the installer recommends a wrong command: $next"
+    done
     before=$(fault_snapshot "$home")
     mkdir "$WORK_ROOT/fake-bin"
     cat >"$WORK_ROOT/fake-bin/mv" <<'MV'
@@ -210,10 +215,12 @@ fault_check_removal() {
     for field in host pid_namespace; do
         lease="lease-other-$field"
         fault_write_lease "$state_dir" "$lease" "$field" other
-        fault_refused "--force-stale-lease" "$home" pixi-eden uninstall --yes
-        fault_run "$home" pixi-eden install --reinstall-mode merge --yes \
-            --force-stale-lease "$lease" >/dev/null
-        [ ! -e "$state_dir/leases/$lease.json" ] ||
+        fault_refused "--force-stale-lease $lease" "$home" pixi-eden uninstall --yes
+    done
+    fault_run "$home" pixi-eden install --reinstall-mode merge --yes \
+        --force-stale-lease lease-other-host --force-stale-lease lease-other-pid_namespace >/dev/null
+    for field in host pid_namespace; do
+        [ ! -e "$state_dir/leases/lease-other-$field.json" ] ||
             fault_fail "the lease with another $field was not recovered"
     done
     fault_pass 'a lease of another host or container needs explicit recovery'

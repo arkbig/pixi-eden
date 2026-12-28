@@ -1,5 +1,5 @@
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use eden_core::{AppError, AppResult, ErrorKind, report_error};
+use eden_core::{AppResult, print_stdout, printed, report_error};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -86,9 +86,10 @@ struct InstallArgs {
     /// Update an existing installation, or replace all of its managed files.
     #[arg(long, value_enum, value_name = "MODE")]
     reinstall_mode: Option<ReinstallMode>,
-    /// Recover one lease whose process ended on another host or container.
+    /// Recover a lease whose process ended on another host, or before a container or WSL distro
+    /// restarted. Can be repeated.
     #[arg(long, value_name = "LEASE_ID")]
-    force_stale_lease: Option<String>,
+    force_stale_lease: Vec<String>,
     /// Confirm --reinstall-mode initialize without asking.
     #[arg(long)]
     confirm_initialize: bool,
@@ -99,9 +100,10 @@ struct UninstallArgs {
     /// Skip the destructive confirmation prompt.
     #[arg(long)]
     yes: bool,
-    /// Recover one lease whose process ended on another host or container.
+    /// Recover a lease whose process ended on another host, or before a container or WSL distro
+    /// restarted. Can be repeated.
     #[arg(long, value_name = "LEASE_ID")]
-    force_stale_lease: Option<String>,
+    force_stale_lease: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -210,12 +212,7 @@ fn run(command: Command) -> AppResult {
         Command::Shell => return runtime::shell(),
         Command::Run(args) => return runtime::run(&args.command),
         Command::Help => {
-            return Cli::command().print_help().map_err(|error| {
-                AppError::new(
-                    ErrorKind::System,
-                    format!("could not print the help: {error}"),
-                )
-            });
+            return printed(Cli::command().print_help());
         }
         Command::Install(args) => install::install(&args)?,
         Command::Uninstall(args) => uninstall::uninstall(&args)?,
@@ -230,8 +227,7 @@ fn run(command: Command) -> AppResult {
         Command::Prune(args) => nfs::prune_command(&args)?,
         Command::Status => diagnostics::status()?,
     };
-    println!("{}", message.trim_end());
-    Ok(())
+    print_stdout(format!("{}\n", message.trim_end()).as_bytes())
 }
 
 fn main() -> ExitCode {

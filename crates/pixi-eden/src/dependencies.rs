@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Component, Path};
 use std::time::Duration;
 use tar::EntryType;
+use ureq::tls::{RootCerts, TlsConfig};
 
 pub const PIXI_VERSION: &str = "0.87.0";
 pub const DIRENV_VERSION: &str = "2.38.2";
@@ -21,11 +22,16 @@ pub struct HttpDownloader;
 
 impl Downloader for HttpDownloader {
     fn fetch(&self, url: &str) -> AppResult<Vec<u8>> {
+        // A proxy may re-sign TLS with a private CA that only the system certificates include.
+        let tls = TlsConfig::builder()
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
         // Other hosts wait while this one downloads, so a dead connection must not hold them.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_recv_response(Some(CONNECT_TIMEOUT))
             .timeout_global(Some(DOWNLOAD_TIMEOUT))
+            .tls_config(tls)
             .build()
             .into();
         agent

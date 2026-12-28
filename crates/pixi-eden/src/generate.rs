@@ -1,4 +1,4 @@
-use crate::dependencies::PIXI_VERSION;
+use crate::dependencies::{DIRENV_VERSION, PIXI_VERSION};
 use crate::paths::{CreatedDirectories, discover};
 use crate::runtime::{activation_exports, shell_quote};
 use crate::{GenerateArgs, GenerateFormat};
@@ -11,7 +11,7 @@ use eden_core::{AppError, AppResult, ErrorKind};
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use toml::Value;
 
 const BLOCK_BEGIN: &str = "# >>> pixi-eden managed direnv >>>";
@@ -60,10 +60,12 @@ pub fn generate(args: &GenerateArgs) -> AppResult<String> {
         }
         GenerateFormat::Direnv => write_envrc(&project),
         GenerateFormat::Dockerfile => {
-            write_files("Dockerfile", &dockerfile_outputs(&project)?, args.force)
+            let outputs = dockerfile_outputs(&project)?;
+            write_files("Dockerfile", &project, &outputs, args.force)
         }
         GenerateFormat::Devcontainer => {
-            write_files("DevContainer", &devcontainer_outputs(&project), args.force)
+            let outputs = devcontainer_outputs(&project)?;
+            write_files("DevContainer", &project, &outputs, args.force)
         }
     }
 }
@@ -113,8 +115,8 @@ fn dockerfile_outputs(project: &Project) -> AppResult<Vec<GeneratedFile>> {
     } else {
         "pixi install"
     };
-    let copy = if has_local_dependency(&read_manifest(&project.manifest)?) {
-        // Pixi reads the sources of local packages while it installs them.
+    let copy = if !local_paths(&read_manifest(&project.manifest)?).is_empty() {
+        // Pixi reads local packages and `find-links` directories while it installs.
         "COPY . .".to_owned()
     } else {
         let mut sources = vec![
@@ -129,7 +131,7 @@ fn dockerfile_outputs(project: &Project) -> AppResult<Vec<GeneratedFile>> {
             sources.push("pixi.lock".to_owned());
         }
         sources.extend(package_metadata_files(&project.root)?);
-        format!("COPY {} ./", sources.join(" "))
+        copy_line(sources)
     };
     let dockerfile = DOCKERFILE_TEMPLATE
         .replace(
@@ -154,10 +156,102 @@ fn dockerfile_outputs(project: &Project) -> AppResult<Vec<GeneratedFile>> {
         },
         GeneratedFile {
             path: project.root.join(".dockerignore"),
-            contents: DOCKERIGNORE_TEMPLATE.as_bytes().to_vec(),
+            contents: dockerignore(project)?.into_bytes(),
             mode: 0o644,
         },
     ])
+}
+
+/// Build the `COPY` instruction that puts the named files into the working directory.
+fn copy_line(mut sources: Vec<String>) -> String {
+    let is_plain = |name: &String| {
+        name.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
+    };
+    if sources.iter().all(is_plain) {
+        return format!("COPY {} ./", sources.join(" "));
+    }
+    for source in &mut sources {
+        *source = copy_source(source);
+    }
+    sources.push("./".to_owned());
+    // Only the JSON form can hold spaces.
+    format!(
+        "COPY [{}]",
+        sources
+            .into_iter()
+            .map(|source| serde_json::Value::String(source).to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Spell a file name so that `COPY` takes it as that file.
+fn copy_source(name: &str) -> String {
+    if has_glob_characters(name) {
+        // BuildKit reads backslash escapes and brackets differently while it selects the build
+        // context and while it copies. `?` means the same to both.
+        return as_pattern(name);
+    }
+    // Docker expands variables and removes quotes, also in the JSON form.
+    let mut source = String::new();
+    for c in name.chars() {
+        if "$\"'".contains(c) {
+            source.push('\\');
+        }
+        source.push(c);
+    }
+    source
+}
+
+fn has_glob_characters(name: &str) -> bool {
+    name.contains(['*', '?', '[', '\\'])
+}
+
+/// Replace everything that could be pattern or expansion syntax with `?`.
+fn as_pattern(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || " ._-/".contains(c) {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+/// The template, plus exceptions for local paths that its `dist/` rule would leave out.
+fn dockerignore(project: &Project) -> AppResult<String> {
+    let mut contents = DOCKERIGNORE_TEMPLATE.to_owned();
+    let mut kept: Vec<_> = local_paths(&read_manifest(&project.manifest)?)
+        .iter()
+        .map(|path| {
+            Path::new(path)
+                .components()
+                .filter(|part| *part != Component::CurDir)
+                .collect::<PathBuf>()
+        })
+        .filter(|path| path.starts_with("dist"))
+        .filter_map(|path| path.to_str().map(str::to_owned))
+        .map(|path| {
+            if has_glob_characters(&path) {
+                as_pattern(&path)
+            } else {
+                path
+            }
+        })
+        .collect();
+    kept.sort();
+    kept.dedup();
+    if !kept.is_empty() {
+        contents
+            .push_str("\n# Local packages and `find-links` paths that the manifest refers to.\n");
+        for path in kept {
+            contents.push_str(&format!("!{path}\n"));
+        }
+    }
+    Ok(contents)
 }
 
 /// List the README and license files that package builds commonly refer to.
@@ -168,29 +262,36 @@ fn package_metadata_files(root: &Path) -> AppResult<Vec<String>> {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| name.starts_with("README") || name.starts_with("LICENSE"))
-        .filter(|name| !name.contains(char::is_whitespace))
+        // A Dockerfile instruction cannot hold a line break.
+        .filter(|name| !name.contains(char::is_control))
         .collect();
     names.sort();
     Ok(names)
 }
 
-/// Whether any dependency table refers to a package by a path in the project.
-fn has_local_dependency(value: &Value) -> bool {
+/// The paths of local packages and `find-links` entries, anywhere in the manifest.
+fn local_paths(value: &Value) -> Vec<&str> {
     let Some(table) = value.as_table() else {
-        return false;
+        return Vec::new();
     };
-    table.iter().any(|(key, value)| {
-        let is_local = key.ends_with("dependencies")
-            && value.as_table().is_some_and(|dependencies| {
-                dependencies
-                    .values()
-                    .any(|dependency| dependency.get("path").is_some())
-            });
-        is_local || has_local_dependency(value)
-    })
+    let path = |entry| Value::get(entry, "path").and_then(Value::as_str);
+    let mut paths = Vec::new();
+    for (key, value) in table {
+        if key.ends_with("dependencies") {
+            if let Some(dependencies) = value.as_table() {
+                paths.extend(dependencies.values().filter_map(path));
+            }
+        } else if key == "find-links" {
+            if let Some(links) = value.as_array() {
+                paths.extend(links.iter().filter_map(path));
+            }
+        }
+        paths.extend(local_paths(value));
+    }
+    paths
 }
 
-fn devcontainer_outputs(project: &Project) -> Vec<GeneratedFile> {
+fn devcontainer_outputs(project: &Project) -> AppResult<Vec<GeneratedFile>> {
     let devcontainer = project.root.join(".devcontainer");
     let dockerfile = DEVCONTAINER_DOCKERFILE_TEMPLATE
         .replace(
@@ -201,7 +302,7 @@ fn devcontainer_outputs(project: &Project) -> Vec<GeneratedFile> {
             "@@PIXI_PROVIDER_FROM@@",
             "FROM ghcr.io/prefix-dev/pixi:${PIXI_VERSION}-noble AS pixi-provider",
         );
-    vec![
+    let mut outputs = vec![
         GeneratedFile {
             path: devcontainer.join("Dockerfile"),
             contents: dockerfile.into_bytes(),
@@ -218,11 +319,6 @@ fn devcontainer_outputs(project: &Project) -> Vec<GeneratedFile> {
             mode: 0o644,
         },
         GeneratedFile {
-            path: devcontainer.join("compose.override.yaml"),
-            contents: COMPOSE_OVERRIDE_TEMPLATE.as_bytes().to_vec(),
-            mode: 0o644,
-        },
-        GeneratedFile {
             path: devcontainer.join(".gitignore"),
             contents: DEVCONTAINER_GITIGNORE_TEMPLATE.as_bytes().to_vec(),
             mode: 0o644,
@@ -234,14 +330,29 @@ fn devcontainer_outputs(project: &Project) -> Vec<GeneratedFile> {
         },
         GeneratedFile {
             path: project.root.join(".dockerignore"),
-            contents: DOCKERIGNORE_TEMPLATE.as_bytes().to_vec(),
+            contents: dockerignore(project)?.into_bytes(),
             mode: 0o644,
         },
-    ]
+    ];
+    // The override belongs to the user, so it is only created, never replaced.
+    let personal = devcontainer.join("compose.override.yaml");
+    if !path_is_occupied(&personal) {
+        outputs.push(GeneratedFile {
+            path: personal,
+            contents: COMPOSE_OVERRIDE_TEMPLATE.as_bytes().to_vec(),
+            mode: 0o644,
+        });
+    }
+    Ok(outputs)
 }
 
 /// Write every file or none, keeping one backup of each replaced file.
-fn write_files(kind: &str, outputs: &[GeneratedFile], force: bool) -> AppResult<String> {
+fn write_files(
+    kind: &str,
+    project: &Project,
+    outputs: &[GeneratedFile],
+    force: bool,
+) -> AppResult<String> {
     let mut writes = Vec::new();
     for output in outputs {
         if path_is_occupied(&output.path) {
@@ -277,18 +388,28 @@ fn write_files(kind: &str, outputs: &[GeneratedFile], force: bool) -> AppResult<
         created.remove_empty();
         return Err(error);
     }
-    Ok(format!("Generated {} {kind} file(s)", writes.len()))
+    Ok(format!(
+        "Generated {} {kind} file(s) in {}",
+        writes.len(),
+        project.root.display()
+    ))
 }
 
 fn direnv_activation(project: &Project, state: &State) -> String {
+    // A failing .envrc keeps what it has exported, so every check comes before the exports. The
+    // watches come first so that direnv reloads after the cause of a failure is fixed.
     format!(
-        "{exports}\
-watch_file {manifest}\n\
+        "watch_file {manifest}\n\
+watch_file {lock}\n\
+if ! declare -F layout_pixi >/dev/null; then\n\
+  log_error 'this direnv has no `layout pixi`; use direnv {DIRENV_VERSION} of the PixiEden runtime (`pixi-eden hook` or `pixi-eden shell`)'\n\
+  return 1\n\
+fi\n\
 if [ ! -f {lock} ]; then\n\
   log_error 'pixi.lock is missing; run `pixi lock`, then `direnv allow`'\n\
   return 1\n\
 fi\n\
-watch_file {lock}\n\
+{exports}\
 layout pixi\n",
         exports = activation_exports(state),
         manifest = shell_quote(project.manifest.as_os_str()),
@@ -296,50 +417,60 @@ layout pixi\n",
     )
 }
 
-/// Find the nearest project, where `pixi.toml` takes precedence over `pyproject.toml`.
+/// Find the workspace as Pixi does. `pixi.toml` takes precedence over `pyproject.toml`, and the
+/// search continues upwards past a `pyproject.toml` without `[tool.pixi]` and past a package that
+/// is not itself a workspace.
 fn discover_project(start: &Path) -> AppResult<Project> {
     let start = validate_owned_directory(start)?;
+    let mut passed = None;
     for root in start.ancestors() {
-        for name in ["pixi.toml", "pyproject.toml"] {
-            let manifest = root.join(name);
-            if !path_is_occupied(&manifest) {
-                continue;
-            }
-            let value = read_manifest(&manifest)?;
-            let definition = if name == "pixi.toml" {
-                Some(&value)
-            } else {
-                value.get("tool").and_then(|tool| tool.get("pixi"))
-            };
-            let is_workspace = definition.is_some_and(|definition| {
-                ["workspace", "project"]
-                    .iter()
-                    .any(|key| definition.get(key).is_some_and(Value::is_table))
-            });
-            if !is_workspace {
+        let Some(manifest) = ["pixi.toml", "pyproject.toml"]
+            .map(|name| root.join(name))
+            .into_iter()
+            .find(|manifest| path_is_occupied(manifest))
+        else {
+            continue;
+        };
+        let value = read_manifest(&manifest)?;
+        let definition = if manifest.ends_with("pixi.toml") {
+            Some(&value)
+        } else {
+            value.get("tool").and_then(|tool| tool.get("pixi"))
+        };
+        let has_table = |key| {
+            definition.is_some_and(|definition| definition.get(key).is_some_and(Value::is_table))
+        };
+        if !has_table("workspace") && !has_table("project") {
+            if definition.is_some() && !has_table("package") {
                 return Err(AppError::new(
                     ErrorKind::User,
                     format!("{} does not define a Pixi workspace", manifest.display()),
                 ));
             }
-            let lock = root.join("pixi.lock");
-            if path_is_occupied(&lock) {
-                validate_owned_regular_file(&lock)?;
-            }
-            return Ok(Project {
-                root: root.to_path_buf(),
-                manifest,
-                lock,
-            });
+            passed.get_or_insert(manifest);
+            continue;
         }
+        let lock = root.join("pixi.lock");
+        if path_is_occupied(&lock) {
+            validate_owned_regular_file(&lock)?;
+        }
+        return Ok(Project {
+            root: root.to_path_buf(),
+            manifest,
+            lock,
+        });
     }
-    Err(AppError::new(
-        ErrorKind::User,
-        format!(
+    let message = match passed {
+        Some(manifest) => format!(
+            "{} does not define a Pixi workspace, and no directory above it does",
+            manifest.display()
+        ),
+        None => format!(
             "no pixi.toml or pyproject.toml found at or above {}",
             start.display()
         ),
-    ))
+    };
+    Err(AppError::new(ErrorKind::User, message))
 }
 
 fn read_manifest(path: &Path) -> AppResult<Value> {
@@ -531,8 +662,8 @@ mod tests {
 
         let activation = direnv_activation(&project, &fixture.state);
 
-        assert!(activation.starts_with(&activation_exports(&fixture.state)));
         for expected in [
+            activation_exports(&fixture.state),
             format!("watch_file '{}'", project.manifest.display()),
             format!("watch_file '{}'", project.lock.display()),
             "return 1".to_owned(),
@@ -546,12 +677,67 @@ mod tests {
     }
 
     #[test]
+    fn a_failing_activation_exports_nothing() {
+        let fixture = Fixture::new();
+        let project = project(&fixture.context, MANIFEST);
+        let activation = fixture
+            .context
+            .write_fixture("activation", &direnv_activation(&project, &fixture.state));
+        // Stand-ins for the direnv stdlib, where `layout NAME` calls `layout_NAME`.
+        let stubs = "watch_file() { echo \"watch $1\"; }\n\
+log_error() { echo \"$*\" >&2; }\n\
+layout() { \"layout_$1\"; }\n";
+        let evaluate = |layout: &str| {
+            let script = format!(
+                "{stubs}{layout}\n. \"$1\"\necho \"status $?\"\n\
+echo \"home $HOME\"\necho \"runtime ${{PIXI_EDEN_ACTIVE_RUNTIME-unset}}\"\n"
+            );
+            let output = Command::new("bash")
+                .args(["-c", &script, "bash"])
+                .arg(&activation)
+                .env("HOME", "/original")
+                .env_remove("PIXI_EDEN_ACTIVE_RUNTIME")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            (
+                String::from_utf8(output.stdout).unwrap(),
+                String::from_utf8(output.stderr).unwrap(),
+            )
+        };
+        let watches = format!(
+            "watch {}\nwatch {}\n",
+            project.manifest.display(),
+            project.lock.display()
+        );
+        let untouched = format!("{watches}status 1\nhome /original\nruntime unset\n");
+        let defined = "layout_pixi() { echo layout; }";
+
+        fs::write(&project.lock, b"").unwrap();
+        let (stdout, stderr) = evaluate("");
+        assert_eq!(stdout, untouched);
+        assert!(stderr.contains("no `layout pixi`"), "{stderr}");
+
+        let (stdout, stderr) = evaluate(defined);
+        assert!(stdout.starts_with(&format!("{watches}layout\nstatus 0\n")));
+        assert!(!stdout.contains("home /original\n") && !stdout.contains("runtime unset"));
+        assert_eq!(stderr, "");
+
+        fs::remove_file(&project.lock).unwrap();
+        let (stdout, stderr) = evaluate(defined);
+        assert_eq!(stdout, untouched);
+        assert!(stderr.contains("pixi.lock is missing"), "{stderr}");
+    }
+
+    #[test]
     fn existing_files_are_replaced_only_by_force_and_backed_up_once() {
         let context = TestContext::new();
         let project = project(&context, MANIFEST);
         let dockerfile = project.root.join("Dockerfile");
-        let write =
-            |force| write_files("Dockerfile", &dockerfile_outputs(&project).unwrap(), force);
+        let write = |force| {
+            let outputs = dockerfile_outputs(&project).unwrap();
+            write_files("Dockerfile", &project, &outputs, force)
+        };
 
         write(false).unwrap();
         write(false).unwrap();
@@ -574,12 +760,17 @@ mod tests {
         );
     }
 
+    fn write_devcontainer(project: &Project, force: bool) -> AppResult<String> {
+        let outputs = devcontainer_outputs(project).unwrap();
+        write_files("DevContainer", project, &outputs, force)
+    }
+
     #[test]
     fn a_refused_generation_creates_no_directory() {
         let context = TestContext::new();
         let project = project(&context, MANIFEST);
         fs::write(project.root.join(".dockerignore"), b"mine").unwrap();
-        assert!(write_files("DevContainer", &devcontainer_outputs(&project), false).is_err());
+        assert!(write_devcontainer(&project, false).is_err());
         assert!(!project.root.join(".devcontainer").exists());
     }
 
@@ -616,7 +807,7 @@ mod tests {
     fn a_cloned_devcontainer_recreates_its_ignored_override() {
         let context = TestContext::new();
         let project = project(&context, MANIFEST);
-        write_files("DevContainer", &devcontainer_outputs(&project), false).unwrap();
+        write_devcontainer(&project, false).unwrap();
         let directory = project.root.join(".devcontainer");
         let post_create = directory.join("postCreateCommand.sh");
         assert!(is_valid_bash(&post_create));
@@ -642,5 +833,120 @@ mod tests {
         assert_eq!(run(), personal);
         fs::remove_file(&override_file).unwrap();
         assert_eq!(run(), "services: {}\n");
+        // Docker would create a missing mount point on the host as root.
+        let pixi = project.root.join(".pixi");
+        assert!(pixi.is_dir());
+        fs::remove_dir(&pixi).unwrap();
+        assert_eq!(run(), "services: {}\n");
+        assert!(pixi.is_dir());
+    }
+
+    #[test]
+    fn a_member_package_belongs_to_the_workspace_above() {
+        let context = TestContext::new();
+        let root = ensure_owned_directory(&context.root().join("project")).unwrap();
+        let member = ensure_owned_directory(&root.join("member")).unwrap();
+        for (name, contents) in [
+            ("pixi.toml", "[package]\nname = \"member\"\n"),
+            ("pyproject.toml", "[tool.pixi.package]\nname = \"member\"\n"),
+            ("pyproject.toml", "[project]\nname = \"member\"\n"),
+        ] {
+            fs::write(member.join(name), contents).unwrap();
+            let alone = discover_project(&member).unwrap_err().to_string();
+            assert!(alone.contains("no directory above"), "{alone}");
+
+            fs::write(root.join("pixi.toml"), MANIFEST).unwrap();
+            let project = discover_project(&member).unwrap();
+            assert_eq!(project.manifest, root.join("pixi.toml"), "{contents}");
+            let message =
+                write_files("Dockerfile", &project, &[], false).expect("nothing to write");
+            assert!(message.ends_with(&format!(" in {}", root.display())));
+
+            fs::remove_file(root.join("pixi.toml")).unwrap();
+            fs::remove_file(member.join(name)).unwrap();
+        }
+        // Pixi rejects such a manifest instead of looking further.
+        fs::write(root.join("pixi.toml"), MANIFEST).unwrap();
+        fs::write(member.join("pixi.toml"), "[dependencies]\n").unwrap();
+        assert!(discover_project(&member).is_err());
+    }
+
+    #[test]
+    fn force_keeps_the_personal_override() {
+        let context = TestContext::new();
+        let project = project(&context, MANIFEST);
+        write_devcontainer(&project, false).unwrap();
+        let directory = project.root.join(".devcontainer");
+        let personal = directory.join("compose.override.yaml");
+        fs::write(&personal, b"mine").unwrap();
+
+        write_devcontainer(&project, false).unwrap();
+        fs::write(directory.join("compose.yaml"), b"old").unwrap();
+        write_devcontainer(&project, true).unwrap();
+
+        assert_eq!(fs::read(&personal).unwrap(), b"mine");
+        assert!(!directory.join("compose.override.yaml.bak").exists());
+    }
+
+    #[test]
+    fn local_find_links_are_part_of_the_build_context() {
+        let context = TestContext::new();
+        for local in [
+            "[pypi-options]\nfind-links = [{ path = \"./wheels\" }]\n",
+            "[feature.dev.pypi-options]\nfind-links = [{ path = \"wheels\" }]\n",
+        ] {
+            let project = project(&context, &format!("{MANIFEST}{local}"));
+            assert!(dockerfile(&project).contains("\nCOPY . .\n"), "{local}");
+            assert_eq!(dockerignore(&project).unwrap(), DOCKERIGNORE_TEMPLATE);
+        }
+        let remote =
+            "[pypi-options]\nfind-links = [{ url = \"https://example.invalid/simple\" }]\n";
+        let sample = project(&context, &format!("{MANIFEST}{remote}"));
+        assert!(!dockerfile(&sample).contains("\nCOPY . .\n"));
+
+        let ignored = "[pypi-options]\nfind-links = [{ path = \"./dist/wheels\" }]\n";
+        let project = project(&context, &format!("{MANIFEST}{ignored}"));
+        assert!(
+            dockerignore(&project)
+                .unwrap()
+                .ends_with("\n!dist/wheels\n")
+        );
+        // Both formats write the same file, so neither refuses to follow the other.
+        write_devcontainer(&project, false).unwrap();
+        let outputs = dockerfile_outputs(&project).unwrap();
+        write_files("Dockerfile", &project, &outputs, false).unwrap();
+    }
+
+    #[test]
+    fn the_dockerfile_accepts_a_setuptools_scm_version() {
+        let context = TestContext::new();
+        let dockerfile = dockerfile(&project(&context, MANIFEST));
+        let builder = dockerfile.split(" AS runner").next().unwrap();
+        assert!(builder.contains("\nARG SETUPTOOLS_SCM_PRETEND_VERSION\n"));
+    }
+
+    #[test]
+    fn copied_file_names_are_escaped() {
+        let copy = |name: &str| copy_line(vec!["pixi.toml".to_owned(), name.to_owned()]);
+        assert_eq!(copy("README.md"), "COPY pixi.toml README.md ./");
+        for (name, source) in [
+            ("README a b", "README a b"),
+            ("README$X.md", r"README\$X.md"),
+            ("README ${X}", r"README \${X}"),
+            (r#"README "q" 'r'"#, r#"README \"q\" \'r\'"#),
+            (r"README a\b", "README a?b"),
+            ("README [1].md", "README ?1?.md"),
+            ("LICENSE*?$", "LICENSE???"),
+        ] {
+            let line = copy(name);
+            let arguments: Vec<String> =
+                serde_json::from_str(line.strip_prefix("COPY ").unwrap()).unwrap();
+            assert_eq!(arguments, ["pixi.toml", source, "./"], "{name}");
+        }
+
+        let context = TestContext::new();
+        let project = project(&context, MANIFEST);
+        fs::write(project.root.join("README a b.md"), b"").unwrap();
+        assert!(dockerfile(&project).contains(r#"COPY ["pixi.toml", "README a b.md", "./"]"#));
     }
 }

@@ -1,16 +1,18 @@
 use crate::PruneArgs;
 use crate::paths::{Installation, discover};
 use crate::runtime::shell_quote;
-use crate::transaction::to_json;
+use crate::transaction::{remove_temporary_files, to_json};
 use eden_core::atomic::{AtomicWrite, TEMPORARY_PREFIX, atomic_write};
 use eden_core::lock::{LockKind, ShortLock};
 use eden_core::machine::detect_machine_id;
 use eden_core::prompt::confirm;
 use eden_core::safe_fs::{
-    ensure_owned_directory, path_is_occupied, read_owned_file, validate_canonical_path,
+    ensure_owned_directory, read_owned_file, try_path_is_occupied, validate_canonical_path,
     validate_owned_directory,
 };
-use eden_core::state::{HomeMode, State, load_peer, sha256_bytes, sha256_file};
+use eden_core::state::{
+    HomeMode, State, load_peer, sha256_bytes, sha256_file, sha256_is_well_formed,
+};
 use eden_core::{AppError, AppResult, ErrorKind, finish_with};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -65,7 +67,7 @@ pub fn installation(shared_root: &Path, machine_id: &str) -> Installation {
 
 /// Whether any host installed or published into this account home.
 pub fn is_in_use(shared_root: &Path) -> AppResult<bool> {
-    Ok(path_is_occupied(&shared_root.join(CURRENT))
+    Ok(try_path_is_occupied(&shared_root.join(CURRENT))?
         || !registered_machines(shared_root)?.is_empty())
 }
 
@@ -95,12 +97,25 @@ pub fn exclusively<T>(
     )
 }
 
-/// The complete command that updates this machine to the shared release.
+/// The complete command that updates this installation.
 pub fn update_command(state: &State) -> String {
-    let mut command = format!(
-        "pixi-eden install --home-mode nfs --local-home {} --reinstall-mode merge",
-        shell_quote(state.local_home.as_os_str())
-    );
+    reinstall_command(state, "merge")
+}
+
+/// The complete command that restores the managed files of this installation.
+pub fn repair_command(state: &State) -> String {
+    reinstall_command(state, "initialize")
+}
+
+fn reinstall_command(state: &State, mode: &str) -> String {
+    let mut command = "pixi-eden install".to_owned();
+    if state.home_mode == HomeMode::Nfs {
+        command.push_str(&format!(
+            " --home-mode nfs --local-home {}",
+            shell_quote(state.local_home.as_os_str())
+        ));
+    }
+    command.push_str(&format!(" --reinstall-mode {mode}"));
     if detect_machine_id().as_ref() != Some(&state.machine_id) {
         command.push_str(&format!(" --machine-id {}", state.machine_id));
     }
@@ -119,7 +134,7 @@ pub fn drift(state: &State) -> Option<String> {
 
 /// The current release when it is newer than the given version.
 pub fn newer_release(shared_root: &Path, version: &str) -> AppResult<Option<SharedRelease>> {
-    if !path_is_occupied(&shared_root.join(CURRENT)) {
+    if !try_path_is_occupied(&shared_root.join(CURRENT))? {
         return Ok(None);
     }
     let current = read_current(shared_root)?;
@@ -134,7 +149,7 @@ pub fn publish(shared_root: &Path, version: &str, binary: &[u8]) -> AppResult<Sh
     remove_interrupted_directories(shared_root)?;
     let current_path = shared_root.join(CURRENT);
     let binary_sha256 = sha256_bytes(binary);
-    if path_is_occupied(&current_path) {
+    if try_path_is_occupied(&current_path)? {
         let current = read_current(shared_root)?;
         if current.current_version == version {
             if sha256_file(&current.binary())? != binary_sha256 {
@@ -154,7 +169,7 @@ pub fn publish(shared_root: &Path, version: &str, binary: &[u8]) -> AppResult<Sh
         binary_sha256,
     };
     let release_dir = releases.join(manifest.directory_name());
-    if !path_is_occupied(&release_dir) {
+    if !try_path_is_occupied(&release_dir)? {
         let stage = ensure_owned_directory(
             &shared_root.join(format!("{STAGE_PREFIX}{}-{version}", std::process::id())),
         )?;
@@ -209,11 +224,11 @@ pub fn peers(shared_root: &Path, account_home: &Path, except: &str) -> AppResult
         .into_iter()
         .filter(|(machine_id, _)| machine_id != except)
         .map(|(machine_id, installation)| {
-            if !path_is_occupied(&installation.state_file()) {
+            if !try_path_is_occupied(&installation.state_file())? {
                 return Err(AppError::new(
                     ErrorKind::User,
                     format!(
-                        "machine {machine_id} has an interrupted or unknown installation; finish `pixi-eden install` or `pixi-eden uninstall` on that machine first: {}",
+                        "machine {machine_id} has an interrupted or unknown installation; finish `pixi-eden install` or `pixi-eden uninstall` on that machine first, or, if it no longer exists, remove {}",
                         installation.state_dir.display()
                     ),
                 ));
@@ -298,16 +313,40 @@ pub fn remove_releases(shared_root: &Path) -> AppResult {
     remove_interrupted_directories(shared_root)?;
     let releases = release_directories(shared_root)?;
     for directory in &releases {
-        read_release(directory)?;
+        require_removable(directory)?;
     }
     let current = shared_root.join(CURRENT);
-    if path_is_occupied(&current) {
+    if try_path_is_occupied(&current)? {
         fs::remove_file(&current).map_err(|error| io_error("remove", &current, error))?;
     }
     for directory in &releases {
         remove_release(shared_root, directory)?;
     }
     Ok(())
+}
+
+/// Accept a damaged release, which nothing needs any more, unless something else is in there.
+fn require_removable(directory: &Path) -> AppResult {
+    if read_release(directory).is_ok() {
+        return Ok(());
+    }
+    let name = file_name(directory);
+    let is_release = name.rsplit_once('-').is_some_and(|(version, sha256)| {
+        Version::parse(version).is_ok() && sha256_is_well_formed(sha256)
+    });
+    let holds_only_its_files = entries(directory)?
+        .iter()
+        .all(|path| [BINARY, MANIFEST].contains(&file_name(path).as_str()));
+    if is_release && holds_only_its_files {
+        return Ok(());
+    }
+    Err(AppError::new(
+        ErrorKind::User,
+        format!(
+            "PixiEden did not publish everything in {}; move it away and run the same command again",
+            directory.display()
+        ),
+    ))
 }
 
 /// Remove one release, which leaves the store first so that a crash never exposes a partial one.
@@ -371,6 +410,7 @@ fn has_leases(installation: &Installation) -> bool {
 
 /// Remove directories that an interrupted publish or prune left outside the release store.
 fn remove_interrupted_directories(shared_root: &Path) -> AppResult {
+    remove_temporary_files(shared_root);
     for directory in directories(shared_root)? {
         let name = file_name(&directory);
         if name.starts_with(STAGE_PREFIX) || name.starts_with(PRUNE_PREFIX) {
@@ -431,10 +471,17 @@ fn decode<T: for<'a> Deserialize<'a>>(path: &Path) -> AppResult<T> {
 }
 
 fn directories(parent: &Path) -> AppResult<Vec<PathBuf>> {
-    Ok(entries(parent)?
-        .into_iter()
-        .filter(|path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
-        .collect())
+    let mut directories = Vec::new();
+    for path in entries(parent)? {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => directories.push(path),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // Skipping it would hide a machine, and the last machine removes the shared releases.
+            Err(error) => return Err(io_error("inspect", &path, error)),
+        }
+    }
+    Ok(directories)
 }
 
 /// List a directory, treating a missing one as empty.
@@ -648,25 +695,51 @@ mod tests {
     }
 
     #[test]
-    fn removing_all_releases_first_verifies_them() {
+    fn removing_all_releases_accepts_damaged_ones_but_keeps_foreign_files() {
         let shared = Shared::new();
-        let releases = shared.publish(&["0.9.0", "0.10.0"]);
-        fs::write(releases[0].binary(), b"tampered").unwrap();
-        assert!(remove_releases(&shared.root).is_err());
-        assert!(shared.root.join(CURRENT).exists());
+        let releases = shared.publish(&["0.9.0", "0.10.0", "0.11.0"]);
+        fs::write(releases[0].binary(), b"changed").unwrap();
+        fs::remove_file(releases[1].release_dir.join(MANIFEST)).unwrap();
+        let foreign = releases[1].release_dir.join("notes");
+        fs::write(&foreign, b"keep").unwrap();
 
-        fs::write(releases[0].binary(), b"0.9.0").unwrap();
+        let error = remove_releases(&shared.root).unwrap_err();
+        assert!(error.message().contains("move it away"), "{error}");
+        assert!(releases.iter().all(|release| release.release_dir.exists()));
+
+        fs::remove_file(&foreign).unwrap();
+        fs::write(shared.root.join(format!("{TEMPORARY_PREFIX}1")), b"").unwrap();
         remove_releases(&shared.root).unwrap();
         assert!(release_directories(&shared.root).unwrap().is_empty());
+        assert_eq!(entries(&shared.root).unwrap().len(), 2);
     }
 
     #[test]
-    fn the_update_command_is_complete() {
+    fn reinstall_commands_are_complete() {
         let mut state = Fixture::nfs().state;
         state.local_home = PathBuf::from("/local/two words");
         assert_eq!(
             update_command(&state),
             "pixi-eden install --home-mode nfs --local-home '/local/two words' --reinstall-mode merge --machine-id test-machine"
         );
+    }
+
+    #[test]
+    fn a_lost_lock_stops_prune_before_a_release_is_removed() {
+        let shared = Shared::new();
+        let releases = shared.publish(&["0.9.0", "0.10.0"]);
+        let lock_file = shared
+            .root
+            .parent()
+            .unwrap()
+            .join(".pixi-eden-nfs-operation.lock");
+
+        let result = exclusively(&shared.root, |lock| {
+            eden_test_support::replace_file(&lock_file);
+            prune(&shared.root, &shared.fixture.state, 0, lock)
+        });
+
+        assert!(result.is_err());
+        assert!(releases[0].binary().exists());
     }
 }

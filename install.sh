@@ -65,11 +65,12 @@ install_fetch() {
 # @arg $1 string The binary path.
 # @arg $2 string The program name the binary must report.
 # @stdout The version.
+# @stderr The errors of the binary.
 # @exitcode 0 When the binary identifies itself as the program.
 # @exitcode 1 Otherwise.
 install_version_of() {
     local output name version
-    output=$("$1" --version </dev/null 2>/dev/null) || return 1
+    output=$("$1" --version </dev/null) || return 1
     read -r name version _ <<<"$output"
     [ "$name" = "$2" ] && [ -n "$version" ] || return 1
     printf '%s\n' "$version"
@@ -86,7 +87,7 @@ install_check_destination() {
         return 0
     fi
     if [ -L "$destination" ] || [ ! -f "$destination" ] || [ ! -O "$destination" ] ||
-        ! install_version_of "$destination" "$name" >/dev/null; then
+        ! install_version_of "$destination" "$name" >/dev/null 2>&1; then
         install_die "$destination exists and is not $name; move it away and run the installer again"
     fi
 }
@@ -102,7 +103,10 @@ install_publish() {
     local staged=$1 destination=$2 backup=
     if [ -e "$destination" ]; then
         backup="$staged.previous"
-        cp -p -- "$destination" "$backup"
+        cp -p -- "$destination" "$backup" || {
+            rm -f -- "$backup"
+            install_die "could not back up $destination"
+        }
     fi
     INSTALL_PUBLISHED+=("$destination")
     INSTALL_BACKUPS+=("$backup")
@@ -133,7 +137,7 @@ install_cleanup() {
 # @exitcode 0 When both binaries are installed.
 # @exitcode 1 When any step fails.
 install_main() {
-    local command_bin target base version name index staged updating=0
+    local command_bin target base version name index staged next
     local binaries=(pixi-eden eden-home)
 
     [ -n "${HOME:-}" ] || install_die 'HOME is not set'
@@ -144,7 +148,6 @@ install_main() {
     for name in "${binaries[@]}"; do
         install_check_destination "$command_bin/$name" "$name"
     done
-    [ ! -e "$command_bin/pixi-eden" ] || updating=1
 
     trap install_cleanup EXIT
     INSTALL_WORK=$(mktemp -d "${TMPDIR:-/tmp}/pixi-eden-install.XXXXXX")
@@ -173,11 +176,17 @@ install_main() {
     *":$command_bin:"*) ;;
     *) printf 'Add %s to PATH to run them by name.\n' "$command_bin" ;;
     esac
-    if [ "$updating" -eq 1 ]; then
-        printf 'Next: %s/pixi-eden install --reinstall-mode merge\n' "$command_bin"
-    else
-        printf 'Next: %s/pixi-eden install\n' "$command_bin"
+    next="$command_bin/pixi-eden install"
+    # Without these options, install refuses an account home that is in NFS mode.
+    if [ -e "$HOME/.local/state/pixi-eden-nfs/current.json" ]; then
+        next+=' --home-mode nfs --local-home PATH'
     fi
+    # The binaries can be there without a runtime, which merge cannot update.
+    case $("$command_bin/pixi-eden" version </dev/null) in
+    *'local payload: not installed'*) ;;
+    *) next+=' --reinstall-mode merge' ;;
+    esac
+    printf 'Next: %s\n' "$next"
 }
 
 install_main

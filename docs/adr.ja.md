@@ -79,7 +79,7 @@ hookの評価は呼び出し元shellの環境設定に限定し、対話shellの
 
 ### Decision
 
-`hook`と`run` / `shell`は共通のPATH優先順位・dedup構築ロジックを使う。`shell`はTTYを要求してネストを拒否し、`run`は引数をシェル再解釈せず実行する。
+`hook`と`run` / `shell`は共通のPATH優先順位・dedup構築ロジックを使う。優先順位は、有効なPixiプロジェクト環境、管理bin（専用Pixi・direnv・Pixi Globalツール）、`~/.local/bin`、継承したPATHの順とする。`shell`はTTYを要求してネストを拒否し、`run`は引数をシェル再解釈せず実行する。
 
 ### Rejected alternatives
 
@@ -229,7 +229,7 @@ leaseにhost ID、boot ID、PID namespace、PID、processのstart time、generat
 
 - `live`: 同じhost・boot・namespaceでprocessが存在し、start timeも一致する。
 - `stale`: 同じhostで、bootが変わった、processが存在しない、またはstart timeが異なる。終了を証明できるため自動回収する。
-- `unknown`: 別のhostまたはnamespaceに属し、ここからは判定できない。利用者が終了を確認し、`--force-stale-lease LEASE_ID`（非対話時は`--yes`併用）で1件ずつ回収する。
+- `unknown`: 別のhostまたはnamespaceに属し、ここからは判定できない。containerやWSL2 distroだけを再起動した場合も、kernelのbootは変わらずnamespaceだけが変わるため、再起動前のleaseはこれに当たる。利用者が終了を確認し、leaseを1件ずつ`--force-stale-lease LEASE_ID`（複数指定可、非対話時は`--yes`併用）で名指しして回収する。
 
 `live`のleaseは、どの指定でも回収しない。
 

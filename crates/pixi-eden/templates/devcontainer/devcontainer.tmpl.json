@@ -4,15 +4,17 @@
         "compose.yaml",
         "compose.override.yaml"
     ],
+    // Docker creates a missing mount point as root, which would break `pixi install` on the host.
     // Personal overrides are not committed, so a fresh clone starts with an empty file.
-    "initializeCommand": "test -e .devcontainer/compose.override.yaml || printf 'services: {}\\n' >.devcontainer/compose.override.yaml",
+    "initializeCommand": "mkdir -p .pixi && { test -e .devcontainer/compose.override.yaml || printf 'services: {}\\n' >.devcontainer/compose.override.yaml; }",
     "service": "app",
     "workspaceFolder": "/workspace",
     "mounts": [
-        // To remove the volume:
-        // 1. `docker volume ls` - Find the volume name ($USER-$DirectoryName-pixi).
+        // The devcontainer ID is unique per workspace and, unlike a directory name, is always
+        // valid in a volume name. To remove the volume:
+        // 1. `docker volume ls` - Find the volume name ($ComposeProject_$DevcontainerId-pixi).
         // 2. `docker volume rm <target>` - Delete the target volume.
-        "source=${localEnv:USER}-${localWorkspaceFolderBasename}-pixi,target=${containerWorkspaceFolder}/.pixi,type=volume"
+        "source=${devcontainerId}-pixi,target=${containerWorkspaceFolder}/.pixi,type=volume"
     ],
     "postCreateCommand": "bash ${containerWorkspaceFolder}/.devcontainer/postCreateCommand.sh"
 }

@@ -415,8 +415,9 @@ mod tests {
         std::fs::create_dir_all(launcher_path.parent().unwrap()).unwrap();
         let runtime_path = config_dir.join("runtime-hook.bash");
         let pixi_path = pixi_home.join("bin/pixi");
-        let direnv_path = pixi_home.join("bin/direnv");
+        let direnv_path = data_dir.join("bin/direnv");
         std::fs::create_dir_all(pixi_home.join("bin")).unwrap();
+        std::fs::create_dir_all(data_dir.join("bin")).unwrap();
         std::fs::write(&binary_path, b"binary-v1").unwrap();
         std::fs::write(&launcher_path, b"launcher-v1").unwrap();
         std::fs::write(&runtime_path, b"runtime-v1").unwrap();
@@ -579,7 +580,7 @@ mod tests {
             launcher: peer_artifact(peer_bin.join("pixi-eden")),
             runtime_artifact: peer_artifact(peer_config.join("runtime.json")),
             pixi: peer_artifact(peer_pixi.join("bin/pixi")),
-            direnv: peer_artifact(peer_pixi.join("bin/direnv")),
+            direnv: peer_artifact(peer_data.join("bin/direnv")),
             generation: 1,
             release: ReleaseMetadata {
                 shared_release_version: Some("0.10.0".to_owned()),
@@ -614,5 +615,30 @@ mod tests {
                 .validate_peer(&peer_state_dir, &account_home, "peer-host")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn an_artifact_recorded_for_another_user_is_refused() {
+        let context = TestContext::new();
+        let original = fixture(&context);
+        for index in 0..original.artifacts().len() {
+            let mut state = original.clone();
+            let artifact = [
+                &mut state.binary,
+                &mut state.launcher,
+                &mut state.runtime_artifact,
+                &mut state.pixi,
+                &mut state.direnv,
+            ]
+            .into_iter()
+            .nth(index)
+            .unwrap();
+            artifact.owner_uid = current_uid() + 1;
+
+            assert!(matches!(
+                parse(&serde_json::to_vec(&state).unwrap(), &state.state_dir),
+                Err(StateError::Filesystem(SafeFsError::WrongOwner { .. }))
+            ));
+        }
     }
 }

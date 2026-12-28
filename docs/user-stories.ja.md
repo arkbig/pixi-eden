@@ -150,13 +150,13 @@ NFSホームを使う開発者として、高I/Oデータをhost-localへ隔離�
 
 **関連UC**: [UC-07](use-cases.ja.md#uc-07)
 
-**関連ADR**: [ADR-006](adr.ja.md#adr-006)、[ADR-011](adr.ja.md#adr-011)
+**関連ADR**: [ADR-006](adr.ja.md#adr-006)、[ADR-009](adr.ja.md#adr-009)、[ADR-011](adr.ja.md#adr-011)
 
 ### Acceptance Criteria
 
 1. **Given** 改変済みartifact、live lease、unknown lease、またはアクティブruntimeがある
    **When** `pixi-eden uninstall --yes`を実行する
-   **Then** 削除を拒否し、対象ファイルを変更しない。同じmachineで終了を証明できるleaseは自動回収する。別hostや別containerのleaseは、利用者がprocessの終了を確認したうえで`--force-stale-lease LEASE_ID`（非対話時は`--yes`併用）により1件ずつ回収できる。live leaseは回収できない。
+   **Then** 削除を拒否し、対象ファイルを変更しない。同じmachineで終了を証明できるleaseは自動回収する。別hostや別containerのleaseは、利用者がprocessの終了を確認したうえで`--force-stale-lease LEASE_ID`（複数指定可、非対話時は`--yes`併用）で名指しして回収できる。live leaseは回収できない。
 2. **Given** NFSにvalidなpeerホストが残っている
    **When** 1台目で`pixi-eden uninstall --yes`を実行する
    **Then** 自ホストのlocal payloadと`machines/<host>`だけを削除し、共有launcher・リリース・peerの稼働を保持する。

@@ -1,16 +1,16 @@
 use crate::dependencies::{DIRENV_VERSION, Dependencies, Downloader, HttpDownloader, PIXI_VERSION};
-use crate::operation::{Operation, exclusively, recover_requested_lease};
+use crate::operation::{Operation, exclusively, recover_requested_leases};
 use crate::paths::{self, Installation};
 use crate::transaction::{self, to_json};
 use crate::{HomeModeArgument, InstallArgs, PROGRAM, ReinstallMode, nfs};
 use eden_core::atomic::{AtomicWrite, atomic_write};
-use eden_core::environment::{account_home, environment_directory};
+use eden_core::environment::{account_home, environment_directory, normalize_directory};
 use eden_core::lease::LeaseRegistry;
-use eden_core::machine::{MACHINE_ID_VARIABLE, declare_machine_id, detect_machine_id};
+use eden_core::machine::{MACHINE_ID_VARIABLE, detect_machine_id, machine_id_is_safe};
 use eden_core::prompt::{ask, confirm, is_interactive, resolve_local_home};
 use eden_core::safe_fs::{
-    current_uid, path_is_occupied, read_owned_file, validate_absolute_path,
-    validate_owned_directory,
+    FilesystemKind, current_uid, filesystem_kind, forbids_execution, path_is_occupied,
+    read_owned_file, try_path_is_occupied, validate_owned_directory,
 };
 use eden_core::state::{
     Artifact, HomeMode, ReleaseMetadata, STATE_VERSION, State, sha256_bytes, sha256_file,
@@ -19,6 +19,7 @@ use eden_core::{AppError, AppResult, ErrorKind, finish_with};
 use serde::Serialize;
 use std::env;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -54,10 +55,10 @@ enum Action {
     Initialize,
 }
 
-/// The lease that the user allowed to be recovered.
+/// The leases that the user allowed to be recovered.
 #[derive(Debug, Clone, Copy, Default)]
 struct LeaseRecovery<'a> {
-    lease_id: Option<&'a str>,
+    lease_ids: &'a [String],
     assume_yes: bool,
 }
 
@@ -95,12 +96,20 @@ pub fn install(args: &InstallArgs) -> AppResult<String> {
     if let Some(release) = request.superseding_release(&payload)? {
         return Err(continue_with(&request, &payload, &release));
     }
-    if request.installation.exists() {
-        exclusively(&request.installation, |_| {
+    if request.installation.exists()? {
+        let completed = exclusively(&request.installation, |_| {
             recover_interruption(&request, &payload)
         })?;
+        if completed && args.reinstall_mode.is_none() {
+            if let Some(message) = report_completed(&request, &payload)? {
+                return Ok(message);
+            }
+        }
     }
     let action = select_action(args, &request.installation)?;
+    if action == Action::Fresh {
+        request.warn_about_shared_home();
+    }
     install_with(
         &request,
         &payload,
@@ -108,7 +117,7 @@ pub fn install(args: &InstallArgs) -> AppResult<String> {
         &HttpDownloader,
         action,
         LeaseRecovery {
-            lease_id: args.force_stale_lease.as_deref(),
+            lease_ids: &args.force_stale_lease,
             assume_yes: args.yes,
         },
     )
@@ -121,11 +130,12 @@ impl Request {
         let local = paths::local_installation(&account_home)?;
         let shared_root = nfs::shared_root(&account_home);
         let machine_id = paths::resolve_machine_id(args.machine_id.as_deref())?;
-        declare_machine_id(&machine_id);
-        if let Some(pixi_home) = &args.pixi_home {
-            validate_absolute_path(pixi_home)?;
-        }
-        match args.home_mode.unwrap_or(HomeModeArgument::Local) {
+        let pixi_home = args
+            .pixi_home
+            .as_deref()
+            .map(|path| normalize_directory("--pixi-home", path))
+            .transpose()?;
+        let request = match args.home_mode.unwrap_or(HomeModeArgument::Local) {
             HomeModeArgument::Local => {
                 if args.local_home.is_some() {
                     return Err(AppError::usage(
@@ -133,7 +143,7 @@ impl Request {
                     ));
                 }
                 // A local installation would hide the shared one from every other host.
-                if !local.exists() && nfs::is_in_use(&shared_root)? {
+                if !local.exists()? && nfs::is_in_use(&shared_root)? {
                     return Err(AppError::new(
                         ErrorKind::User,
                         "this account home already uses NFS mode; run `pixi-eden install --home-mode nfs --local-home PATH`, or `pixi-eden uninstall` if an earlier install was interrupted",
@@ -143,23 +153,23 @@ impl Request {
                     environment_directory(variable, account_home.join(default))
                         .map(|path| path.join("pixi-eden"))
                 };
-                Ok(Self {
+                Self {
                     home_mode: HomeMode::Local,
                     machine_id,
                     local_home: account_home.clone(),
                     data_dir: directory("XDG_DATA_HOME", ".local/share")?,
                     config_dir: directory("XDG_CONFIG_HOME", ".config")?,
-                    pixi_home: args.pixi_home.clone(),
+                    pixi_home,
                     command_bin,
                     installation: local,
                     account_home,
-                })
+                }
             }
             HomeModeArgument::Nfs => {
                 let local_home = args.local_home.as_deref().ok_or_else(|| {
                     AppError::usage("--local-home is required with --home-mode nfs")
                 })?;
-                if local.exists() {
+                if local.exists()? {
                     return Err(AppError::new(
                         ErrorKind::User,
                         format!(
@@ -169,18 +179,80 @@ impl Request {
                     ));
                 }
                 let local_home = resolve_local_home(PROGRAM, &account_home, local_home, !args.yes)?;
-                Ok(Self {
+                Self {
                     home_mode: HomeMode::Nfs,
                     installation: nfs::installation(&shared_root, &machine_id),
                     machine_id,
                     data_dir: local_home.join(".local/share/pixi-eden"),
                     config_dir: local_home.join(".config/pixi-eden"),
-                    pixi_home: args.pixi_home.clone(),
+                    pixi_home,
                     command_bin,
                     local_home,
                     account_home,
-                })
+                }
             }
+        };
+        paths::adopt_machine_id(&request.home_mode, &request.machine_id);
+        request.require_usable_directories()?;
+        Ok(request)
+    }
+
+    /// Refuse directories that would fail only after the download, or only in the runtime.
+    fn require_usable_directories(&self) -> AppResult {
+        let names = match self.home_mode {
+            HomeMode::Local => ["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"],
+            HomeMode::Nfs => ["--local-home", "--local-home", "--local-home", "HOME"],
+        };
+        let directories = names
+            .into_iter()
+            .zip([
+                (&self.local_home, false),
+                (&self.data_dir, true),
+                (&self.config_dir, false),
+                (&self.installation.state_dir, false),
+            ])
+            .chain([("XDG_BIN_HOME", (&self.command_bin, true))])
+            .chain(
+                self.pixi_home
+                    .iter()
+                    .map(|path| ("--pixi-home", (path, true))),
+            );
+        for (name, (path, holds_programs)) in directories {
+            let refuse = |reason: String| {
+                AppError::new(
+                    ErrorKind::User,
+                    format!(
+                        "cannot use {}, which {name} selects: {reason}",
+                        path.display()
+                    ),
+                )
+            };
+            if path.as_os_str().as_bytes().contains(&b':') {
+                return Err(refuse("PATH cannot hold a colon".to_owned()));
+            }
+            // Missing directories are created below the closest existing one.
+            let existing = path.ancestors().find(|ancestor| path_is_occupied(ancestor));
+            if let Some(existing) = existing {
+                validate_owned_directory(existing).map_err(|error| refuse(error.to_string()))?;
+                if holds_programs && forbids_execution(existing)? {
+                    return Err(refuse(
+                        "its filesystem is mounted with noexec, so no program there can start"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Point out that a home on NFS is probably shared, which local mode does not support.
+    fn warn_about_shared_home(&self) {
+        if self.home_mode == HomeMode::Local
+            && matches!(filesystem_kind(&self.account_home), Ok(FilesystemKind::Nfs))
+        {
+            eprintln!(
+                "[{PROGRAM}] WARN the home directory is on NFS; if other hosts share it, uninstall and use `--home-mode nfs --local-home PATH` instead"
+            );
         }
     }
 
@@ -216,7 +288,8 @@ impl Request {
             launcher: artifact(self.launcher(), files.binary),
             runtime_artifact: artifact(self.config_dir.join("runtime.json"), files.runtime),
             pixi: artifact(pixi_home.join("bin/pixi"), files.pixi),
-            direnv: artifact(pixi_home.join("bin/direnv"), files.direnv),
+            // Pixi replaces files in its own `bin` when a Global package provides the same command.
+            direnv: artifact(self.data_dir.join("bin/direnv"), files.direnv),
             generation: existing.map_or(1, |state| state.generation + 1),
             release: ReleaseMetadata {
                 shared_release_version: (self.home_mode == HomeMode::Nfs)
@@ -251,6 +324,20 @@ impl Request {
             state_dir: &self.installation.state_dir,
             cache_dir: self.data_dir.join("cache"),
         })
+    }
+
+    /// The ID under which this machine-local home is already installed, if it is another one.
+    fn former_machine_id(&self) -> Option<String> {
+        let shared_root = self.installation.shared_root()?;
+        let runtime = read_owned_file(&self.config_dir.join("runtime.json")).ok()?;
+        let runtime: serde_json::Value = serde_json::from_slice(&runtime).ok()?;
+        let former = Installation::new(runtime.get("state_dir")?.as_str()?);
+        let machine_id = former.state_dir.file_name()?.to_str()?;
+        (former.shared_root() == Some(shared_root)
+            && machine_id != self.machine_id
+            && machine_id_is_safe(machine_id)
+            && former.state_file().exists())
+        .then(|| machine_id.to_owned())
     }
 
     /// A reinstall must not move an installation, because the old files would be orphaned.
@@ -288,7 +375,7 @@ impl Request {
             return Err(AppError::new(
                 ErrorKind::User,
                 format!(
-                    "this installation belongs to machine {}, not {}",
+                    "this installation belongs to machine {0}, not {1}; if the ID of this machine changed, add `--machine-id {0}`",
                     state.machine_id, self.machine_id
                 ),
             ));
@@ -305,22 +392,32 @@ struct Files<'a> {
     direnv: &'a [u8],
 }
 
-/// Undo or finish what a crashed install left behind.
-fn recover_interruption(request: &Request, payload: &Payload<'_>) -> AppResult {
+/// Undo or finish what a crashed install left behind, returning whether it was finished.
+fn recover_interruption(request: &Request, payload: &Payload<'_>) -> AppResult<bool> {
     let installation = &request.installation;
-    if path_is_occupied(&installation.uninstall_file()) {
+    if try_path_is_occupied(&installation.uninstall_file())? {
         return Err(AppError::new(
             ErrorKind::User,
             "an uninstall was interrupted; run `pixi-eden uninstall` again to finish it before installing",
         ));
     }
-    transaction::recover(installation, Some(&sha256_bytes(payload.binary)))?;
-    if path_is_occupied(&installation.lease_dir()) {
+    let completed = transaction::recover(installation, Some(&sha256_bytes(payload.binary)))?;
+    if try_path_is_occupied(&installation.lease_dir())? {
         // The generation is irrelevant for clearing the marker of a crashed operation.
         LeaseRegistry::new(installation.lease_dir(), &request.machine_id, 1)?
             .clear_abandoned_deletion()?;
     }
-    Ok(())
+    Ok(completed)
+}
+
+/// Report a recovered install of this very program, which leaves nothing to do.
+fn report_completed(request: &Request, payload: &Payload<'_>) -> AppResult<Option<String>> {
+    let state = request.installation.load()?;
+    if state.binary.sha256 != sha256_bytes(payload.binary) {
+        return Ok(None);
+    }
+    request.require_same_identity(&state)?;
+    Ok(Some(completion_message(&state)))
 }
 
 fn install_with(
@@ -367,7 +464,7 @@ fn install_locked(
 ) -> AppResult<String> {
     let installation = &request.installation;
     let existing = match action {
-        Action::Fresh if path_is_occupied(&installation.state_file()) => {
+        Action::Fresh if try_path_is_occupied(&installation.state_file())? => {
             return Err(AppError::new(
                 ErrorKind::User,
                 "PixiEden was installed meanwhile; run the same command again",
@@ -389,7 +486,7 @@ fn install_locked(
                 &state.machine_id,
                 state.generation,
             )?;
-            recover_requested_lease(&registry, recovery.lease_id, recovery.assume_yes)?;
+            recover_requested_leases(&registry, recovery.lease_ids, recovery.assume_yes)?;
             registry.begin_deletion()?.finish()?;
             Some(registry)
         }
@@ -473,20 +570,30 @@ fn require_replaceable_files(
         return Ok(());
     }
     if action == Action::Fresh {
+        if let Some(machine_id) = request.former_machine_id() {
+            return Err(AppError::new(
+                ErrorKind::User,
+                format!(
+                    "{} is installed for machine {machine_id}, not {}; if the ID of this machine changed, add `--machine-id {machine_id}`",
+                    request.local_home.display(),
+                    request.machine_id
+                ),
+            ));
+        }
         let pixi_home = request.resolved_pixi_home(None);
         for path in [
             request.data_dir.join("bin/pixi-eden"),
             request.config_dir.join("runtime.json"),
             pixi_home.join("bin/pixi"),
-            pixi_home.join("bin/direnv"),
+            request.data_dir.join("bin/direnv"),
         ] {
-            if path_is_occupied(&path) {
+            if try_path_is_occupied(&path)? {
                 return Err(refuse_overwrite(&path));
             }
         }
     }
     let launcher = request.launcher();
-    if !path_is_occupied(&launcher) {
+    if !try_path_is_occupied(&launcher)? {
         return Ok(());
     }
     let launcher_sha256 = sha256_file(&launcher)?;
@@ -515,7 +622,7 @@ fn refuse_overwrite(path: &Path) -> AppError {
 
 /// Whether a file already has the wanted contents and owner permissions.
 fn is_current(path: &Path, contents: &[u8], mode: u32) -> AppResult<bool> {
-    if !path_is_occupied(path) {
+    if !try_path_is_occupied(path)? {
         return Ok(false);
     }
     let actual_mode = fs::symlink_metadata(path)
@@ -531,10 +638,10 @@ fn is_current(path: &Path, contents: &[u8], mode: u32) -> AppResult<bool> {
 }
 
 fn select_action(args: &InstallArgs, installation: &Installation) -> AppResult<Action> {
-    if !path_is_occupied(&installation.state_file()) {
+    if !try_path_is_occupied(&installation.state_file())? {
         if args.reinstall_mode.is_some()
             || args.confirm_initialize
-            || args.force_stale_lease.is_some()
+            || !args.force_stale_lease.is_empty()
         {
             return Err(AppError::usage(
                 "reinstall options require an existing installation",
@@ -588,7 +695,9 @@ fn continue_with(
     // launcher written by `install.sh` is brought up to date here.
     let launcher = request.launcher();
     let updated = (|| -> AppResult {
-        if path_is_occupied(&launcher) && sha256_file(&launcher)? == sha256_bytes(payload.binary) {
+        if try_path_is_occupied(&launcher)?
+            && sha256_file(&launcher)? == sha256_bytes(payload.binary)
+        {
             let binary = read_owned_file(&release.binary())?;
             atomic_write(AtomicWrite::new(&launcher, &binary, 0o755))?;
         }
@@ -880,6 +989,49 @@ mod tests {
     }
 
     #[test]
+    fn an_install_interrupted_after_its_commit_is_finished_and_reported() {
+        let host = Host::local();
+        host.install("0.10.0", Action::Fresh).unwrap();
+        let finish = |version: &str| {
+            let payload = Payload {
+                version,
+                binary: version.as_bytes(),
+            };
+            fs::write(
+                host.request.installation.transaction_file(),
+                r#"{"version":1,"phase":"cleanup","managed_roots":[],"entries":[]}"#,
+            )
+            .unwrap();
+            assert!(recover_interruption(&host.request, &payload).unwrap());
+            report_completed(&host.request, &payload).unwrap()
+        };
+
+        assert!(finish("0.10.0").unwrap().contains("Installed PixiEden"));
+        // Another version still has to be installed over the finished one.
+        assert_eq!(finish("0.11.0"), None);
+    }
+
+    #[test]
+    fn a_changed_machine_id_is_explained() {
+        for host in [Host::local(), Host::nfs()] {
+            host.install("0.10.0", Action::Fresh).unwrap();
+            let is_nfs = host.request.home_mode == HomeMode::Nfs;
+            let mut request = host.request.clone();
+            request.machine_id = "host-b".to_owned();
+            if is_nfs {
+                request.installation =
+                    nfs::installation(&nfs::shared_root(host.context.home()), "host-b");
+            }
+
+            let action = if is_nfs { Action::Fresh } else { Action::Merge };
+            let error = host.run(&request, "0.10.0", action).unwrap_err();
+
+            assert!(error.message().contains("--machine-id host-a"), "{error}");
+            host.state();
+        }
+    }
+
+    #[test]
     fn a_reinstall_cannot_move_the_installation() {
         let host = Host::local();
         host.install("0.10.0", Action::Fresh).unwrap();
@@ -948,7 +1100,7 @@ mod tests {
         let second = host.nfs_request("host-b");
 
         assert!(host.run(&second, "0.10.0", Action::Fresh).is_err());
-        assert!(!second.installation.exists());
+        assert!(!second.installation.exists().unwrap());
         host.run(&second, "0.11.0", Action::Fresh).unwrap();
     }
 
@@ -976,7 +1128,7 @@ mod tests {
             pixi_home: None,
             yes: true,
             reinstall_mode: None,
-            force_stale_lease: None,
+            force_stale_lease: Vec::new(),
             confirm_initialize: false,
         };
         assert_eq!(select_action(&base, installation).unwrap(), Action::Fresh);
@@ -1006,5 +1158,77 @@ mod tests {
         assert_eq!(parse_reinstall_mode("m").unwrap(), ReinstallMode::Merge);
         assert!(parse_reinstall_mode("").is_err());
         assert!(parse_reinstall_mode("yes").is_err());
+    }
+
+    #[test]
+    fn directories_that_cannot_work_are_refused_before_the_download() {
+        let host = Host::local();
+        host.request.require_usable_directories().unwrap();
+        let root = host.context.root();
+        let file = host.context.write_fixture("file", "");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(host.context.home(), &link).unwrap();
+        for path in [root.join("a:b"), file.join("pixi"), link.join("pixi")] {
+            let mut request = host.request.clone();
+            request.pixi_home = Some(path.clone());
+            let error = request.require_usable_directories().unwrap_err();
+            assert!(error.message().contains("--pixi-home"), "{error}");
+
+            let mut request = host.request.clone();
+            request.command_bin = path;
+            let error = request.require_usable_directories().unwrap_err();
+            assert!(error.message().contains("XDG_BIN_HOME"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_global_package_cannot_replace_the_managed_direnv() {
+        let host = Host::local();
+        host.install("0.10.0", Action::Fresh).unwrap();
+        fs::write(host.state().pixi_home.join("bin/direnv"), b"global").unwrap();
+        host.state();
+    }
+
+    /// Lets another holder take the lock over while the download runs.
+    struct LockTakeover<'a> {
+        downloader: &'a FakeDownloader,
+        lock_file: PathBuf,
+    }
+
+    impl Downloader for LockTakeover<'_> {
+        fn fetch(&self, url: &str) -> AppResult<Vec<u8>> {
+            eden_test_support::replace_file(&self.lock_file);
+            self.downloader.fetch(url)
+        }
+    }
+
+    #[test]
+    fn a_lock_lost_during_the_download_stops_before_anything_is_written() {
+        for host in [Host::local(), Host::nfs()] {
+            let downloader = LockTakeover {
+                downloader: &host.downloader,
+                lock_file: host.request.installation.lock_file(),
+            };
+
+            let error = install_with(
+                &host.request,
+                &Payload {
+                    version: "0.10.0",
+                    binary: b"0.10.0",
+                },
+                &host.dependencies,
+                &downloader,
+                Action::Fresh,
+                LeaseRecovery::default(),
+            )
+            .unwrap_err();
+
+            assert!(error.message().contains("lock"), "{error}");
+            assert!(!host.request.launcher().exists());
+            assert!(!host.request.data_dir.join("bin/pixi-eden").exists());
+            assert!(!host.request.installation.state_file().exists());
+            let shared_root = nfs::shared_root(host.context.home());
+            assert!(!shared_root.join("current.json").exists());
+        }
     }
 }

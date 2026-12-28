@@ -123,7 +123,7 @@ lifecycle_expect 'generation: 2' pixi-eden status
 lifecycle_expect "local payload: $UPDATE_VERSION" pixi-eden version
 lifecycle_pass 'an update keeps the runtime usable and is completed by merge'
 
-printf 'changed' >>"$DATA_DIR/pixi/bin/direnv"
+printf 'changed' >>"$DATA_DIR/bin/direnv"
 rm -- "$ACCOUNT_HOME/.config/pixi-eden/runtime.json"
 if lifecycle_run pixi-eden install --reinstall-mode merge >/dev/null 2>&1; then
     lifecycle_fail 'merge accepted changed files'

@@ -3,7 +3,7 @@ use crate::lock::{LockKind, ShortLock};
 use crate::machine::machine_id_is_safe;
 use crate::process::{ProcessIdentity, ProcessStatus};
 use crate::safe_fs::{
-    DirectoryHandle, SafeFsError, current_uid, path_is_occupied, same_inode,
+    DirectoryHandle, SafeFsError, current_uid, same_inode, try_path_is_occupied,
     validate_owned_directory,
 };
 use crate::{AppError, ErrorKind};
@@ -149,14 +149,18 @@ impl fmt::Display for LeaseError {
                 for lease in leases {
                     write!(formatter, "\n  {lease}")?;
                 }
-                if leases
+                let mut unknown = leases
                     .iter()
-                    .any(|lease| lease.status == LeaseStatus::Unknown)
-                {
+                    .filter(|lease| lease.status == LeaseStatus::Unknown)
+                    .peekable();
+                if unknown.peek().is_some() {
                     write!(
                         formatter,
-                        "\nunknown leases belong to another host or container; once their process has ended, recover them with --force-stale-lease LEASE_ID"
+                        "\nunknown leases belong to another host or container, or to this one before the container or WSL distro restarted; once their processes have ended, run the same command with"
                     )?;
+                }
+                for lease in unknown {
+                    write!(formatter, " --force-stale-lease {}", lease.record.lease_id)?;
                 }
                 Ok(())
             }
@@ -305,7 +309,9 @@ impl LeaseRegistry {
                 match read_and_classify_lease(&directory, &path, &self.machine_id) {
                     Ok(classified) => classified,
                     // Diagnostics list without the registry lock, so a lease may be released here.
-                    Err(_) if !path_is_occupied(&path) => continue,
+                    Err(_) if !try_path_is_occupied(&path).map_err(LeaseError::Filesystem)? => {
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 };
             leases.push(LeaseInfo {
@@ -948,5 +954,34 @@ mod tests {
             }
         });
         assert!(registry.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_lease_or_marker_of_another_user_is_refused() {
+        let context = TestContext::new();
+        let registry = registry(&context, 1);
+        let change_owner = |path: &Path| {
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            record["owner_uid"] = (current_uid() + 1).into();
+            std::fs::write(path, record.to_string()).unwrap();
+        };
+        let lease = registry.acquire(LeaseKind::Run).unwrap();
+        let lease_path = context
+            .root()
+            .join(format!("{}.json", lease.record().lease_id));
+        change_owner(&lease_path);
+        assert!(matches!(
+            registry.list(),
+            Err(LeaseError::UnknownLease { .. })
+        ));
+
+        std::fs::remove_file(&lease_path).unwrap();
+        std::mem::forget(registry.begin_deletion().unwrap());
+        change_owner(&context.root().join(DELETE_MARKER));
+        assert!(matches!(
+            registry.clear_abandoned_deletion(),
+            Err(LeaseError::UnknownLease { .. })
+        ));
     }
 }

@@ -60,6 +60,15 @@ CI runs the full verification gate, which adds the CLI contract, the install lif
 bash scripts/verify-release-gate.sh --mode full
 ```
 
+## NFS Architecture and Ownership Boundaries
+
+- The shared account home holds only `machines/<machine-id>/state.json`, `machines/<machine-id>/leases/`, `releases/<version>-<sha256>/`, `current.json`, and the shared launcher (`~/.local/bin/pixi-eden` by default). The launcher runs the local payload of the host that executes it.
+- The host-local side holds the local payload (`$XDG_DATA_HOME/pixi-eden/bin/pixi-eden`, under the local home in NFS mode), `runtime.json`, a dedicated `PIXI_HOME`, the cache, and `eden-home`'s `init.json`, `chezmoi` persistent state, and cache.
+- Peer state is loaded with `eden_core::state::load_peer` through `nfs::peers`, which validates a peer's declaration without requiring that host's local artifacts to be intact.
+- If `renameat2(..., RENAME_NOREPLACE)` fails with `EINVAL`, `ENOSYS`, or `EOPNOTSUPP` (as on some NFSv4.1 mounts), `eden-core::atomic` falls back to `linkat`, verifies the inode, and then calls `unlinkat`.
+- In NFS mode, `expose` refuses destinations under the account home or on an NFS filesystem, and points to a host-local path under the local home.
+- `eden-home apply` atomically records `applied`, `conflict`, `safety-failure`, or `external-failure` in its `--result-file`. `pixi-eden` uses that result together with the exit status to decide between continuing in a degraded state and stopping.
+
 ## Pinned External Dependencies
 
 Check upstream stable versions (read-only) before cutting a release candidate:

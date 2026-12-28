@@ -101,3 +101,58 @@ fn shell_rejects_non_interactive_input() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("interactive TTY"));
 }
+
+/// Run `install` with a proxy that refuses every connection, so that a missing refusal can
+/// never reach the network.
+fn install_offline(context: &TestContext, arguments: &[&str]) -> Output {
+    context
+        .isolated_command(env!("CARGO_BIN_EXE_pixi-eden"))
+        .env("https_proxy", "http://127.0.0.1:9")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("PIXI_EDEN_MACHINE_ID", "test-machine")
+        .arg("install")
+        .args(arguments)
+        .output()
+        .expect("run pixi-eden install")
+}
+
+#[test]
+fn local_mode_is_refused_in_an_account_home_that_uses_nfs_mode() {
+    let context = TestContext::new();
+    context.write_fixture("home/.local/state/pixi-eden-nfs/current.json", "{}");
+
+    for arguments in [&["--yes"][..], &["--yes", "--home-mode", "local"]] {
+        let output = install_offline(&context, arguments);
+
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("already uses NFS mode"), "{message}");
+        assert!(!context.root().join("xdg-state/pixi-eden").exists());
+    }
+}
+
+#[test]
+fn nfs_mode_is_refused_in_an_account_home_that_uses_local_mode() {
+    let context = TestContext::new();
+    context.write_fixture("xdg-state/pixi-eden/state.json", "{}");
+    let local_home = context.root().join("local");
+    std::fs::create_dir(&local_home).expect("create local home");
+    let local_home_argument = local_home.to_str().expect("UTF-8 path");
+
+    let output = install_offline(
+        &context,
+        &[
+            "--yes",
+            "--home-mode",
+            "nfs",
+            "--local-home",
+            local_home_argument,
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("installed in local mode"), "{message}");
+    assert!(!context.home().join(".local/state/pixi-eden-nfs").exists());
+    assert_eq!(std::fs::read_dir(&local_home).expect("list").count(), 0);
+}

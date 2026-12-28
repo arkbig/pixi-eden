@@ -21,6 +21,34 @@ are installed or nothing changes. It reads these variables:
 
 `pixi-eden install` provisions the dedicated runtime. It never edits your shell startup files.
 
+### Behind a Proxy with a Private CA
+
+`pixi-eden install` honors `HTTPS_PROXY` and `NO_PROXY`, and trusts the certificates of the system. If
+it reports `invalid peer certificate: UnknownIssuer`, add the CA of the proxy to the system
+certificates:
+
+```bash
+sudo cp proxy-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates
+```
+
+Without administrator rights, set `SSL_CERT_FILE` to a PEM bundle. The bundle replaces the system
+certificates, so include them as well:
+
+```bash
+cat /etc/ssl/certs/ca-certificates.crt proxy-ca.crt >"$HOME/ca-bundle.pem"
+```
+
+```bash
+export SSL_CERT_FILE="$HOME/ca-bundle.pem"
+```
+
+Pixi itself also reads `SSL_CERT_FILE`. Export it in your shell startup file, in either case, so that
+Pixi trusts the proxy too; after `update-ca-certificates`, use
+`/etc/ssl/certs/ca-certificates.crt`.
+
+If the error is `No CA certificates were loaded from the system`, install the `ca-certificates`
+package.
+
 ## Update
 
 A runtime cannot be replaced while it is in use, and a shell that evaluated `pixi-eden hook` uses it
@@ -41,9 +69,12 @@ until the shell exits.
 | --- | --- |
 | An install was interrupted | Run the same `pixi-eden install` again |
 | An uninstall was interrupted | Run `pixi-eden uninstall` again |
-| A managed file was changed or removed | `pixi-eden install --reinstall-mode initialize` |
+| A managed file was changed or removed | `pixi-eden install --reinstall-mode initialize`. In NFS mode, add the same `--home-mode nfs` and `--local-home` as before |
 | Another host stopped during an install, uninstall, or prune, and its lock blocks this one | Run the same command on that host again, or retry here once the lock is 60 minutes old |
-| A lease of another host or container remains although its process ended | Add `--force-stale-lease LEASE_ID` to `install` or `uninstall` |
+| A lease of another host or container remains although its process ended | Add `--force-stale-lease LEASE_ID` to `install` or `uninstall`, once for each lease |
+| `unknown` leases remain after only a container or a WSL distro restarted, for example with `wsl --terminate` | The same. The error message contains the options to add |
+| The ID of the machine changed, for example with a new `/etc/machine-id` | Add `--machine-id` with the ID that the error message names |
+| A machine that no longer exists has an interrupted installation and blocks `prune` or `uninstall` in NFS mode | Make sure that the machine is gone, then remove the directory that the error message names |
 
 `initialize` replaces every managed file, including changed ones. Pixi Global
 packages, exposures, and the cache stay as they are.
@@ -96,10 +127,76 @@ source below `eden-home/source`, or accept the source with
 `eden-home init` again to seed it from the account home. Inside the runtime, `--local-home` can be
 omitted.
 
+`eden-home apply --dry-run` prints the changes as a diff without making them. The diff contains the
+contents of private files too. A `chezmoi` script can call `pixi-eden run`, which then does not apply
+again.
+
+## Generated Dockerfile
+
+The image that `pixi-eden generate dockerfile` describes holds only the environment in `/opt/pixi`.
+Mount the project at `/workspace` and run the command directly:
+
+```bash
+docker build -t my-ci -f Dockerfile .
+docker run --rm -v "$PWD":/workspace --user "$(id -u):$(id -g)" my-ci run-tests-command
+```
+
+`generate` writes to the root of the Pixi workspace, also when you run it in a member package, and
+prints that directory. Build from there.
+
+The builder stage copies the manifest, `pixi.lock`, and the README and license files. When the
+manifest refers to a local path, as a path dependency or in `find-links`, it copies the whole project
+except what `.dockerignore` excludes. Paths outside the project are not part of the build context.
+
+`.git/` is excluded too, so a project that takes its version from Git, for example with
+`setuptools-scm`, fails with `unable to detect version`. Pass the version as a build argument:
+
+```bash
+docker build --build-arg SETUPTOOLS_SCM_PRETEND_VERSION=1.2.3 -t my-ci -f Dockerfile .
+```
+
+Direct execution uses the programs of the environment without activating it: `CONDA_PREFIX` and the
+`[activation.env]` variables are not set, and Pixi tasks cannot be run by name. When you need those,
+use `pixi run --as-is`, which is short for `--no-install --frozen`:
+
+```bash
+docker run --rm -v "$PWD":/workspace --user "$(id -u):$(id -g)" my-ci pixi run --as-is <task>
+```
+
+If you built the image with `--build-arg PIXI_ENVIRONMENT_NAME=<name>`, add `-e <name>`.
+
+Without `--as-is`, `pixi run` can try to change the environment, which belongs to root. It then
+fails with `failed to acquire install lock on prefix ... Permission denied`, for example when the
+project is an editable dependency of itself, as after `pixi init --format pyproject`, or when the
+manifest changed after the image was built. In the latter case it also rewrites `pixi.lock` on the
+host. `--as-is` does neither, but it runs the environment of the image without saying that it is out
+of date, so rebuild the image after you change dependencies.
+
+### `pixi install` Fails on the Host Afterwards
+
+If the project had no `.pixi/envs` on the host, `pixi run` in the container, with or without
+`--as-is`, leaves a symlink `.pixi/envs` that points into `/opt/pixi`. The next `pixi install` on the
+host then fails:
+
+```text
+failed to create directory `.../.pixi/envs/default/conda-meta`: File exists (os error 17)
+```
+
+Remove the link, and nothing else, then install again:
+
+```bash
+rm .pixi/envs
+pixi install
+```
+
+Direct execution does not create the link. Neither does `pixi run` when the host environment already
+exists; Pixi warns that it ignores `/workspace/.pixi/envs` and leaves it unchanged.
+
 ## Verification Before a Release
 
 CI runs `scripts/verify-release-gate.sh --mode full`. The release workflow also runs
-`scripts/verify-real-tools.sh` and `scripts/verify-nfs.sh`. The restart of WSL2 cannot be automated
+`scripts/verify-real-tools.sh` and `scripts/verify-nfs.sh`, which need Docker with Compose. The former
+also needs Node.js 22.12 or later with `npx`. The restart of WSL2 cannot be automated
 there, so check it by hand when a release changes how leases or locks are judged after a restart.
 
 ### WSL2 Ubuntu 24.04

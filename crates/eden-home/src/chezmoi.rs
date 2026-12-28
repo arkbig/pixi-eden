@@ -1,4 +1,5 @@
 use crate::home::InitState;
+use eden_core::apply_scope;
 use eden_core::state::{sha256_bytes, sha256_file};
 use eden_core::{AppError, AppResult, ErrorKind};
 use serde::Deserialize;
@@ -14,6 +15,8 @@ pub const EXPECTED_VERSION: &str = "2.75.0";
 #[derive(Debug)]
 pub struct Chezmoi {
     program: OsString,
+    /// Whether to tell chezmoi and its scripts that an apply is running.
+    applying: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,16 +40,32 @@ impl Chezmoi {
     pub fn new(program: impl Into<OsString>) -> Self {
         Self {
             program: program.into(),
+            applying: false,
         }
     }
 
     /// Apply the source, refusing to touch any local file that chezmoi did not write.
+    ///
+    /// A dry run returns the changes that applying would make, and nothing otherwise.
     pub fn apply(
         &self,
         state: &InitState,
         force: bool,
         dry_run: bool,
-    ) -> Result<(), (ApplyFailureKind, AppError)> {
+    ) -> Result<Vec<u8>, (ApplyFailureKind, AppError)> {
+        let applying = Self {
+            program: self.program.clone(),
+            applying: true,
+        };
+        applying.apply_source(state, force, dry_run)
+    }
+
+    fn apply_source(
+        &self,
+        state: &InitState,
+        force: bool,
+        dry_run: bool,
+    ) -> Result<Vec<u8>, (ApplyFailureKind, AppError)> {
         let external = |error| (ApplyFailureKind::External, error);
         self.compatible_version().map_err(external)?;
         if !force {
@@ -72,11 +91,23 @@ impl Chezmoi {
         command
             // A dry run changes nothing, and the conflicts were ruled out above.
             .args((force || dry_run).then_some("--force=true"))
-            .args(dry_run.then_some("--dry-run=true"))
+            // Without `--verbose`, a dry run is silent about what it would do.
+            .args(
+                dry_run
+                    .then_some(["--dry-run=true", "--verbose=true", "--no-pager=true"])
+                    .into_iter()
+                    .flatten(),
+            )
             .arg("apply")
             .stdin(Stdio::inherit());
-        let Err(error) = run(command) else {
-            return Ok(());
+        let applied = if dry_run {
+            preview(command)
+        } else {
+            run(command).map(|()| Vec::new())
+        };
+        let error = match applied {
+            Ok(preview) => return Ok(preview),
+            Err(error) => error,
         };
         // A local file may have been edited since the check above.
         if !force {
@@ -215,16 +246,18 @@ impl Chezmoi {
             .arg(&state.persistent_state)
             .arg("--cache")
             .arg(&state.cache)
-            .args([
-                "--error-on-conflict=true",
-                "--less-interactive=true",
-                "--no-tty=true",
-            ])
+            .args(["--error-on-conflict=true", "--no-tty=true"])
             .env("HOME", &state.local_home)
             .env("XDG_CONFIG_HOME", state.local_home.join(".config"))
             .env("XDG_DATA_HOME", state.local_home.join(".local/share"))
             .env("XDG_STATE_HOME", state.local_home.join(".local/state"))
             .env("XDG_CACHE_HOME", state.local_home.join(".cache"));
+        if self.applying {
+            command.env(
+                apply_scope::APPLY_VARIABLE,
+                apply_scope::value(&state.local_home),
+            );
+        }
         command
     }
 }
@@ -302,6 +335,20 @@ fn run(mut command: Command) -> AppResult {
         Ok(())
     } else {
         Err(AppError::external("chezmoi apply", status))
+    }
+}
+
+/// Run a dry `chezmoi apply` and collect what it prints, so that a reader that closes early ends
+/// this program quietly instead of failing chezmoi.
+fn preview(mut command: Command) -> AppResult<Vec<u8>> {
+    let output = command
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| execution_error("chezmoi apply", error))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(AppError::external("chezmoi apply", output.status))
     }
 }
 
@@ -386,7 +433,7 @@ esac
         let state = state(&context);
         let log = context.root().join("log");
         let apply = format!(
-            "{{ printf '<%s>\n' \"$@\"; printf 'config=%s home=%s\n' \"$XDG_CONFIG_HOME\" \"$HOME\"; }} > '{}'",
+            "{{ printf '<%s>\n' \"$@\"; printf 'config=%s home=%s\napply=%s\n' \"$XDG_CONFIG_HOME\" \"$HOME\" \"$EDEN_HOME_APPLY\"; }} > '{}'",
             log.display()
         );
 
@@ -405,12 +452,15 @@ esac
                 state.persistent_state.display()
             ),
             format!("<--cache>\n<{}>\n", state.cache.display()),
-            "<--less-interactive=true>\n".to_owned(),
-            "<--force=true>\n<--dry-run=true>\n<apply>\n".to_owned(),
+            "<--force=true>\n<--dry-run=true>\n<--verbose=true>\n<--no-pager=true>\n<apply>\n"
+                .to_owned(),
             format!("config={local_home}/.config home={local_home}\n"),
+            format!("apply={}:{local_home}\n", std::process::id()),
         ] {
             assert!(log.contains(&expected), "missing {expected:?} in {log}");
         }
+        // With this flag, chezmoi 2.75.0 fails to apply a source with scripts a second time.
+        assert!(!log.contains("--less-interactive"), "{log}");
     }
 
     fn written(entries: &[(&Path, &str, Option<&str>)]) -> String {
@@ -521,6 +571,17 @@ esac
 
         runner.apply(&state, true, false).unwrap();
         assert!(applied.exists());
+    }
+
+    #[test]
+    fn a_dry_run_returns_what_applying_would_change() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let runner = fake(&context, "", "", "printf 'diff --git a/.new b/.new\\n'");
+
+        let preview = runner.apply(&state, false, true).unwrap();
+        assert_eq!(preview, b"diff --git a/.new b/.new\n");
+        assert!(runner.apply(&state, false, false).unwrap().is_empty());
     }
 
     #[test]

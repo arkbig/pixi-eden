@@ -1,11 +1,13 @@
-use crate::operation::{Operation, exclusively, recover_requested_lease};
+use crate::operation::{Operation, exclusively, recover_requested_leases};
 use crate::paths::{self, Installation};
-use crate::transaction::{self, to_json};
+use crate::transaction::{self, remove_temporary_files, to_json};
 use crate::{PROGRAM, UninstallArgs, nfs, pixi_global};
-use eden_core::atomic::{AtomicWrite, TEMPORARY_PREFIX, atomic_write, remove_verified_regular};
+use eden_core::atomic::{AtomicWrite, atomic_write, remove_verified_regular};
 use eden_core::lease::LeaseRegistry;
 use eden_core::prompt::confirm;
-use eden_core::safe_fs::{path_is_occupied, read_owned_file, validate_owned_directory};
+use eden_core::safe_fs::{
+    FilesystemKind, filesystem_kind, path_is_occupied, read_owned_file, try_path_is_occupied,
+};
 use eden_core::state::{HomeMode, State, sha256_file, sha256_is_well_formed};
 use eden_core::{AppError, AppResult, ErrorKind, finish_with};
 use serde::{Deserialize, Serialize};
@@ -33,7 +35,7 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
             .shared_root()
             .map_or(Ok(false), nfs::is_abandoned)
     };
-    if !installation.exists() && !has_abandoned_release()? {
+    if !installation.exists()? && !has_abandoned_release()? {
         return Err(AppError::new(
             ErrorKind::User,
             format!(
@@ -81,13 +83,14 @@ fn uninstall_locked(
     operation: &Operation<'_>,
 ) -> AppResult<String> {
     transaction::recover(installation, running_sha256)?;
-    if !installation.exists() {
+    if !installation.exists()? {
         if let Some(shared_root) = installation.shared_root() {
             nfs::remove_abandoned_releases(shared_root)?;
         }
+        remove_temporary_files(&installation.state_dir);
         return Ok("Removed an install that had not completed".to_owned());
     }
-    let resumed = path_is_occupied(&installation.uninstall_file());
+    let resumed = try_path_is_occupied(&installation.uninstall_file())?;
     let manifest = if resumed {
         Manifest::load(installation)?.accept_running_launcher(running_sha256)?
     } else {
@@ -102,16 +105,17 @@ fn uninstall_locked(
         }
         None => true,
     };
-    let files = manifest.files(installation, is_last_host);
+    let files = manifest.files(installation, is_last_host || has_private_launcher(state)?);
     for (path, sha256) in &files {
-        require_unchanged(path, sha256, resumed)?;
+        require_unchanged(state, path, sha256, resumed)?;
     }
-    if !resumed && !path_is_occupied(&state.pixi.path) {
+    if !resumed && !try_path_is_occupied(&state.pixi.path)? {
         return Err(AppError::new(
             ErrorKind::User,
             format!(
-                "{} is missing, so exposed commands cannot be checked; restore it with `pixi-eden install --reinstall-mode initialize` first",
-                state.pixi.path.display()
+                "{} is missing, so exposed commands cannot be checked; restore it with `{}` first",
+                state.pixi.path.display(),
+                nfs::repair_command(state)
             ),
         ));
     }
@@ -130,7 +134,7 @@ fn uninstall_locked(
     let lease_dir = eden_core::safe_fs::ensure_owned_directory(&installation.lease_dir())?;
     let registry = LeaseRegistry::new(lease_dir, &state.machine_id, state.generation)?;
     registry.clear_abandoned_deletion()?;
-    recover_requested_lease(&registry, args.force_stale_lease.as_deref(), args.yes)?;
+    recover_requested_leases(&registry, &args.force_stale_lease, args.yes)?;
     let deletion = registry.begin_deletion()?;
     let removed = (|| {
         // The confirmation above may have taken long.
@@ -147,7 +151,7 @@ fn uninstall_locked(
             nfs::remove_releases(shared_root)?;
         }
         for (path, sha256) in &files {
-            if path_is_occupied(path) {
+            if try_path_is_occupied(path)? {
                 remove_verified_regular(path, sha256)?;
             }
         }
@@ -178,7 +182,7 @@ impl Manifest {
             manifest_version: MANIFEST_VERSION,
             state_sha256: sha256_file(&installation.state_file())?,
             // A mismatch is reported against the recorded hash when the launcher must go.
-            launcher_sha256: path_is_occupied(&state.launcher.path)
+            launcher_sha256: try_path_is_occupied(&state.launcher.path)?
                 .then(|| state.launcher.sha256.clone()),
             state,
         }
@@ -191,8 +195,8 @@ impl Manifest {
     /// by the program that is running now.
     fn accept_running_launcher(mut self, running_sha256: Option<&str>) -> AppResult<Self> {
         let launcher = &self.state.launcher.path;
-        if let Some(running) = running_sha256.filter(|_| path_is_occupied(launcher)) {
-            if sha256_file(launcher)? == running {
+        if let Some(running) = running_sha256 {
+            if try_path_is_occupied(launcher)? && sha256_file(launcher)? == running {
                 self.launcher_sha256 = Some(running.to_owned());
             }
         }
@@ -239,7 +243,7 @@ impl Manifest {
     }
 
     /// The files to remove, with the state last because it identifies the installation.
-    fn files(&self, installation: &Installation, is_last_host: bool) -> Vec<(PathBuf, String)> {
+    fn files(&self, installation: &Installation, with_launcher: bool) -> Vec<(PathBuf, String)> {
         let state = &self.state;
         let mut files: Vec<_> = [
             &state.binary,
@@ -250,8 +254,7 @@ impl Manifest {
         .into_iter()
         .map(|artifact| (artifact.path.clone(), artifact.sha256.clone()))
         .collect();
-        // Every host starts PixiEden through the same launcher in the account home.
-        if let Some(sha256) = self.launcher_sha256.as_ref().filter(|_| is_last_host) {
+        if let Some(sha256) = self.launcher_sha256.as_ref().filter(|_| with_launcher) {
             files.push((state.launcher.path.clone(), sha256.clone()));
         }
         files.push((installation.state_file(), self.state_sha256.clone()));
@@ -259,15 +262,28 @@ impl Manifest {
     }
 }
 
-fn require_unchanged(path: &Path, sha256: &str, resumed: bool) -> AppResult {
-    if !path_is_occupied(path) || sha256_file(path)? == sha256 {
+/// Whether no other host can start PixiEden through this launcher.
+///
+/// All hosts share the one in the account home, but `XDG_BIN_HOME` may select a local directory.
+fn has_private_launcher(state: &State) -> AppResult<bool> {
+    let launcher = &state.launcher.path;
+    Ok(!launcher.starts_with(&state.account_home)
+        && try_path_is_occupied(launcher)?
+        && filesystem_kind(launcher)? == FilesystemKind::Local)
+}
+
+fn require_unchanged(state: &State, path: &Path, sha256: &str, resumed: bool) -> AppResult {
+    if !try_path_is_occupied(path)? || sha256_file(path)? == sha256 {
         return Ok(());
     }
     // An interrupted uninstall can only be finished, not repaired.
     let hint = if resumed {
-        "move it away and run `pixi-eden uninstall` again"
+        "move it away and run `pixi-eden uninstall` again".to_owned()
     } else {
-        "restore it with `pixi-eden install --reinstall-mode initialize`, or move it away"
+        format!(
+            "restore it with `{}`, or move it away",
+            nfs::repair_command(state)
+        )
     };
     Err(AppError::new(
         ErrorKind::User,
@@ -302,22 +318,6 @@ fn remove_empty_directories(installation: &Installation, state: &State) -> Vec<P
     kept
 }
 
-/// Remove files that a crash left in the middle of an atomic write.
-fn remove_temporary_files(directory: &Path) {
-    if validate_owned_directory(directory).is_err() {
-        return;
-    }
-    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
-        let is_temporary = entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(TEMPORARY_PREFIX);
-        if is_temporary && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,7 +327,7 @@ mod tests {
 
     const YES: UninstallArgs = UninstallArgs {
         yes: true,
-        force_stale_lease: None,
+        force_stale_lease: Vec::new(),
     };
 
     fn uninstall(fixture: &Fixture) -> AppResult<String> {
@@ -550,6 +550,20 @@ mod tests {
     }
 
     #[test]
+    fn each_host_removes_a_launcher_that_no_other_host_can_use() {
+        let mut fixture = Fixture::nfs();
+        let shared_launcher = fixture.state.launcher.path.clone();
+        assert!(!has_private_launcher(&fixture.state).unwrap());
+
+        let private_bin = fixture.context.root().join("host-bin");
+        fs::create_dir(&private_bin).unwrap();
+        fixture.state.launcher.path = private_bin.join("pixi-eden");
+        fs::rename(&shared_launcher, &fixture.state.launcher.path).unwrap();
+
+        assert!(has_private_launcher(&fixture.state).unwrap());
+    }
+
+    #[test]
     fn an_install_that_never_completed_is_removed() {
         let fixture = Fixture::new();
         let installation = fixture.installation();
@@ -569,5 +583,49 @@ mod tests {
         uninstall(&fixture).unwrap();
         assert!(!fixture.state.binary.path.exists());
         assert!(!installation.state_dir.exists());
+    }
+
+    #[test]
+    fn a_machine_that_cannot_be_inspected_keeps_the_shared_releases() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if eden_core::safe_fs::current_uid() == 0 {
+            return;
+        }
+        let fixture = Fixture::nfs();
+        let shared_root = nfs::shared_root(fixture.context.home());
+        nfs::publish(&shared_root, "0.10.0", b"binary").unwrap();
+        let machines = shared_root.join(nfs::MACHINES);
+        // Without the search permission the machines are listed, but cannot be inspected.
+        let set_mode = |mode| {
+            fs::set_permissions(&machines, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o600);
+        let peers = nfs::peers(&shared_root, fixture.context.home(), "test-machine");
+        let in_use = nfs::is_abandoned(&shared_root);
+        let removed = nfs::remove_abandoned_releases(&shared_root);
+        set_mode(0o700);
+
+        assert!(peers.is_err() && in_use.is_err() && removed.is_err());
+        nfs::read_current(&shared_root).unwrap();
+    }
+
+    #[test]
+    fn a_lost_lock_stops_before_anything_is_removed() {
+        let fixture = Fixture::new();
+        let installation = fixture.installation();
+
+        let error = exclusively(&installation, |operation| {
+            eden_test_support::replace_file(&installation.lock_file());
+            uninstall_locked(&installation, &YES, None, operation)
+        })
+        .unwrap_err();
+
+        assert!(error.message().contains("lock"), "{error}");
+        for artifact in fixture.state.artifacts() {
+            assert!(artifact.path.exists(), "{}", artifact.path.display());
+        }
+        assert!(installation.state_file().exists());
+        assert!(!installation.uninstall_file().exists());
     }
 }

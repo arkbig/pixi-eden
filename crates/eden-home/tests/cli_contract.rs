@@ -76,3 +76,105 @@ fn non_interactive_init_requires_a_preexisting_local_home() {
     assert!(!local_home.exists());
     assert!(String::from_utf8_lossy(&output.stderr).contains("must be created beforehand"));
 }
+
+#[test]
+fn records_an_unusable_local_home_as_a_safety_failure() {
+    let context = TestContext::new();
+    let local_home = context.root().join("local-home");
+    let uninitialized = context.root().join("uninitialized");
+    fs::create_dir(&local_home).expect("create local home");
+    fs::create_dir(&uninitialized).expect("create uninitialized home");
+    let init = context
+        .isolated_command(env!("CARGO_BIN_EXE_eden-home"))
+        .args(["init", "--local-home"])
+        .arg(&local_home)
+        .output()
+        .expect("run eden-home init");
+    assert!(init.status.success());
+    // The initialized local home lost its source, so only its validation can fail.
+    fs::remove_dir_all(context.root().join("xdg-data/eden-home/source")).expect("remove source");
+
+    let result_file = context.root().join("result.json");
+    let missing = context.root().join("missing");
+    for (case, local_home) in [
+        ("no HOME", None),
+        ("no directory", Some(&missing)),
+        ("no initialization", Some(&uninitialized)),
+        ("no source", Some(&local_home)),
+    ] {
+        let mut command = context.isolated_command(env!("CARGO_BIN_EXE_eden-home"));
+        command.args(["apply", "--result-file"]).arg(&result_file);
+        match local_home {
+            Some(path) => command.arg("--local-home").arg(path),
+            None => command.env_remove("HOME"),
+        };
+        let output = command.output().expect("run eden-home apply");
+
+        assert!(!output.status.success(), "{case}");
+        let record = fs::read_to_string(&result_file).expect(case);
+        assert!(record.contains("\"safety-failure\""), "{case}: {record}");
+        let code = output.status.code().expect("exit code");
+        assert!(
+            record.contains(&format!("\"exit_code\": {code}")),
+            "{case}: {record}"
+        );
+        fs::remove_file(&result_file).expect("remove result");
+    }
+}
+
+#[test]
+fn a_reader_that_closes_early_ends_the_output_quietly() {
+    let context = TestContext::new();
+    for command in ["status", "version", "help"] {
+        let output = context
+            .isolated_command("bash")
+            .args(["-c", "exec 3> >(true); wait $!; exec \"$@\" >&3", "bash"])
+            .args([env!("CARGO_BIN_EXE_eden-home"), command])
+            .output()
+            .unwrap();
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{command}: {message}");
+        assert!(message.is_empty(), "{command}: {message}");
+    }
+}
+
+#[test]
+fn an_apply_from_a_script_of_an_apply_fails_at_once() {
+    let context = TestContext::new();
+    let local_home = context.root().join("local");
+    std::fs::create_dir(&local_home).unwrap();
+    let eden_home = env!("CARGO_BIN_EXE_eden-home");
+    context.fake_command(
+        "chezmoi",
+        &format!(
+            r#"
+case "$*" in
+  --version) echo 'chezmoi version v2.75.0' ;;
+  *" status") ;;
+  *) [ -n "${{NESTED-}}" ] || NESTED=1 '{eden_home}' apply --local-home '{0}' ;;
+esac
+"#,
+            local_home.display()
+        ),
+    );
+    let run = |command: &str| {
+        context
+            .isolated_command(eden_home)
+            .args([command, "--local-home"])
+            .arg(&local_home)
+            .output()
+            .unwrap()
+    };
+    assert!(run("init").status.success());
+
+    let started = std::time::Instant::now();
+    let output = run("apply");
+
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(started.elapsed().as_secs() < 30, "{message}");
+    assert!(!output.status.success());
+    assert!(
+        message.contains("a script of an apply cannot apply again"),
+        "{message}"
+    );
+}

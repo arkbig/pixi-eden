@@ -1,7 +1,8 @@
 use crate::{AppError, ErrorKind};
 use rustix::fd::OwnedFd;
 use rustix::fs::{
-    AtFlags, FileType, Mode, NFS_SUPER_MAGIC, OFlags, Stat, fstat, open, openat, statat, statfs,
+    AtFlags, FileType, Mode, NFS_SUPER_MAGIC, OFlags, Stat, StatVfsMountFlags, fstat, open, openat,
+    statat, statfs, statvfs,
 };
 use rustix::process::geteuid;
 use std::fmt;
@@ -209,6 +210,29 @@ pub fn path_is_occupied(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// Like `path_is_occupied`, but report a path that cannot be inspected instead of calling it free.
+///
+/// Use this wherever a missing file permits a removal or ends a recovery. A network filesystem can
+/// fail to inspect a file that is still there.
+pub fn try_path_is_occupied(path: &Path) -> Result<bool, SafeFsError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(source)
+            if matches!(
+                source.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(source) => Err(SafeFsError::Io {
+            action: "inspect",
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 /// Read an owned regular file without following symlinks.
 pub fn read_owned_file(path: &Path) -> Result<Vec<u8>, SafeFsError> {
     use std::io::Read;
@@ -250,6 +274,16 @@ pub fn filesystem_kind(path: &Path) -> Result<FilesystemKind, SafeFsError> {
     Ok(classify_filesystem_magic(stat.f_type as u64))
 }
 
+/// Whether the filesystem of an existing path is mounted so that no program on it can start.
+pub fn forbids_execution(path: &Path) -> Result<bool, SafeFsError> {
+    let stat = statvfs(path).map_err(|source| SafeFsError::Io {
+        action: "inspect the mount options for",
+        path: path.to_path_buf(),
+        source: io::Error::from_raw_os_error(source.raw_os_error()),
+    })?;
+    Ok(stat.f_flag.contains(StatVfsMountFlags::NOEXEC))
+}
+
 pub fn validate_nfs_local_home(
     account_home: &Path,
     local_home: &Path,
@@ -268,12 +302,14 @@ pub fn validate_nfs_local_home(
             required: "a local home that other users cannot write to",
         });
     }
-    match filesystem_kind(&local_home)? {
-        FilesystemKind::Local => Ok(local_home),
-        other => Err(SafeFsError::WrongFilesystem {
-            path: local_home,
-            found: other,
-        }),
+    let kind = filesystem_kind(&local_home)?;
+    require_local_filesystem(local_home, kind)
+}
+
+fn require_local_filesystem(path: PathBuf, kind: FilesystemKind) -> Result<PathBuf, SafeFsError> {
+    match kind {
+        FilesystemKind::Local => Ok(path),
+        found => Err(SafeFsError::WrongFilesystem { path, found }),
     }
 }
 
@@ -581,5 +617,69 @@ mod tests {
         let alias = context.root().join("alias");
         symlink(context.home(), &alias).unwrap();
         assert!(ensure_owned_directory(&alias.join("child")).is_err());
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_inspected_is_not_reported_as_free() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let context = TestContext::new();
+        let file = context.write_fixture("directory/file", "");
+        let directory = file.parent().unwrap();
+        assert!(try_path_is_occupied(&file).unwrap());
+        assert!(!try_path_is_occupied(&directory.join("missing")).unwrap());
+        assert!(!try_path_is_occupied(&file.join("below")).unwrap());
+        if current_uid() == 0 {
+            return;
+        }
+        let set_mode = |mode| {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o600);
+        let result = try_path_is_occupied(&file);
+        set_mode(0o700);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_path_of_another_user_is_refused() {
+        // Root owns the system paths used here as foreign ones.
+        if current_uid() == 0 {
+            return;
+        }
+        let is_foreign = |error| matches!(error, SafeFsError::WrongOwner { actual: 0, .. });
+        let directory = Path::new("/etc");
+        assert!(is_foreign(validate_owned_directory(directory).unwrap_err()));
+        assert!(is_foreign(
+            validate_owned_regular_file(&directory.join("passwd")).unwrap_err()
+        ));
+
+        // The handle refuses a foreign directory itself, so build one to reach the file check.
+        let handle = DirectoryHandle {
+            canonical: directory.to_path_buf(),
+            descriptor: open(directory, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap(),
+        };
+        assert!(is_foreign(
+            handle.open_regular_file(Path::new("passwd")).unwrap_err()
+        ));
+    }
+
+    #[test]
+    fn a_noexec_mount_is_recognized() {
+        let context = TestContext::new();
+        assert!(!forbids_execution(context.home()).unwrap());
+        assert!(forbids_execution(Path::new("/proc")).unwrap());
+    }
+
+    #[test]
+    fn only_a_local_filesystem_can_hold_the_local_home() {
+        let path = PathBuf::from("/local/home");
+        require_local_filesystem(path.clone(), FilesystemKind::Local).unwrap();
+        for kind in [FilesystemKind::Nfs, FilesystemKind::Unsupported(1)] {
+            assert!(matches!(
+                require_local_filesystem(path.clone(), kind),
+                Err(SafeFsError::WrongFilesystem { .. })
+            ));
+        }
     }
 }

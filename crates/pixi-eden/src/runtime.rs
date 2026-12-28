@@ -1,9 +1,12 @@
 use crate::child::Supervisor;
-use crate::paths::{ACTIVE_RUNTIME_VARIABLE, Installation, STATE_FILE_VARIABLE, discover};
-use crate::{PROGRAM, Shell, nfs};
+use crate::paths::{
+    ACTIVE_RUNTIME_VARIABLE, Installation, STATE_FILE_VARIABLE, adopt_machine_id, discover,
+};
+use crate::{PROGRAM, Shell, nfs, transaction};
+use eden_core::apply_scope;
 use eden_core::atomic::remove_verified_regular;
 use eden_core::lease::{LeaseError, LeaseGuard, LeaseKind, LeaseRegistry};
-use eden_core::machine::{MACHINE_ID_VARIABLE, declare_machine_id};
+use eden_core::machine::{MACHINE_ID_VARIABLE, machine_id};
 use eden_core::prompt::is_interactive;
 use eden_core::safe_fs::{
     ensure_owned_directory, path_is_occupied, read_owned_file, validate_nfs_local_home,
@@ -18,11 +21,11 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{IsTerminal, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HOOK_LEASE_VARIABLE: &str = "PIXI_EDEN_HOOK_LEASE_ID";
@@ -75,12 +78,9 @@ pub fn shell() -> AppResult {
 
 /// Run a command in the runtime while a lease protects the runtime from removal.
 fn run_leased(state: &State, kind: LeaseKind, command: &mut Command) -> AppResult {
-    let label = std::iter::once(command.get_program())
-        .chain(command.get_args())
-        .map(OsStr::to_string_lossy)
-        .collect::<Vec<_>>()
-        .join(" ");
-    command.envs(activation(state, inherited_path()));
+    // The arguments may hold secrets, and the message may end up in a CI log.
+    let label = command.get_program().to_string_lossy().into_owned();
+    command.envs(inherited_activation(state));
     let mut supervisor = Supervisor::new()?;
     let lease = lease_runtime(state, |registry| registry.acquire(kind))?;
     let result = supervisor.run(command).and_then(|status| {
@@ -99,17 +99,27 @@ fn lease_runtime(
     acquire: impl FnOnce(&LeaseRegistry) -> Result<LeaseGuard, LeaseError>,
 ) -> AppResult<LeaseGuard> {
     let lease = acquire(&lease_registry(state)?)?;
-    let is_current = Installation::new(&state.state_dir)
-        .load_declared()
-        .is_ok_and(|current| current == *state);
-    if is_current {
-        return Ok(lease);
-    }
-    lease.release()?;
-    Err(AppError::new(
-        ErrorKind::User,
-        "the runtime was updated or removed meanwhile; run the same command again",
-    ))
+    let installation = Installation::new(&state.state_dir);
+    let refusal = match transaction::is_committing(&installation) {
+        Err(error) => error,
+        Ok(true) => AppError::new(
+            ErrorKind::User,
+            "an install has not completed; if it is not running any more, run the same `pixi-eden install` again to recover",
+        ),
+        Ok(false) => {
+            if installation
+                .load_declared()
+                .is_ok_and(|current| current == *state)
+            {
+                return Ok(lease);
+            }
+            AppError::new(
+                ErrorKind::User,
+                "the runtime was updated or removed meanwhile; run the same command again",
+            )
+        }
+    };
+    finish_with(Err(refusal), lease.release(), "lease release")
 }
 
 pub fn lease_registry(state: &State) -> AppResult<LeaseRegistry> {
@@ -163,6 +173,10 @@ fn prepare_nfs_home(state: &State) -> AppResult {
         );
     }
     let eden_home = require_nfs_home(state)?;
+    // A script of an apply runs this, and that apply holds the lock until the script ends.
+    if apply_scope::is_inside(&state.local_home) {
+        return Ok(());
+    }
     let result_dir = ensure_owned_directory(&state.data_dir.join("tmp"))?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -172,36 +186,45 @@ fn prepare_nfs_home(state: &State) -> AppResult {
         "eden-home-apply-{}-{stamp}.json",
         std::process::id()
     ));
-    let output = Command::new(&eden_home)
+    // The standard output of `run` belongs to its command, so eden-home writes to standard error.
+    // It does so directly: reading a pipe would also wait for whatever a script left running.
+    let report = std::io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_or_else(|_| Stdio::null(), Stdio::from);
+    let status = Command::new(&eden_home)
         .arg("apply")
         .arg("--local-home")
         .arg(&state.local_home)
         .arg("--result-file")
         .arg(&result_file)
         .env("HOME", &state.local_home)
-        .output()
+        // Scripts find the runtime with this, as they cannot from the local home.
+        .env(
+            STATE_FILE_VARIABLE,
+            Installation::new(&state.state_dir).state_file(),
+        )
+        .stdin(Stdio::null())
+        .stdout(report)
+        .status()
         .map_err(|error| {
             AppError::new(
                 ErrorKind::External,
                 format!("could not execute {}: {error}", eden_home.display()),
             )
         })?;
-    // The standard output of `run` belongs to its command.
-    for stream in [&output.stdout, &output.stderr] {
-        let _ = std::io::stderr().write_all(stream);
-    }
     let Some(result) = take_apply_result(&result_file)? else {
-        return Err(if output.status.success() {
+        return Err(if status.success() {
             AppError::new(
                 ErrorKind::External,
                 "eden-home apply did not report its result",
             )
         } else {
-            AppError::external("eden-home apply", output.status)
+            AppError::external("eden-home apply", status)
         });
     };
     match result.outcome.as_str() {
-        "applied" if output.status.success() => Ok(()),
+        "applied" if status.success() => Ok(()),
         "conflict" => {
             eprintln!(
                 "[{PROGRAM}] WARN continuing with the dotfiles that were applied last, because local files conflict with their source"
@@ -215,7 +238,7 @@ fn prepare_nfs_home(state: &State) -> AppResult {
                 result.exit_code
             ),
         )),
-        _ => Err(AppError::external("eden-home apply", output.status)),
+        _ => Err(AppError::external("eden-home apply", status)),
     }
 }
 
@@ -321,16 +344,66 @@ pub fn acquire_hook_parent_lease(pid: u32, existing_lease_id: &str) -> AppResult
 }
 
 pub fn activation_exports(state: &State) -> String {
-    activation(state, inherited_path())
+    inherited_activation(state)
         .iter()
         .map(|(name, value)| format!("export {name}={}\n", shell_quote(value)))
         .collect()
 }
 
-fn activation(state: &State, inherited_path: impl IntoIterator<Item = PathBuf>) -> Activation {
+/// The activation on top of the environment of this process.
+fn inherited_activation(state: &State) -> Activation {
+    let directory = |name| env::var_os(name).map(PathBuf::from);
+    activation(
+        state,
+        inherited_path(),
+        &project_environments(
+            state,
+            directory("PIXI_PROJECT_ROOT"),
+            directory("CONDA_PREFIX"),
+        ),
+    )
+}
+
+/// The directories of the Pixi project environment that is already active, if any.
+fn project_environments(
+    state: &State,
+    project_root: Option<PathBuf>,
+    prefix: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    // Without a project, the prefix belongs to Conda or to a Pixi Global tool.
+    let Some(root) = project_root.filter(|root| root.is_absolute()) else {
+        return Vec::new();
+    };
+    // Detached environments are outside the project. A Pixi Global tool that was started in the
+    // project replaces the prefix with its own.
+    let prefix =
+        prefix.filter(|prefix| prefix.is_absolute() && !prefix.starts_with(&state.pixi_home));
+    std::iter::once(root.join(".pixi/envs"))
+        .chain(prefix)
+        .collect()
+}
+
+/// Put the managed directories first, except that an active project environment stays before them.
+fn activation(
+    state: &State,
+    inherited_path: impl IntoIterator<Item = PathBuf>,
+    project_environments: &[PathBuf],
+) -> Activation {
     let state_file = Installation::new(&state.state_dir).state_file();
+    // Commands inside the runtime must name this host, see `adopt_machine_id`.
+    let exported_machine_id = match state.home_mode {
+        HomeMode::Nfs => None,
+        HomeMode::Local => machine_id(),
+    }
+    .unwrap_or_else(|| state.machine_id.clone());
     let mut seen = HashSet::new();
-    let path = [
+    let (project_path, inherited_path): (Vec<_>, Vec<_>) =
+        inherited_path.into_iter().partition(|path| {
+            project_environments
+                .iter()
+                .any(|environment| path.starts_with(environment))
+        });
+    let managed_path = [
         state.data_dir.join("bin"),
         state.pixi_home.join("bin"),
         state
@@ -340,10 +413,12 @@ fn activation(state: &State, inherited_path: impl IntoIterator<Item = PathBuf>) 
             .expect("the launcher has a parent")
             .to_path_buf(),
         state.local_home.join(".local/bin"),
-    ]
-    .into_iter()
-    .chain(inherited_path)
-    .filter(|path| !path.as_os_str().is_empty() && seen.insert(path.clone()));
+    ];
+    let path = project_path
+        .into_iter()
+        .chain(managed_path)
+        .chain(inherited_path)
+        .filter(|path| !path.as_os_str().is_empty() && seen.insert(path.clone()));
     [
         ("HOME", state.local_home.clone().into()),
         ("PIXI_HOME", state.pixi_home.clone().into()),
@@ -355,7 +430,7 @@ fn activation(state: &State, inherited_path: impl IntoIterator<Item = PathBuf>) 
         ),
         (ACTIVE_RUNTIME_VARIABLE, "1".into()),
         (STATE_FILE_VARIABLE, state_file.into()),
-        (MACHINE_ID_VARIABLE, state.machine_id.clone().into()),
+        (MACHINE_ID_VARIABLE, exported_machine_id.into()),
     ]
 }
 
@@ -383,7 +458,7 @@ pub fn dispatch_to_payload() {
     let Ok(state) = discover().and_then(|installation| installation.load_declared()) else {
         return;
     };
-    declare_machine_id(&state.machine_id);
+    adopt_machine_id(&state.home_mode, &state.machine_id);
     // Removing the payload has to work without it.
     if is_command("uninstall") {
         return;
@@ -401,10 +476,21 @@ pub fn dispatch_to_payload() {
     );
 }
 
-/// Quote a value for Bash and Zsh.
+/// Quote a value for Bash and Zsh, keeping every byte of one that is not UTF-8.
 pub fn shell_quote(value: &OsStr) -> String {
-    let text = String::from_utf8_lossy(value.as_bytes());
-    format!("'{}'", text.replace('\'', "'\\''"))
+    if let Some(text) = value.to_str() {
+        return format!("'{}'", text.replace('\'', "'\\''"));
+    }
+    // The code around it is text, so `$'...'` spells the other bytes out.
+    let escaped: String = value
+        .as_bytes()
+        .iter()
+        .map(|&byte| match byte {
+            b' '..=b'~' if byte != b'\'' && byte != b'\\' => char::from(byte).to_string(),
+            _ => format!("\\x{byte:02x}"),
+        })
+        .collect();
+    format!("$'{escaped}'")
 }
 
 #[cfg(test)]
@@ -422,15 +508,11 @@ mod tests {
         let activation = activation(
             state,
             [host.clone(), state.pixi_home.join("bin"), PathBuf::new()],
+            &[],
         );
 
-        let path = &activation
-            .iter()
-            .find(|(name, _)| *name == "PATH")
-            .unwrap()
-            .1;
         assert_eq!(
-            env::split_paths(path).collect::<Vec<_>>(),
+            path_entries(&activation),
             [
                 state.data_dir.join("bin"),
                 state.pixi_home.join("bin"),
@@ -439,6 +521,66 @@ mod tests {
                 host,
             ]
         );
+    }
+
+    #[test]
+    fn an_active_project_environment_stays_before_the_managed_path() {
+        let fixture = Fixture::new();
+        let state = &fixture.state;
+        let host = PathBuf::from("/host/pixi/bin");
+        let global = state.pixi_home.join("envs/tool");
+        for (prefix, project) in [
+            ("/project/.pixi/envs/default", "/project/.pixi/envs/default"),
+            (
+                "/detached/project-1/envs/default",
+                "/detached/project-1/envs/default",
+            ),
+            (global.to_str().unwrap(), "/project/.pixi/envs/default"),
+        ] {
+            let project = Path::new(project).join("bin");
+            let environments =
+                project_environments(state, Some("/project".into()), Some(prefix.into()));
+
+            // The host entry stands for a startup file that prepends it in a nested shell.
+            let activation = activation(
+                state,
+                [
+                    host.clone(),
+                    global.join("bin"),
+                    project.clone(),
+                    state.data_dir.join("bin"),
+                    state.pixi_home.join("bin"),
+                ],
+                &environments,
+            );
+
+            assert_eq!(
+                path_entries(&activation),
+                [
+                    project,
+                    state.data_dir.join("bin"),
+                    state.pixi_home.join("bin"),
+                    state.account_home.join(".local/bin"),
+                    host.clone(),
+                    global.join("bin"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_prefix_without_a_project_is_no_project_environment() {
+        let fixture = Fixture::new();
+        for root in [None, Some(PathBuf::new())] {
+            let environments =
+                project_environments(&fixture.state, root, Some("/opt/conda".into()));
+            assert!(environments.is_empty());
+        }
+    }
+
+    fn path_entries(activation: &Activation) -> Vec<PathBuf> {
+        let (_, path) = activation.iter().find(|(name, _)| *name == "PATH").unwrap();
+        env::split_paths(path).collect()
     }
 
     #[test]
@@ -540,7 +682,7 @@ mod tests {
             assert!(environment.contains(&format!("direnv={hooked}\n")));
             assert!(environment.contains("PIXI_EDEN_HOOK_LEASE_ID=lease-1\n"));
             assert!(!environment.contains("__pixi_eden_lease"));
-            for (name, value) in activation(state, []) {
+            for (name, value) in activation(state, [], &[]) {
                 if name == "PATH" {
                     continue;
                 }

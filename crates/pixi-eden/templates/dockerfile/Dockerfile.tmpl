@@ -2,6 +2,20 @@
 # The final image contains only the environment; mount the source at /workspace:
 #   docker build -t my-ci -f Dockerfile .
 #   docker run --rm -v "$PWD":/workspace --user "$(id -u):$(id -g)" my-ci run-tests-command
+#
+# Run the command directly, as above, when you can. That does not set CONDA_PREFIX or the
+# [activation.env] variables, and it cannot run Pixi tasks by name. For those, use
+# `pixi run --as-is <task>`, adding `-e <name>` for an environment other than default.
+# Plain `pixi run` can fail with "Permission denied", for example when the project is an editable
+# dependency of itself. --as-is uses the image as it is, so rebuild after dependency changes.
+#
+# If the project had no .pixi/envs on the host, any `pixi run` leaves a symlink there that points
+# into /opt/pixi, and `pixi install` on the host fails with "File exists". Remove only the link:
+#   rm .pixi/envs
+
+# .git stays out of the build context, so setuptools-scm and tools built on it cannot read the
+# version. Pass it to the build instead:
+#   docker build --build-arg SETUPTOOLS_SCM_PRETEND_VERSION=1.2.3 -t my-ci -f Dockerfile .
 
 # Select another Pixi environment: --build-arg PIXI_ENVIRONMENT_NAME=<name>
 # Override the Pixi version: --build-arg PIXI_VERSION=<version>
@@ -21,6 +35,9 @@ WORKDIR /workspace
 
 # Add necessary sources for pixi install
 @@COPY_LINE@@
+
+# Set only for the installation, and only when you pass it. See the top of this file.
+ARG SETUPTOOLS_SCM_PRETEND_VERSION
 
 RUN mkdir -p "$PIXI_HOME" && \
     pixi config set --global detached-environments "$PIXI_HOME/envs" && \

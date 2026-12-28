@@ -1,6 +1,7 @@
 # Personal overrides for local development.
 # This file is merged automatically with compose.yaml by devcontainer.json.
 # It is yours: add per-user bind mounts or container tweaks here.
+# `pixi-eden generate devcontainer` never replaces it, also with --force.
 # Uncomment and adjust the examples below as needed.
 services:
   app:

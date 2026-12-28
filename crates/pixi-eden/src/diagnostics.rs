@@ -49,8 +49,11 @@ fn status_of(installation: &Installation) -> String {
         ),
         format!("state file: {}", installation.state_file().display()),
     ];
-    if let Some(interruption) = installation.interruption() {
+    let interruption = installation.interruption();
+    if let Ok(Some(interruption)) = interruption {
         lines.push(format!("state: {interruption}"));
+    } else if let Err(error) = interruption {
+        lines.push(format!("state: unknown ({error})"));
     } else if !path_is_occupied(&installation.state_file()) {
         lines.push("state: not installed".to_owned());
     } else {
@@ -85,8 +88,9 @@ fn append_healthy_status(lines: &mut Vec<String>, state: &State) {
     lines.push(match state.launcher.verify() {
         Ok(()) => describe("launcher", &state.launcher),
         Err(_) => format!(
-            "launcher: {} (differs from the installed one; `pixi-eden install --reinstall-mode merge` brings both up to date)",
-            state.launcher.path.display()
+            "launcher: {} (differs from the installed one; `{}` brings both up to date)",
+            state.launcher.path.display(),
+            nfs::update_command(state)
         ),
     });
     lines.push(format!(

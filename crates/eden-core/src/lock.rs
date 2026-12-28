@@ -29,10 +29,11 @@ pub enum LockKind {
 
 impl LockKind {
     /// How long to wait for the current holder before giving up.
-    const fn wait(self) -> Duration {
-        match self {
-            Self::Registry | Self::Operation => Duration::from_secs(10),
-            Self::Apply => Duration::from_secs(60),
+    const fn wait(self, holder: LockStatus) -> Duration {
+        match (self, holder) {
+            // Many commands that start at once queue here, and each running one finishes soon.
+            (Self::Registry, LockStatus::Live) | (Self::Apply, _) => Duration::from_secs(60),
+            (Self::Registry | Self::Operation, _) => Duration::from_secs(10),
         }
     }
 
@@ -166,13 +167,17 @@ struct ExistingLock {
 impl ShortLock {
     /// Acquire the lock, waiting a bounded time for the current holder.
     pub fn acquire(path: &Path, kind: LockKind) -> Result<Self, LockError> {
-        Self::acquire_within(path, kind, kind.wait())
+        Self::acquire_within(path, kind, |holder| kind.wait(holder))
     }
 
-    fn acquire_within(path: &Path, kind: LockKind, wait: Duration) -> Result<Self, LockError> {
+    fn acquire_within(
+        path: &Path,
+        kind: LockKind,
+        wait: impl Fn(LockStatus) -> Duration,
+    ) -> Result<Self, LockError> {
         let (parent_path, name) = crate::safe_fs::split_path(path)?;
         let parent = DirectoryHandle::open(parent_path)?;
-        let deadline = Instant::now() + wait;
+        let started = Instant::now();
         let mut backoff = MIN_BACKOFF;
         loop {
             let existing = inspect(&parent, name, path, kind)?;
@@ -191,8 +196,8 @@ impl ShortLock {
             {
                 continue;
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let remaining = wait(existing.status).saturating_sub(started.elapsed());
+            if remaining.is_zero() {
                 return Err(LockError::Unavailable {
                     path: path.to_path_buf(),
                     kind,
@@ -200,7 +205,7 @@ impl ShortLock {
                     holder: existing.holder,
                 });
             }
-            std::thread::sleep(jittered(backoff).min(deadline - now));
+            std::thread::sleep(jittered(backoff).min(remaining));
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
     }
@@ -482,7 +487,7 @@ mod tests {
     }
 
     fn acquire_now(path: &Path, kind: LockKind) -> Result<ShortLock, LockError> {
-        ShortLock::acquire_within(path, kind, Duration::ZERO)
+        ShortLock::acquire_within(path, kind, |_| Duration::ZERO)
     }
 
     fn entry_count(context: &TestContext) -> usize {
@@ -654,5 +659,28 @@ mod tests {
         assert!(matches!(lock.verify(), Err(LockError::Lost { .. })));
         assert!(matches!(lock.release(), Err(LockError::Lost { .. })));
         assert!(path.exists());
+    }
+
+    #[test]
+    fn only_a_running_holder_of_the_registry_is_waited_for_longer() {
+        let wait = |kind: LockKind, holder| kind.wait(holder).as_secs();
+        assert_eq!(wait(LockKind::Registry, LockStatus::Live), 60);
+        for holder in [LockStatus::Unknown, LockStatus::Stale] {
+            assert_eq!(wait(LockKind::Registry, holder), 10);
+        }
+        assert_eq!(wait(LockKind::Operation, LockStatus::Live), 10);
+    }
+
+    #[test]
+    fn a_replaced_or_removed_lock_is_no_longer_held() {
+        let context = TestContext::new();
+        let path = context.home().join("state.lock");
+        let lock = acquire_now(&path, LockKind::Operation).unwrap();
+        lock.verify().unwrap();
+
+        eden_test_support::replace_file(&path);
+        assert!(matches!(lock.verify(), Err(LockError::Lost { .. })));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(lock.verify(), Err(LockError::Lost { .. })));
     }
 }

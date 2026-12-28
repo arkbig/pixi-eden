@@ -1,6 +1,8 @@
 use std::fmt;
+use std::io::{self, Write};
 use std::process::ExitStatus;
 
+pub mod apply_scope;
 pub mod atomic;
 pub mod environment;
 pub mod lease;
@@ -133,7 +135,25 @@ pub fn child_exit_code(status: ExitStatus) -> i32 {
 }
 
 pub fn report_error(program: &str, error: &AppError) {
-    eprintln!("[{program}] ERROR {}", error);
+    // The exit status still reports the failure when nobody reads the message.
+    let _ = writeln!(io::stderr(), "[{program}] ERROR {error}");
+}
+
+/// Print to standard output, where a reader that closed early, as `head` does, ends the output.
+pub fn print_stdout(contents: &[u8]) -> AppResult {
+    let mut stdout = io::stdout().lock();
+    printed(stdout.write_all(contents).and_then(|()| stdout.flush()))
+}
+
+/// Judge the result of writing output, for which a closed pipe is no failure.
+pub fn printed(written: io::Result<()>) -> AppResult {
+    match written {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(AppError::new(
+            ErrorKind::System,
+            format!("could not write the output: {error}"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +178,14 @@ mod tests {
         let error = error.unwrap_err();
         assert_eq!(error.exit_code(), EXIT_USAGE);
         assert!(error.message().contains("bad") && error.message().contains("unlock"));
+    }
+
+    #[test]
+    fn only_a_closed_pipe_is_no_output_failure() {
+        assert!(printed(Ok(())).is_ok());
+        assert!(printed(Err(io::ErrorKind::BrokenPipe.into())).is_ok());
+        let error = printed(Err(io::ErrorKind::StorageFull.into())).unwrap_err();
+        assert_eq!(error.exit_code(), EXIT_FAILURE);
     }
 
     #[test]

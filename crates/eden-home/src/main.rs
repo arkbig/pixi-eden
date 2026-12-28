@@ -1,5 +1,5 @@
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use eden_core::{AppError, AppResult, report_error};
+use eden_core::{AppResult, print_stdout, printed, report_error};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -67,41 +67,19 @@ struct StatusArgs {
 fn run() -> AppResult {
     let cli = Cli::parse();
 
-    match cli.command {
-        Some(Command::Init(args)) => {
-            println!("{}", home::init_from_environment(&args.local_home)?);
-            Ok(())
-        }
-        Some(Command::Apply(args)) => {
-            println!(
-                "{}",
-                home::apply_from_environment(
-                    args.local_home.as_deref(),
-                    args.result_file.as_deref(),
-                    args.force,
-                    args.dry_run,
-                )?
-            );
-            Ok(())
-        }
-        Some(Command::Status(args)) => {
-            println!(
-                "{}",
-                home::status_from_environment(args.local_home.as_deref())?
-            );
-            Ok(())
-        }
-        Some(Command::Version) => {
-            println!("eden-home {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
-        Some(Command::Help) | None => Cli::command().print_help().map_err(|error| {
-            AppError::new(
-                eden_core::ErrorKind::System,
-                format!("could not print help: {error}"),
-            )
-        }),
-    }
+    let message = match cli.command {
+        Some(Command::Init(args)) => home::init_from_environment(&args.local_home)?,
+        Some(Command::Apply(args)) => home::apply_from_environment(
+            args.local_home.as_deref(),
+            args.result_file.as_deref(),
+            args.force,
+            args.dry_run,
+        )?,
+        Some(Command::Status(args)) => home::status_from_environment(args.local_home.as_deref())?,
+        Some(Command::Version) => format!("eden-home {}", env!("CARGO_PKG_VERSION")),
+        Some(Command::Help) | None => return printed(Cli::command().print_help()),
+    };
+    print_stdout(format!("{message}\n").as_bytes())
 }
 
 fn main() -> ExitCode {

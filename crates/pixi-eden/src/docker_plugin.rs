@@ -3,7 +3,7 @@ use crate::expose::{
 };
 use crate::paths::discover;
 use eden_core::state::State;
-use eden_core::{AppError, AppResult, ErrorKind};
+use eden_core::{AppError, AppResult, ErrorKind, print_stdout};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
@@ -46,10 +46,7 @@ fn run(invocation: &Path, arguments: &[OsString]) -> AppResult {
     record.verify_link()?;
     record.verify_target()?;
     match answer(&record, &destination, arguments, &state)? {
-        Some(answer) => {
-            println!("{answer}");
-            Ok(())
-        }
+        Some(answer) => print_stdout(format!("{answer}\n").as_bytes()),
         None => {
             let error = command(&record, &state).args(arguments).exec();
             Err(execution_error(&record, error))

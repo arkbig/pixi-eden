@@ -1,11 +1,13 @@
 use crate::paths::Installation;
 use eden_core::atomic::{
-    AtomicWrite, atomic_write, atomic_write_many, remove_verified_regular, restore_verified_backup,
+    AtomicWrite, TEMPORARY_PREFIX, atomic_write, atomic_write_many, remove_verified_regular,
+    restore_verified_backup,
 };
-use eden_core::safe_fs::{path_is_occupied, read_owned_file};
+use eden_core::safe_fs::{read_owned_file, try_path_is_occupied, validate_owned_directory};
 use eden_core::state::{sha256_bytes, sha256_file, sha256_is_well_formed, validate_managed_path};
 use eden_core::{AppError, AppResult, ErrorKind};
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 const TRANSACTION_VERSION: u32 = 1;
@@ -54,7 +56,7 @@ pub fn commit(
             .map(|write| {
                 Ok(Entry {
                     path: write.path().to_path_buf(),
-                    original_sha256: if path_is_occupied(write.path()) {
+                    original_sha256: if try_path_is_occupied(write.path())? {
                         Some(sha256_file(write.path())?)
                     } else {
                         None
@@ -68,7 +70,7 @@ pub fn commit(
     // Recovery takes a file at a backup path for its own as soon as the journal exists.
     for entry in &transaction.entries {
         let backup = backup_path(&entry.path);
-        if path_is_occupied(&backup) {
+        if try_path_is_occupied(&backup)? {
             return Err(AppError::new(
                 ErrorKind::User,
                 format!("move this file away first: {}", backup.display()),
@@ -81,7 +83,7 @@ pub fn commit(
         .and_then(|()| verify());
     if let Err(original) = committed {
         return Err(match recover(installation, None) {
-            Ok(()) => original,
+            Ok(_) => original,
             Err(recovery) => AppError::new(
                 original.kind(),
                 format!(
@@ -94,7 +96,7 @@ pub fn commit(
     }
     transaction.phase = Phase::Cleanup;
     transaction.store(installation)?;
-    recover(installation, None)
+    recover(installation, None).map(|_| ())
 }
 
 /// The backup of a managed file, named so that it cannot be mistaken for one of the user.
@@ -103,30 +105,71 @@ pub fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{}.pixi-eden-backup", name.to_string_lossy()))
 }
 
-/// Bring the files of an interrupted commit back to a consistent set.
+/// Whether the files of an install are being replaced, or were when it was interrupted.
 ///
-/// `install.sh` may have replaced the launcher since the interruption. A file that equals the
-/// running program is therefore left alone.
-pub fn recover(installation: &Installation, running_sha256: Option<&str>) -> AppResult {
+/// Recovery takes these files back, so nothing may start using them.
+pub fn is_committing(installation: &Installation) -> AppResult<bool> {
     let path = installation.transaction_file();
-    if !path_is_occupied(&path) {
-        return Ok(());
+    match read_owned_file(&path) {
+        Ok(serialized) => Ok(decode(&path, &serialized)?.phase == Phase::Commit),
+        // The install may finish at any moment.
+        Err(_) if !try_path_is_occupied(&path)? => Ok(false),
+        Err(error) => Err(error.into()),
     }
-    let serialized = read_owned_file(&path)?;
-    let transaction: Transaction = serde_json::from_slice(&serialized).map_err(|error| {
+}
+
+fn decode(path: &Path, serialized: &[u8]) -> AppResult<Transaction> {
+    serde_json::from_slice(serialized).map_err(|error| {
         AppError::new(
             ErrorKind::User,
             format!("invalid install transaction {}: {error}", path.display()),
         )
-    })?;
+    })
+}
+
+/// Bring the files of an interrupted commit back to a consistent set.
+///
+/// Returns whether the commit had only its backups left to discard, so that the new files stay.
+///
+/// `install.sh` may have replaced the launcher since the interruption. A file that equals the
+/// running program is therefore left alone.
+pub fn recover(installation: &Installation, running_sha256: Option<&str>) -> AppResult<bool> {
+    let path = installation.transaction_file();
+    if !try_path_is_occupied(&path)? {
+        return Ok(false);
+    }
+    let serialized = read_owned_file(&path)?;
+    let transaction = decode(&path, &serialized)?;
     transaction.validate()?;
     for entry in &transaction.entries {
         match transaction.phase {
             Phase::Commit => entry.restore(running_sha256)?,
             Phase::Cleanup => entry.discard_backup()?,
         }
+        // Processes that wait for the operation lock use temporary files in the state directory.
+        let parent = entry.path.parent().expect("managed files have a parent");
+        if parent != installation.state_dir {
+            remove_temporary_files(parent);
+        }
     }
-    Ok(remove_verified_regular(&path, &sha256_bytes(&serialized))?)
+    remove_verified_regular(&path, &sha256_bytes(&serialized))?;
+    Ok(transaction.phase == Phase::Cleanup)
+}
+
+/// Remove files that a crash left in the middle of an atomic write.
+pub fn remove_temporary_files(directory: &Path) {
+    if validate_owned_directory(directory).is_err() {
+        return;
+    }
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let is_temporary = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(TEMPORARY_PREFIX);
+        if is_temporary && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 impl Transaction {
@@ -172,13 +215,13 @@ impl Entry {
             }
         }
         let Some(original) = &self.original_sha256 else {
-            if path_is_occupied(&self.path) {
+            if try_path_is_occupied(&self.path)? {
                 remove_verified_regular(&self.path, &self.replacement_sha256)?;
             }
             return Ok(());
         };
         let backup = backup_path(&self.path);
-        if path_is_occupied(&backup) {
+        if try_path_is_occupied(&backup)? {
             restore_verified_backup(
                 &self.path,
                 &backup,
@@ -200,7 +243,7 @@ impl Entry {
     fn discard_backup(&self) -> AppResult {
         let backup = backup_path(&self.path);
         if let Some(original) = &self.original_sha256 {
-            if path_is_occupied(&backup) {
+            if try_path_is_occupied(&backup)? {
                 remove_verified_regular(&backup, original)?;
             }
         }
@@ -209,7 +252,7 @@ impl Entry {
 }
 
 fn matches_hash(path: &Path, expected: &str) -> AppResult<bool> {
-    Ok(path_is_occupied(path) && sha256_file(path)? == expected)
+    Ok(try_path_is_occupied(path)? && sha256_file(path)? == expected)
 }
 
 pub fn to_json(value: &impl Serialize) -> AppResult<Vec<u8>> {
@@ -225,7 +268,6 @@ pub fn to_json(value: &impl Serialize) -> AppResult<Vec<u8>> {
 mod tests {
     use super::*;
     use eden_test_support::TestContext;
-    use std::fs;
 
     struct Fixture {
         context: TestContext,
@@ -305,10 +347,15 @@ mod tests {
                 transaction.phase = Phase::Cleanup;
             }
             transaction.store(&fixture.installation).unwrap();
+            let partial = fixture
+                .replaced
+                .with_file_name(format!("{TEMPORARY_PREFIX}1"));
+            fs::write(&partial, b"par").unwrap();
 
-            recover(&fixture.installation, None).unwrap();
+            assert_eq!(recover(&fixture.installation, None).unwrap(), finished);
             fixture.assert_settled(replaced, finished);
-            recover(&fixture.installation, None).unwrap();
+            assert!(!partial.exists());
+            assert!(!recover(&fixture.installation, None).unwrap());
         }
     }
 
@@ -367,5 +414,30 @@ mod tests {
         transaction.entries[1].path = fixture.context.home().join(".bashrc");
         transaction.store(&fixture.installation).unwrap();
         assert!(recover(&fixture.installation, None).is_err());
+    }
+
+    #[test]
+    fn only_a_commit_blocks_the_use_of_the_files() {
+        let fixture = Fixture::new();
+        assert!(!is_committing(&fixture.installation).unwrap());
+        fixture
+            .commit(|| {
+                assert!(is_committing(&fixture.installation)?);
+                Ok(())
+            })
+            .unwrap();
+        let mut transaction = Transaction {
+            version: TRANSACTION_VERSION,
+            phase: Phase::Commit,
+            managed_roots: Vec::new(),
+            entries: Vec::new(),
+        };
+        transaction.store(&fixture.installation).unwrap();
+        assert!(is_committing(&fixture.installation).unwrap());
+        transaction.phase = Phase::Cleanup;
+        transaction.store(&fixture.installation).unwrap();
+        assert!(!is_committing(&fixture.installation).unwrap());
+        fs::write(fixture.installation.transaction_file(), b"{").unwrap();
+        assert!(is_committing(&fixture.installation).is_err());
     }
 }

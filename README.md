@@ -24,6 +24,7 @@ Initial supported platforms: x86_64 Ubuntu 24.04 LTS, WSL2 Ubuntu 24.04, and NFS
   + Dotfiles management delegated to `eden-home` and `chezmoi`
 - Project integration generators (templates embedded in the binary)
   + Native `direnv` `layout pixi` integration (`pixi-eden generate direnv`)
+    The generated `.envrc` requires a direnv that supports `layout pixi`, such as the 2.38.2 that PixiEden provides through the hook or `pixi-eden shell` (the direnv 2.32.1 of Ubuntu 24.04 does not). On first use, `direnv allow` is needed twice: once for `.envrc` and once for `pixi.toml` / `pixi.lock`.
   + Multi-stage `Dockerfile` and `.dockerignore` (`pixi-eden generate dockerfile`)
   + DevContainer (`compose.yaml`, `Dockerfile`, `devcontainer.json`, `postCreateCommand.sh`) (`pixi-eden generate devcontainer`)
 - Safe command exposure
@@ -42,6 +43,8 @@ curl -fsSL https://raw.githubusercontent.com/arkbig/pixi-eden/main/install.sh | 
 
 ### Build and Install from Source
 
+Building requires Rust 1.85 or later.
+
 ```bash
 bash scripts/package-release.sh
 PIXI_EDEN_RELEASE_BASE="file://$PWD/dist" bash ./install.sh
@@ -57,6 +60,10 @@ pixi-eden run pixi --version
 
 `eden-home` is not required in local mode.
 
+`$HOME` and the directories that PixiEden uses (`XDG_BIN_HOME`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, and any `--pixi-home`) must not be symlinks. If one is, set `HOME` or the matching variable to its real path.
+
+Downloads trust the system certificates. If a proxy with a private CA makes them fail, see [Behind a Proxy with a Private CA](docs/operations.md#behind-a-proxy-with-a-private-ca).
+
 ### Enable Shell Activation (Optional)
 
 PixiEden never edits your shell startup files automatically. Add the hook manually to `~/.bashrc` (or `~/.zshrc` with `hook zsh`):
@@ -70,7 +77,7 @@ if command -v pixi-eden >/dev/null; then
 fi
 ```
 
-The runtime places its managed bin directories before account and local `~/.local/bin` directories. If your shell startup files prepend `$HOME/.local/bin` after the hook, guard that modification with `PIXI_EDEN_ACTIVE_RUNTIME`:
+The runtime places its managed bin directories, which include Pixi Global tools, before account and local `~/.local/bin` directories. The environment of an active Pixi project stays before them, also in `pixi-eden run` and nested shells. If your shell startup files prepend `$HOME/.local/bin` after the hook, guard that modification with `PIXI_EDEN_ACTIVE_RUNTIME`:
 
 ```bash
 if [ -z "${PIXI_EDEN_ACTIVE_RUNTIME:-}" ] && [ -d "$HOME/.local/bin" ]; then
@@ -96,6 +103,7 @@ eden-home status --local-home "/scratch/$USER"
 
 - `eden-home init` seeds only existing shell startup files (`.bashrc`, `.bash_profile`, `.profile`, `.bash_logout`, `.zshrc`, `.zprofile`, `.zlogin`, `.zlogout`) into `$XDG_DATA_HOME/eden-home/source` and stores `init.json`, `chezmoi` persistent state, and cache exclusively under the machine-local home.
 - `pixi-eden shell` and `pixi-eden run` run `eden-home apply` before starting the runtime. Conflicting dotfiles, including files that `eden-home` does not manage yet, are kept with a warning; safety failures or `chezmoi` crashes stop startup.
+- `eden-home` accepts only `chezmoi` 2.75.0 exactly. Any other version is an external failure: `pixi-eden shell` and `pixi-eden run` stop at startup, and `eden-home status` reports `chezmoi` as unavailable.
 - `pixi-eden hook` and `pixi-eden install` never run `eden-home apply`.
 
 ### Multi-Host NFS Releases
@@ -127,6 +135,7 @@ Run `pixi-eden help` or `pixi-eden <command> --help` (and `eden-home help`) for 
 
 - Update: run `install.sh` again, then `pixi-eden install --reinstall-mode merge`.
 - Repair changed or missing files: `pixi-eden install --reinstall-mode initialize`.
+- In NFS mode, add the same `--home-mode nfs --local-home <path>` as at the first install to both commands.
 - Uninstall: `pixi-eden uninstall`.
 
 A shell that evaluated the hook uses the runtime until it exits. Remove the hook line and open a new shell before any of these. See [docs/operations.md](docs/operations.md) for details, recovery, and the removal of `eden-home`.
@@ -138,3 +147,9 @@ Developer documentation and architecture decisions live in [docs/README.md](docs
 ```bash
 bash scripts/verify-release-gate.sh --mode fast
 ```
+
+## License
+
+PixiEden is distributed under the BSD 3-Clause License; see [LICENSE](LICENSE).
+
+Releases include `THIRD-PARTY-LICENSES.txt`, which contains the licenses of the bundled libraries.

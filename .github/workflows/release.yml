@@ -35,6 +35,17 @@ jobs:
       - name: Verify the shell and the generated Dockerfile with real tools
         run: bash scripts/verify-real-tools.sh
 
+      # NFS clients of Linux 7.0 ask for directory delegations, and the NFS-Ganesha 4.3 of the
+      # verification makes them fail `stat` with EREMOTEIO. Older kernels lack the parameter.
+      - name: Disable NFS directory delegations
+        run: |
+          set -Eeuo pipefail
+          sudo modprobe nfsv4
+          parameter=/sys/module/nfsv4/parameters/directory_delegations
+          if [ -e "$parameter" ]; then
+            echo N | sudo tee "$parameter"
+          fi
+
       - name: Verify two clients on an NFSv4.1 server
         run: bash scripts/verify-nfs.sh
 

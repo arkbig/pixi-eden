@@ -124,5 +124,14 @@ homes in Docker, and checks simultaneous updates, lost connections, killed insta
 uninstalling one client after the other. It needs permission to add capabilities to containers and a
 kernel with the `nfs` module.
 
+On Linux 7.0, `stat` on a directory served by NFS-Ganesha 4.3 can fail with `Remote I/O error`,
+whichever program calls it. The workflow therefore turns off directory delegations, which affects every
+NFSv4 mount of the machine. To do the same before running the script by hand:
+
+```bash
+sudo modprobe nfsv4
+echo N | sudo tee /sys/module/nfsv4/parameters/directory_delegations
+```
+
 Both clients share one kernel, so the script does not cover other NFS servers or client kernels. To try
 those, install on two machines as described in [NFS Shared Home](#nfs-shared-home).

@@ -43,14 +43,17 @@ ARG APP_GID=1000
 
 ENV PIXI_HOME=/opt/pixi
 ENV PIXI_ENVIRONMENT_NAME=${PIXI_ENVIRONMENT_NAME}
+# Pixi writes its cache here, also for a --user that the image does not know.
+ENV HOME=/home/app
 ENV PATH=${PIXI_HOME}/envs/bin:${PIXI_HOME}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 RUN if ! getent group "${APP_GID}" >/dev/null; then \
         groupadd --gid "${APP_GID}" app; \
     fi && \
     if ! getent passwd "${APP_UID}" >/dev/null; then \
-        useradd --uid "${APP_UID}" --gid "${APP_GID}" --create-home app; \
-    fi
+        useradd --uid "${APP_UID}" --gid "${APP_GID}" --no-create-home --home-dir "$HOME" app; \
+    fi && \
+    install -d -m 1777 "$HOME"
 WORKDIR /workspace
 COPY --from=builder ${PIXI_HOME} ${PIXI_HOME}
 USER ${APP_UID}:${APP_GID}

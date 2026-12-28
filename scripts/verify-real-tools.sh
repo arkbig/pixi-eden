@@ -69,10 +69,13 @@ PY
 }
 
 # @description Build the generated Dockerfile and run a project task in the image.
-# @exitcode 0 When the task runs as the calling user on the mounted project.
+#
+# The image is built both for the calling user and for another one, because `--user` may name a user
+# that the image does not know.
+# @exitcode 0 When the task runs as the calling user on the mounted project in both images.
 # @exitcode 1 Otherwise.
 real_tools_check_dockerfile() {
-    local output
+    local output app_uid
     mkdir -p "$PROJECT"
     cat >"$PROJECT/pixi.toml" <<'TOML'
 [workspace]
@@ -87,12 +90,15 @@ jq = "*"
 smoke = "jq -n '40 + 2' > result && cat result"
 TOML
     (cd "$PROJECT" && real_tools_run pixi-eden generate dockerfile)
-    docker build --quiet -t "$IMAGE" "$PROJECT" >/dev/null ||
-        real_tools_fail 'the generated Dockerfile does not build'
-    output=$(docker run --rm --user "$(id -u):$(id -g)" -v "$PROJECT:/workspace" \
-        "$IMAGE" pixi run smoke) || real_tools_fail 'the project task failed in the container'
-    [ "$output" = 42 ] || real_tools_fail "unexpected task output: $output"
-    [ -O "$PROJECT/result" ] || real_tools_fail 'the task did not write as the calling user'
+    for app_uid in "$(id -u)" "$(($(id -u) + 1))"; do
+        docker build --quiet --build-arg APP_UID="$app_uid" -t "$IMAGE" "$PROJECT" >/dev/null ||
+            real_tools_fail 'the generated Dockerfile does not build'
+        output=$(docker run --rm --user "$(id -u):$(id -g)" -v "$PROJECT:/workspace" \
+            "$IMAGE" pixi run smoke) ||
+            real_tools_fail "the project task failed in the image built for UID $app_uid"
+        [ "$output" = 42 ] || real_tools_fail "unexpected task output: $output"
+        [ -O "$PROJECT/result" ] || real_tools_fail 'the task did not write as the calling user'
+    done
     printf '[real-tools] PASS generated Dockerfile\n'
 }
 

@@ -75,6 +75,6 @@ bash scripts/check-dependency-versions.sh
 ## Release Process
 
 1. Update `[workspace.package].version` in `Cargo.toml` and commit it with the updated `Cargo.lock`.
-2. Verify that commit on WSL2 as described in [operations.md](operations.md#verification-before-a-release). The release workflow verifies NFSv4.1 with two clients.
+2. Verify that commit on WSL2 as described in [operations.md](operations.md#verification-before-a-release). A merge that changes only the SHA and not the files needs no new verification. The release workflow verifies NFSv4.1 with two clients.
 3. Optionally create the tag with `bash scripts/tag-release.sh --push`. Otherwise the release workflow creates it.
-4. Run `.github/workflows/release.yml` with the commit SHA verified on WSL2 and `publish_release` enabled. It publishes exactly the artifacts that passed its checks, and never replaces an existing release.
+4. Run `.github/workflows/release.yml` with the full SHA of the commit verified on WSL2 and `publish_release` enabled. It publishes exactly the artifacts that passed its checks, and never replaces an existing release.

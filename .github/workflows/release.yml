@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       wsl2_verified_sha:
-        description: "Commit SHA verified on WSL2 Ubuntu 24.04"
+        description: "Full SHA of the commit verified on WSL2 Ubuntu 24.04; its files must equal the released ones"
         required: true
         type: string
       publish_release:
@@ -23,13 +23,23 @@ jobs:
   manual-verification:
     runs-on: ubuntu-24.04
     steps:
-      - name: Require manual verification of this commit
+      - uses: actions/checkout@v4
+
+      # A merge changes the commit SHA but not necessarily the files, so the trees are compared.
+      - name: Require manual verification of these files
         env:
           WSL2_SHA: ${{ inputs.wsl2_verified_sha }}
         run: |
           set -Eeuo pipefail
-          if [ "$WSL2_SHA" != "$GITHUB_SHA" ]; then
-            echo "ERROR: WSL2 was verified at '$WSL2_SHA', not at $GITHUB_SHA" >&2
+          if ! [[ "$WSL2_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: '$WSL2_SHA' is not a full commit SHA" >&2
+            exit 1
+          fi
+          git fetch --quiet --depth=1 origin "$WSL2_SHA"
+          verified=$(git rev-parse "$WSL2_SHA^{tree}")
+          released=$(git rev-parse "$GITHUB_SHA^{tree}")
+          if [ "$verified" != "$released" ]; then
+            echo "ERROR: the files verified on WSL2 at $WSL2_SHA differ from those at $GITHUB_SHA" >&2
             exit 1
           fi
 

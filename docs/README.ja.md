@@ -97,6 +97,6 @@ bash scripts/check-dependency-versions.sh
 ## リリース手順
 
 1. `Cargo.toml`の`[workspace.package].version`を更新し、`Cargo.lock`とともにコミットする。
-2. [operations.md](operations.md#verification-before-a-release)の手順で、そのコミットをWSL2で検証する。NFSv4.1の2クライアントでの検証はrelease workflowが行う。
+2. [operations.md](operations.md#verification-before-a-release)の手順で、そのコミットをWSL2で検証する。`main`へのマージなどでSHAが変わっても、ファイルの内容が同じなら再検証は不要である。NFSv4.1の2クライアントでの検証はrelease workflowが行う。
 3. 必要なら`bash scripts/tag-release.sh --push`でタグを作る。作らない場合はrelease workflowが作成する。
-4. WSL2で検証済みのコミットSHAを指定し、`publish_release`を有効にして`.github/workflows/release.yml`を実行する。検証を通過した成果物をそのまま公開し、公開済みのリリースは置き換えない。
+4. WSL2で検証したコミットの完全なSHAを指定し、`publish_release`を有効にして`.github/workflows/release.yml`を実行する。検証を通過した成果物をそのまま公開し、公開済みのリリースは置き換えない。

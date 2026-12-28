@@ -1,4 +1,4 @@
-use crate::atomic::create_temporary_file;
+use crate::atomic::{TEMPORARY_PREFIX, create_temporary_file};
 use crate::process::{ProcessIdentity, ProcessStatus};
 use crate::safe_fs::{DirectoryHandle, SafeFsError, current_uid, same_inode};
 use crate::{AppError, ErrorKind};
@@ -12,7 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MIN_BACKOFF: Duration = Duration::from_millis(2);
 const MAX_BACKOFF: Duration = Duration::from_millis(100);
-const ABANDONED_CLAIM_MS: u128 = 60_000;
+/// The age after which a file that exists only for a few system calls must stem from a crash.
+const ABANDONED_AFTER_MS: u128 = 60_000;
 
 /// What a lock protects, which determines how long it can legitimately be held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +64,7 @@ struct LockRecord {
 pub enum LockError {
     Unavailable {
         path: PathBuf,
+        kind: LockKind,
         status: LockStatus,
         holder: Option<ProcessIdentity>,
     },
@@ -86,6 +88,7 @@ impl fmt::Display for LockError {
         match self {
             Self::Unavailable {
                 path,
+                kind,
                 status,
                 holder,
             } => {
@@ -96,10 +99,16 @@ impl fmt::Display for LockError {
                     }
                     (_, Some(holder)) => write!(
                         formatter,
-                        "; it is held by process {} on another host or container ({})",
-                        holder.pid, holder.host
+                        "; it is held by process {} on another host or container ({}); if that process has ended, run the same command there, or wait until the lock is {} minutes old and retry here",
+                        holder.pid,
+                        holder.host,
+                        kind.unverifiable_after_ms() / 60_000
                     ),
-                    (_, None) => write!(formatter, "; its record is unreadable"),
+                    (_, None) => write!(
+                        formatter,
+                        "; its record is unreadable; retry once the lock is {} minutes old",
+                        kind.unverifiable_after_ms() / 60_000
+                    ),
                 }
             }
             Self::Lost { path } => write!(formatter, "lock was lost: {}", path.display()),
@@ -169,6 +178,10 @@ impl ShortLock {
             let existing = inspect(&parent, name, path, kind)?;
             let Some(existing) = existing else {
                 if let Some(lock) = try_create(&parent, name, path, kind)? {
+                    // Only this lock lives in a directory that no uninstall removes.
+                    if kind == LockKind::Operation {
+                        remove_abandoned(&parent, name, path, ABANDONED_AFTER_MS)?;
+                    }
                     return Ok(lock);
                 }
                 continue;
@@ -182,6 +195,7 @@ impl ShortLock {
             if now >= deadline {
                 return Err(LockError::Unavailable {
                     path: path.to_path_buf(),
+                    kind,
                     status: existing.status,
                     holder: existing.holder,
                 });
@@ -301,7 +315,7 @@ fn take_over(
         Err(rustix::io::Errno::EXIST) => {
             // The claimer needs only a few system calls, so an old claim means that it crashed.
             if let Some(stat) = stat_optional(parent, &claim, path)? {
-                if now_ms().saturating_sub(stat_ms(stat.st_ctime)) >= ABANDONED_CLAIM_MS {
+                if now_ms().saturating_sub(stat_ms(stat.st_ctime)) >= ABANDONED_AFTER_MS {
                     unlink(parent, &claim, path)?;
                 }
             }
@@ -318,6 +332,37 @@ fn take_over(
     };
     unlink(parent, &claim, path)?;
     removed.map(|()| true)
+}
+
+/// Remove temporary files and claims that crashed processes left beside the lock.
+fn remove_abandoned(
+    parent: &DirectoryHandle,
+    name: &Path,
+    path: &Path,
+    minimum_age_ms: u128,
+) -> Result<(), LockError> {
+    let claim_prefix = format!("{}.stale-", name.to_string_lossy());
+    let failed = |source| LockError::Io {
+        action: "list the directory of",
+        path: path.to_path_buf(),
+        source,
+    };
+    for entry in std::fs::read_dir(parent.canonical_path()).map_err(failed)? {
+        let entry = PathBuf::from(entry.map_err(failed)?.file_name());
+        let text = entry.to_string_lossy();
+        if !text.starts_with(TEMPORARY_PREFIX) && !text.starts_with(&claim_prefix) {
+            continue;
+        }
+        let abandoned = stat_optional(parent, &entry, path)?.is_some_and(|stat| {
+            FileType::from_raw_mode(stat.st_mode).is_file()
+                && stat.st_uid == current_uid()
+                && now_ms().saturating_sub(stat_ms(stat.st_ctime)) >= minimum_age_ms
+        });
+        if abandoned {
+            unlink(parent, &entry, path)?;
+        }
+    }
+    Ok(())
 }
 
 fn inspect(
@@ -516,13 +561,20 @@ mod tests {
         };
 
         write_lock(&path, other_host);
+        let error = acquire_now(&path, LockKind::Operation).unwrap_err();
         assert!(matches!(
-            acquire_now(&path, LockKind::Operation),
-            Err(LockError::Unavailable {
+            error,
+            LockError::Unavailable {
                 status: LockStatus::Unknown,
                 ..
-            })
+            }
         ));
+        assert!(error.to_string().contains("(other-host)"));
+        assert!(
+            error
+                .to_string()
+                .contains("until the lock is 60 minutes old")
+        );
 
         write_lock(&path, |record| {
             other_host(record);
@@ -565,6 +617,29 @@ mod tests {
 
         assert!(acquire_now(&path, LockKind::Registry).is_err());
         assert!(path.exists() && claim.exists());
+    }
+
+    #[test]
+    fn leftovers_of_crashed_processes_are_removed_once_they_are_old() {
+        let context = TestContext::new();
+        let path = context.home().join("operation.lock");
+        let leftovers = [".eden-tmp-1-2-3", "operation.lock.stale-4"];
+        let unrelated = ["other.lock.stale-4", "notes"];
+        for name in leftovers.iter().chain(&unrelated) {
+            std::fs::write(context.home().join(name), b"").unwrap();
+        }
+
+        drop(acquire_now(&path, LockKind::Operation).unwrap());
+        assert_eq!(entry_count(&context), 4);
+
+        let parent = DirectoryHandle::open(context.home()).unwrap();
+        remove_abandoned(&parent, Path::new("operation.lock"), &path, 0).unwrap();
+        for name in leftovers {
+            assert!(!context.home().join(name).exists());
+        }
+        for name in unrelated {
+            assert!(context.home().join(name).exists());
+        }
     }
 
     #[test]

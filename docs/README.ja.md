@@ -15,7 +15,7 @@ PRD（目的・背景）
 | UC | [use-cases.ja.md](use-cases.ja.md) | アクター、システム境界、主要ゴール、通常フロー |
 | US/AC | [user-stories.ja.md](user-stories.ja.md) | ユーザー価値、UCとの紐付け、受入条件 |
 | ADR | [adr.ja.md](adr.ja.md) | 意思決定の理由、代替案、不採用理由、トレードオフ |
-| 運用 | [operations.md](operations.md) | 導入、更新、修復、削除、WSL2 / NFSでの手動検証 |
+| 運用 | [operations.md](operations.md) | 導入、更新、修復、削除、リリース前の検証 |
 
 ## 読み方
 
@@ -97,6 +97,6 @@ bash scripts/check-dependency-versions.sh
 ## リリース手順
 
 1. `Cargo.toml`の`[workspace.package].version`を更新し、`Cargo.lock`とともにコミットする。
-2. [operations.md](operations.md#verification-before-a-release)の手順で、そのコミットをWSL2とNFSv4.1の2クライアントで検証する。
+2. [operations.md](operations.md#verification-before-a-release)の手順で、そのコミットをWSL2で検証する。NFSv4.1の2クライアントでの検証はrelease workflowが行う。
 3. 必要なら`bash scripts/tag-release.sh --push`でタグを作る。作らない場合はrelease workflowが作成する。
-4. 検証済みコミットSHAを指定し、`publish_release`を有効にして`.github/workflows/release.yml`を実行する。検証を通過した成果物をそのまま公開し、公開済みのリリースは置き換えない。
+4. WSL2で検証済みのコミットSHAを指定し、`publish_release`を有効にして`.github/workflows/release.yml`を実行する。検証を通過した成果物をそのまま公開し、公開済みのリリースは置き換えない。

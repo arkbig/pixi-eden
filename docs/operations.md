@@ -1,7 +1,6 @@
 # Operations
 
-How to install, update, repair, and remove PixiEden, and how to verify it on the environments that
-CI cannot provide.
+How to install, update, repair, and remove PixiEden, and how to verify it before a release.
 
 ## Install
 
@@ -43,6 +42,7 @@ until the shell exits.
 | An install was interrupted | Run the same `pixi-eden install` again |
 | An uninstall was interrupted | Run `pixi-eden uninstall` again |
 | A managed file was changed or removed | `pixi-eden install --reinstall-mode initialize` |
+| Another host stopped during an install, uninstall, or prune, and its lock blocks this one | Run the same command on that host again, or retry here once the lock is 60 minutes old |
 | A lease of another host or container remains although its process ended | Add `--force-stale-lease LEASE_ID` to `install` or `uninstall` |
 
 `initialize` replaces every managed file, including changed ones. Pixi Global
@@ -50,6 +50,9 @@ packages, exposures, and the cache stay as they are.
 
 Leases of processes that ended on this machine, including those from before a reboot, are recovered
 automatically. A lease whose process is still running is never recovered.
+
+The lock of another host is taken over after 60 minutes because its process cannot be checked from
+here. The error message names that host. Never delete the lock while the host may still be working.
 
 ## Uninstall
 
@@ -95,9 +98,9 @@ omitted.
 
 ## Verification Before a Release
 
-CI runs `scripts/verify-release-gate.sh --mode full`; the release workflow also runs
-`scripts/verify-real-tools.sh`. The release workflow additionally asks for the commit SHA that was
-verified on each of the following environments.
+CI runs `scripts/verify-release-gate.sh --mode full`. The release workflow also runs
+`scripts/verify-real-tools.sh` and `scripts/verify-nfs.sh`, and asks for the commit SHA that was
+verified on WSL2.
 
 ### WSL2 Ubuntu 24.04
 
@@ -112,18 +115,14 @@ Windows while a hooked shell is open, and confirm afterwards that an update succ
 
 ### NFSv4.1 with Two Clients
 
-Use one server and two clients, A and B, that mount the same account home and have different local
-homes.
+```bash
+bash scripts/verify-nfs.sh
+```
 
-1. Install on A and then on B. B must not download PixiEden again.
-2. Run `eden-home init` and `pixi-eden run pixi --version` on both. No payload, cache, or chezmoi state
-   may appear in the account home.
-3. Keep `pixi-eden run sleep 600` running on B and publish an update from A. B must warn about the
-   difference and keep working, and `pixi-eden prune --keep 0 --yes` on A must keep B's release.
-4. Run `pixi-eden install` for an update on both at the same time. Both must succeed, or one must report
-   that another host is working.
-5. Kill `pixi-eden` on B during an install, and run the same command again. It must recover.
-6. Disconnect B from the network during `pixi-eden prune` on A, and reconnect it. No release in use may
-   be lost.
-7. Uninstall on B. A must keep working. Uninstall on A. Nothing below
-   `~/.local/state/pixi-eden-nfs` may remain.
+The release workflow runs this script. It starts an NFS server and two clients with separate local
+homes in Docker, and checks simultaneous updates, lost connections, killed installs, pruning, and
+uninstalling one client after the other. It needs permission to add capabilities to containers and a
+kernel with the `nfs` module.
+
+Both clients share one kernel, so the script does not cover other NFS servers or client kernels. To try
+those, install on two machines as described in [NFS Shared Home](#nfs-shared-home).

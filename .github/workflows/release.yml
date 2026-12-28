@@ -7,10 +7,6 @@ on:
         description: "Commit SHA verified on WSL2 Ubuntu 24.04"
         required: true
         type: string
-      nfs_verified_sha:
-        description: "Commit SHA verified on NFSv4.1 with two clients"
-        required: true
-        type: string
       publish_release:
         description: "Publish GitHub Release v<version> after every check succeeds"
         required: false
@@ -30,15 +26,12 @@ jobs:
       - name: Require manual verification of this commit
         env:
           WSL2_SHA: ${{ inputs.wsl2_verified_sha }}
-          NFS_SHA: ${{ inputs.nfs_verified_sha }}
         run: |
           set -Eeuo pipefail
-          for entry in "WSL2=$WSL2_SHA" "NFSv4.1=$NFS_SHA"; do
-            if [ "${entry#*=}" != "$GITHUB_SHA" ]; then
-              echo "ERROR: ${entry%%=*} was verified at '${entry#*=}', not at $GITHUB_SHA" >&2
-              exit 1
-            fi
-          done
+          if [ "$WSL2_SHA" != "$GITHUB_SHA" ]; then
+            echo "ERROR: WSL2 was verified at '$WSL2_SHA', not at $GITHUB_SHA" >&2
+            exit 1
+          fi
 
   gate:
     needs: [manual-verification]
@@ -59,6 +52,9 @@ jobs:
 
       - name: Verify the shell and the generated Dockerfile with real tools
         run: bash scripts/verify-real-tools.sh
+
+      - name: Verify two clients on an NFSv4.1 server
+        run: bash scripts/verify-nfs.sh
 
       # The published files are the verified ones, not a rebuild.
       - name: Keep the verified artifacts

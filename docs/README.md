@@ -15,7 +15,7 @@ PRD (purpose and background)
 | UC | [use-cases.ja.md](use-cases.ja.md) | Actors, system boundary, goals, and normal flows |
 | US/AC | [user-stories.ja.md](user-stories.ja.md) | User value and acceptance conditions |
 | ADR | [adr.ja.md](adr.ja.md) | Decision reasons, alternatives, and trade-offs |
-| Operations | [operations.md](operations.md) | Install, update, repair, uninstall, and manual verification on WSL2 and NFS |
+| Operations | [operations.md](operations.md) | Install, update, repair, uninstall, and verification before a release |
 
 ## Source of Truth
 
@@ -75,6 +75,6 @@ bash scripts/check-dependency-versions.sh
 ## Release Process
 
 1. Update `[workspace.package].version` in `Cargo.toml` and commit it with the updated `Cargo.lock`.
-2. Verify that commit on WSL2 and on NFSv4.1 with two clients as described in [operations.md](operations.md#verification-before-a-release).
+2. Verify that commit on WSL2 as described in [operations.md](operations.md#verification-before-a-release). The release workflow verifies NFSv4.1 with two clients.
 3. Optionally create the tag with `bash scripts/tag-release.sh --push`. Otherwise the release workflow creates it.
-4. Run `.github/workflows/release.yml` with the verified commit SHAs and `publish_release` enabled. It publishes exactly the artifacts that passed its checks, and never replaces an existing release.
+4. Run `.github/workflows/release.yml` with the commit SHA verified on WSL2 and `publish_release` enabled. It publishes exactly the artifacts that passed its checks, and never replaces an existing release.

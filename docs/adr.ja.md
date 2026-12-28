@@ -163,7 +163,7 @@ Release versionを`Cargo.toml`の単一ソースから導出し全ゲート通�
 
 ### Decision
 
-Cargo Workspaceの`Cargo.toml`を両バイナリの単一versionソースとし、`scripts/package-release.sh`と`scripts/tag-release.sh`はそこからversionと`v<version>`タグを導出する。`install.sh`はversionを持たず、既定では最新リリースを取得する。`.github/workflows/release.yml`は、実NFSv4.1とWSL2で検証したコミットSHAの一致、フルゲート、実ツール（端末・Docker）の検証がすべて成功した場合だけ、検証した成果物そのものを公開する。公開済みのリリースは置き換えない。
+Cargo Workspaceの`Cargo.toml`を両バイナリの単一versionソースとし、`scripts/package-release.sh`と`scripts/tag-release.sh`はそこからversionと`v<version>`タグを導出する。`install.sh`はversionを持たず、既定では最新リリースを取得する。`.github/workflows/release.yml`は、フルゲート、実ツール（端末・Docker）、NFSv4.1の2クライアントの検証がすべて成功した場合だけ、検証した成果物そのものを公開する。公開済みのリリースは置き換えない。
 
 ### Rejected alternatives
 

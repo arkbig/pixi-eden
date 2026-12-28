@@ -99,9 +99,8 @@ omitted.
 ## Verification Before a Release
 
 CI runs `scripts/verify-release-gate.sh --mode full`. The release workflow also runs
-`scripts/verify-real-tools.sh` and `scripts/verify-nfs.sh`, and asks for the full SHA of the
-commit that was verified on WSL2. A later commit, such as the merge into `main`, may be released
-without repeating that verification as long as its files are identical.
+`scripts/verify-real-tools.sh` and `scripts/verify-nfs.sh`. The restart of WSL2 cannot be automated
+there, so check it by hand when a release changes how leases or locks are judged after a restart.
 
 ### WSL2 Ubuntu 24.04
 

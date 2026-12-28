@@ -27,12 +27,12 @@ CLI parsing, state schemas, safety checks, locking, leases, atomic operations, a
 | --- | --- |
 | `crates/eden-core` | Shared error kinds, safe filesystem checks (`safe_fs`), atomic file/multi-file writes & quarantine (`atomic`), versioned state & peer state validation (`state`), short locks (`lock`), and leases/deleting markers (`lease`) |
 | `crates/pixi-eden` | `pixi-eden` CLI: install/reinstall, uninstall, runtime (`run`, `shell`, `hook`), project generators (`generate`), command/Docker plugin exposure (`expose`, `unexpose`), NFS release publish/prune/cleanup (`nfs`), and read-only diagnostics (`status`, `version`) |
-| `crates/home-out` | Standalone `home-out` CLI: local home validation, 8-file shell seed `init`, `chezmoi` process boundary, `apply` with structured `--result-file`, and read-only `status` |
+| `crates/eden-home` | Standalone `eden-home` CLI: local home validation, 8-file shell seed `init`, `chezmoi` process boundary, `apply` with structured `--result-file`, and read-only `status` |
 | `crates/eden-test-support` | Isolated temporary home, XDG, PATH, and fake command fixtures for tests |
 | `install.sh` | Public release installer with SHA-256 verification, staging, hard-link promotion, and inode-tracked rollback |
 | `scripts/` | Packaging (`package-release.sh`), tagging (`tag-release.sh`), dependency version checks (`check-dependency-versions.sh`), and verification gates (`verify-*.sh`) |
 
-`home-out` has zero dependency on `pixi-eden` or Pixi; `pixi-eden` interacts with `home-out` strictly across a CLI subprocess boundary using `--result-file`.
+`eden-home` has zero dependency on `pixi-eden` or Pixi; `pixi-eden` interacts with `eden-home` strictly across a CLI subprocess boundary using `--result-file`.
 
 ## Development Checks
 

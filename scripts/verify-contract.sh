@@ -6,7 +6,7 @@ umask 022
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 readonly ROOT
 readonly PIXI_EDEN_CLI="${PIXI_EDEN_BIN:-$ROOT/target/release/pixi-eden}"
-readonly HOME_OUT_CLI="${HOME_OUT_BIN:-$ROOT/target/release/home-out}"
+readonly EDEN_HOME_CLI="${EDEN_HOME_BIN:-$ROOT/target/release/eden-home}"
 WORK_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pixi-eden-contract.XXXXXX")
 readonly WORK_ROOT
 
@@ -67,7 +67,7 @@ contract_assert_status() {
 }
 
 [ -x "$PIXI_EDEN_CLI" ] || contract_fail "missing pixi-eden binary: $PIXI_EDEN_CLI"
-[ -x "$HOME_OUT_CLI" ] || contract_fail "missing home-out binary: $HOME_OUT_CLI"
+[ -x "$EDEN_HOME_CLI" ] || contract_fail "missing eden-home binary: $EDEN_HOME_CLI"
 
 # 1. help exits 0 with stdout only
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/help" "$WORK_ROOT/help/cwd" "$WORK_ROOT/help/res" --help
@@ -76,10 +76,10 @@ if [ ! -s "$WORK_ROOT/help/res.out" ] || [ -s "$WORK_ROOT/help/res.err" ]; then
     contract_fail "pixi-eden --help must write only to stdout"
 fi
 
-contract_invoke "$HOME_OUT_CLI" "$WORK_ROOT/ho-help" "$WORK_ROOT/ho-help/cwd" "$WORK_ROOT/ho-help/res" --help
-contract_assert_status "home-out-help" 0 "$WORK_ROOT/ho-help/res"
+contract_invoke "$EDEN_HOME_CLI" "$WORK_ROOT/ho-help" "$WORK_ROOT/ho-help/cwd" "$WORK_ROOT/ho-help/res" --help
+contract_assert_status "eden-home-help" 0 "$WORK_ROOT/ho-help/res"
 if [ ! -s "$WORK_ROOT/ho-help/res.out" ] || [ -s "$WORK_ROOT/ho-help/res.err" ]; then
-    contract_fail "home-out --help must write only to stdout"
+    contract_fail "eden-home --help must write only to stdout"
 fi
 
 # 2. unknown options exit 2 with stderr only
@@ -89,10 +89,10 @@ if [ -s "$WORK_ROOT/opt/res.out" ] || [ ! -s "$WORK_ROOT/opt/res.err" ]; then
     contract_fail "pixi-eden unknown option must write only to stderr"
 fi
 
-contract_invoke "$HOME_OUT_CLI" "$WORK_ROOT/ho-opt" "$WORK_ROOT/ho-opt/cwd" "$WORK_ROOT/ho-opt/res" status --unknown
-contract_assert_status "home-out-unknown-option" 2 "$WORK_ROOT/ho-opt/res"
+contract_invoke "$EDEN_HOME_CLI" "$WORK_ROOT/ho-opt" "$WORK_ROOT/ho-opt/cwd" "$WORK_ROOT/ho-opt/res" status --unknown
+contract_assert_status "eden-home-unknown-option" 2 "$WORK_ROOT/ho-opt/res"
 if [ -s "$WORK_ROOT/ho-opt/res.out" ] || [ ! -s "$WORK_ROOT/ho-opt/res.err" ]; then
-    contract_fail "home-out unknown option must write only to stderr"
+    contract_fail "eden-home unknown option must write only to stderr"
 fi
 
 # 3. run without command exits 2 with empty stdout
@@ -199,7 +199,7 @@ contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/ver" "$WORK_ROOT/ver/cwd" "$WORK_RO
 contract_assert_status "version-uninstalled" 0 "$WORK_ROOT/ver/res"
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/st" "$WORK_ROOT/st/cwd" "$WORK_ROOT/st/res" status
 contract_assert_status "status-uninstalled" 0 "$WORK_ROOT/st/res"
-contract_invoke "$HOME_OUT_CLI" "$WORK_ROOT/host" "$WORK_ROOT/host/cwd" "$WORK_ROOT/host/res" status
-contract_assert_status "home-out-status-uninitialized" 0 "$WORK_ROOT/host/res"
+contract_invoke "$EDEN_HOME_CLI" "$WORK_ROOT/host" "$WORK_ROOT/host/cwd" "$WORK_ROOT/host/res" status
+contract_assert_status "eden-home-status-uninitialized" 0 "$WORK_ROOT/host/res"
 
 printf '[contract] ALL CLI CONTRACT CHECKS PASSED\n'

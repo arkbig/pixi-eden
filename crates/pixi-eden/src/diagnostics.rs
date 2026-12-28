@@ -151,31 +151,31 @@ fn append_healthy_status(lines: &mut Vec<String>, state: &State) {
             }
         }
         if state.home_mode == eden_core::state::HomeMode::Nfs {
-            append_home_out_status(lines, state);
+            append_eden_home_status(lines, state);
         }
     }
     append_lease_status(lines, state);
 }
 
-fn append_home_out_status(lines: &mut Vec<String>, state: &State) {
+fn append_eden_home_status(lines: &mut Vec<String>, state: &State) {
     let Some(parent) = state.launcher.path.parent() else {
-        lines.push("home-out: unavailable (launcher has no parent)".to_owned());
+        lines.push("eden-home: unavailable (launcher has no parent)".to_owned());
         return;
     };
-    let home_out = parent.join("home-out");
-    if !home_out.exists() {
-        lines.push(format!("home-out: missing at {}", home_out.display()));
+    let eden_home = parent.join("eden-home");
+    if !eden_home.exists() {
+        lines.push(format!("eden-home: missing at {}", eden_home.display()));
         return;
     }
-    match Command::new(&home_out).arg("version").output() {
+    match Command::new(&eden_home).arg("version").output() {
         Ok(output) if output.status.success() => {
             let version = String::from_utf8_lossy(&output.stdout);
-            if !version.trim().starts_with("home-out 0.") {
-                lines.push(format!("home-out: incompatible ({})", version.trim()));
+            if !version.trim().starts_with("eden-home 0.") {
+                lines.push(format!("eden-home: incompatible ({})", version.trim()));
                 return;
             }
-            lines.push(format!("home-out: {}", version.trim()));
-            let status = Command::new(&home_out)
+            lines.push(format!("eden-home: {}", version.trim()));
+            let status = Command::new(&eden_home)
                 .args(["status", "--local-home"])
                 .arg(&state.local_home)
                 .output();
@@ -183,7 +183,7 @@ fn append_home_out_status(lines: &mut Vec<String>, state: &State) {
                 Ok(output) if output.status.success() => {
                     let output = String::from_utf8_lossy(&output.stdout);
                     lines.push(format!(
-                        "home-out state: {}",
+                        "eden-home state: {}",
                         if output.contains("state: initialized") {
                             "initialized"
                         } else {
@@ -192,17 +192,17 @@ fn append_home_out_status(lines: &mut Vec<String>, state: &State) {
                     ));
                 }
                 Ok(output) => lines.push(format!(
-                    "home-out state: unavailable (exit {})",
+                    "eden-home state: unavailable (exit {})",
                     output.status.code().unwrap_or(1)
                 )),
-                Err(error) => lines.push(format!("home-out state: unavailable ({error})")),
+                Err(error) => lines.push(format!("eden-home state: unavailable ({error})")),
             }
         }
         Ok(output) => lines.push(format!(
-            "home-out: incompatible (exit {})",
+            "eden-home: incompatible (exit {})",
             output.status.code().unwrap_or(1)
         )),
-        Err(error) => lines.push(format!("home-out: unavailable ({error})")),
+        Err(error) => lines.push(format!("eden-home: unavailable ({error})")),
     }
 }
 
@@ -352,18 +352,18 @@ mod tests {
     }
 
     #[test]
-    fn nfs_status_reports_missing_home_out() {
+    fn nfs_status_reports_missing_eden_home() {
         let context = TestContext::new();
         let mut state = state(&context);
         state.home_mode = HomeMode::Nfs;
         let mut lines = Vec::new();
 
-        append_home_out_status(&mut lines, &state);
+        append_eden_home_status(&mut lines, &state);
 
         assert!(
             lines
                 .iter()
-                .any(|line| line.starts_with("home-out: missing"))
+                .any(|line| line.starts_with("eden-home: missing"))
         );
     }
 }

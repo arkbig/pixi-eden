@@ -40,12 +40,12 @@ CLIパーサー、state形式、所有境界、lock、lease、atomic操作、失
 | --- | --- |
 | `crates/eden-core` | 共通エラー種別、安全FS検証（`safe_fs`）、atomic書込み・quarantine・rollback（`atomic`）、version付きstateとpeer state検証（`state`）、短時間lock（`lock`）、lease・deleting marker（`lease`） |
 | `crates/pixi-eden` | `pixi-eden` CLI本体: install/reinstall、uninstall、runtime（`run`・`shell`・`hook`）、プロジェクト連携生成（`generate`）、コマンド・Dockerプラグイン公開（`expose`・`unexpose`）、NFS共有リリース管理（`nfs`）、読み取り専用診断（`status`・`version`） |
-| `crates/home-out` | 独立した`home-out` CLI本体: local home検証、8ファイルシード`init`、`chezmoi`プロセス境界、`--result-file`付き`apply`、読み取り専用`status` |
+| `crates/eden-home` | 独立した`eden-home` CLI本体: local home検証、8ファイルシード`init`、`chezmoi`プロセス境界、`--result-file`付き`apply`、読み取り専用`status` |
 | `crates/eden-test-support` | 隔離された一時HOME・XDG・PATH・fake commandテスト基盤 |
 | `install.sh` | 公開リリースインストーラー（SHA-256検証、staging、hard-link promotion、inode追跡ロールバック） |
 | `scripts/` | パッケージング（`package-release.sh`）、タグ付け（`tag-release.sh`）、外部依存バージョン確認（`check-dependency-versions.sh`）、検証ゲート群（`verify-*.sh`） |
 
-`home-out`はPixiや`pixi-eden`に一切依存しない。`pixi-eden`から`home-out`への連携はCLI子プロセスと`--result-file`のみで行う。
+`eden-home`はPixiや`pixi-eden`に一切依存しない。`pixi-eden`から`eden-home`への連携はCLI子プロセスと`--result-file`のみで行う。
 
 ## 開発チェック
 
@@ -77,11 +77,11 @@ bash scripts/verify-release-gate.sh --mode full
 ## NFSアーキテクチャと所有境界
 
 - 共有account home側: `machines/<machine-id>/state.json`、`machines/<machine-id>/leases/`、`releases/<version>-<sha256>/`、`current.json`、およびstable dispatcher（`~/.local/bin/pixi-eden`）のみを置く。
-- host-local側: local payload（`bin/pixi-eden`）、`runtime.json`、専用`PIXI_HOME`、キャッシュ、および`home-out`の`init.json` / `chezmoi`永続state / キャッシュを置く。
+- host-local側: local payload（`bin/pixi-eden`）、`runtime.json`、専用`PIXI_HOME`、キャッシュ、および`eden-home`の`init.json` / `chezmoi`永続state / キャッシュを置く。
 - peer stateの検査（`prune`や`uninstall`時）は`eden_core::state::load_peer`で行い、他ホストのlocal pathを自ホスト上でstatしない。
 - NFSv4.1で`renameat2(..., RENAME_NOREPLACE)`が`EINVAL`を返す環境では、`eden-core::atomic`が`linkat` + inode再検証 + `unlinkat`へ自動フォールバックする。
 - `expose`はNFSモードで`account_home`配下・symlink経由・NFSファイルシステム上の宛先を拒否し、host-localな代替先を案内する。
-- `home-out apply`は`--result-file`へ`applied` / `conflict` / `safety-failure` / `external-failure`をatomicに記録し、`pixi-eden`はその結果ファイルのみでdegraded継続か起動停止かを判定する。
+- `eden-home apply`は`--result-file`へ`applied` / `conflict` / `safety-failure` / `external-failure`をatomicに記録し、`pixi-eden`はその結果ファイルのみでdegraded継続か起動停止かを判定する。
 
 ## 固定する外部依存バージョン
 

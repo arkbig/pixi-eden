@@ -6,11 +6,11 @@ use std::process::ExitCode;
 mod chezmoi;
 mod home;
 
-const PROGRAM: &str = "home-out";
+const PROGRAM: &str = "eden-home";
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "home-out",
+    name = "eden-home",
     version,
     disable_help_subcommand = true,
     about = "Manage a machine-local home from an account-home source directory"
@@ -92,7 +92,7 @@ fn run() -> AppResult {
             Ok(())
         }
         Some(Command::Version) => {
-            println!("home-out {}", env!("CARGO_PKG_VERSION"));
+            println!("eden-home {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Some(Command::Help) | None => Cli::command().print_help().map_err(|error| {
@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_option_as_usage_error() {
-        let error = Cli::try_parse_from(["home-out", "status", "--unknown"]).unwrap_err();
+        let error = Cli::try_parse_from(["eden-home", "status", "--unknown"]).unwrap_err();
 
         assert_eq!(error.exit_code(), eden_core::EXIT_USAGE);
     }

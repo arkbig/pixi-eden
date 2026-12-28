@@ -59,9 +59,9 @@ gate_artifact_smoke() {
     (
         cd "$ROOT/dist"
         sha256sum -c "pixi-eden-${target}.sha256"
-        sha256sum -c "home-out-${target}.sha256"
+        sha256sum -c "eden-home-${target}.sha256"
         "./pixi-eden-${target}" version >/dev/null
-        "./home-out-${target}" version >/dev/null
+        "./eden-home-${target}" version >/dev/null
     )
 }
 

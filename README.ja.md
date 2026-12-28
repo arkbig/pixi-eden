@@ -8,7 +8,7 @@ PixiEdenは、x86_64 Linux、WSL2、およびNFS共有ホームの非特権サ�
 役割を分離した2つの実行ファイルを提供します。
 
 - `pixi-eden`（`pixi eden`としても呼び出し可能）: 既存のPixi環境へ触れずに専用Pixi runtimeを構築・管理し、プロジェクト連携（`direnv`、`devcontainer`、`dockerfile`）の生成、検証済みPixi Globalコマンドの公開、NFS共有リリースの管理を行います。
-- `home-out`: NFSホスト上のマシンローカルなホームディレクトリを管理し、dotfiles管理を`chezmoi`へ委譲しつつ、永続stateとキャッシュをNFS外へ隔離します。
+- `eden-home`: NFSホスト上のマシンローカルなホームディレクトリを管理し、dotfiles管理を`chezmoi`へ委譲しつつ、永続stateとキャッシュをNFS外へ隔離します。
 
 初回対応環境: x86_64 Ubuntu 24.04 LTS、WSL2 Ubuntu 24.04、NFSv4.1。
 
@@ -21,7 +21,7 @@ PixiEdenは、x86_64 Linux、WSL2、およびNFS共有ホームの非特権サ�
 - 非特権ユーザー向けNFS共有ホーム対応
   + host-localなpayload、`PIXI_HOME`、キャッシュを共有アカウントregistryから分離し、machine別lease registryはpeer操作保護のため共有
   + immutableな共有リリース、atomicな`current`切替、host-localのdrift通知
-  + `home-out` + `chezmoi`によるdotfiles管理
+  + `eden-home` + `chezmoi`によるdotfiles管理
 - バイナリ埋め込みテンプレートによるプロジェクト連携生成
   + direnvネイティブの`layout pixi`連携（`pixi-eden generate direnv`）
   + マルチステージ`Dockerfile`と`.dockerignore`（`pixi-eden generate dockerfile`）
@@ -38,7 +38,7 @@ PixiEdenは、x86_64 Linux、WSL2、およびNFS共有ホームの非特権サ�
 curl -fsSL https://raw.githubusercontent.com/arkbig/pixied/main/install.sh | bash
 ```
 
-`install.sh`は`x86_64-unknown-linux-gnu`向けの`pixi-eden`と`home-out`を取得し、SHA-256チェックサムを検証したうえで`${XDG_BIN_HOME:-$HOME/.local/bin}`へatomicに配置します。チェックサムは転送破損の検出であり、暗号学的署名ではありません。
+`install.sh`は`x86_64-unknown-linux-gnu`向けの`pixi-eden`と`eden-home`を取得し、SHA-256チェックサムを検証したうえで`${XDG_BIN_HOME:-$HOME/.local/bin}`へatomicに配置します。チェックサムは転送破損の検出であり、暗号学的署名ではありません。
 
 ### ソースからビルドしてインストールする
 
@@ -55,7 +55,7 @@ pixi-eden status
 pixi-eden run pixi --version
 ```
 
-ローカルモードでは`home-out`は不要です。
+ローカルモードでは`eden-home`は不要です。
 
 ### シェル起動フックを設定する（任意）
 
@@ -84,16 +84,16 @@ mkdir -p "/scratch/$USER"
 pixi-eden install --home-mode nfs --local-home "/scratch/$USER"
 ```
 
-続いて`home-out`を初期化します（`PATH`に`chezmoi` v2.75.0が必要です）。
+続いて`eden-home`を初期化します（`PATH`に`chezmoi` v2.75.0が必要です）。
 
 ```bash
-home-out init --local-home "/scratch/$USER"
-home-out status --local-home "/scratch/$USER"
+eden-home init --local-home "/scratch/$USER"
+eden-home status --local-home "/scratch/$USER"
 ```
 
-- `home-out init`はaccount homeに存在する8つのシェル設定ファイル（`.bashrc`、`.bash_profile`、`.profile`、`.bash_logout`、`.zshrc`、`.zprofile`、`.zlogin`、`.zlogout`）だけを`$XDG_DATA_HOME/home-out/source`へシードし、`init.json`、`chezmoi`永続state、キャッシュはすべてマシンローカルホーム配下へ配置します。
-- `pixi-eden shell`および`pixi-eden run`は起動時に`home-out apply`を一度実行します。dotfiles競合時は警告を出して前回適用済み状態で継続し、安全性エラーや`chezmoi`異常終了時は起動を停止します。
-- `pixi-eden hook`および`pixi-eden install`は`home-out apply`を実行しません。
+- `eden-home init`はaccount homeに存在する8つのシェル設定ファイル（`.bashrc`、`.bash_profile`、`.profile`、`.bash_logout`、`.zshrc`、`.zprofile`、`.zlogin`、`.zlogout`）だけを`$XDG_DATA_HOME/eden-home/source`へシードし、`init.json`、`chezmoi`永続state、キャッシュはすべてマシンローカルホーム配下へ配置します。
+- `pixi-eden shell`および`pixi-eden run`は起動時に`eden-home apply`を一度実行します。dotfiles競合時は警告を出して前回適用済み状態で継続し、安全性エラーや`chezmoi`異常終了時は起動を停止します。
+- `pixi-eden hook`および`pixi-eden install`は`eden-home apply`を実行しません。
 
 ### 複数NFSホストでのリリース運用
 
@@ -105,7 +105,7 @@ home-out status --local-home "/scratch/$USER"
 
 ## コマンド一覧
 
-正確なオプションと使い方は`pixi-eden help`、`pixi-eden <command> --help`、`home-out help`を参照してください。
+正確なオプションと使い方は`pixi-eden help`、`pixi-eden <command> --help`、`eden-home help`を参照してください。
 
 | コマンド | 目的 |
 | --- | --- |
@@ -118,7 +118,7 @@ home-out status --local-home "/scratch/$USER"
 | `pixi-eden expose` / `unexpose` | 検証済みPixi Globalコマンド・Docker CLIプラグインの公開と解除 |
 | `pixi-eden status` / `version` | 読み取り専用診断とCLI / shared / localバージョン表示 |
 | `pixi-eden prune` | 未使用のNFS共有リリースを整理（NFSモード専用） |
-| `home-out init\|apply\|status\|version\|help` | `chezmoi`経由のマシンローカルホーム管理 |
+| `eden-home init\|apply\|status\|version\|help` | `chezmoi`経由のマシンローカルホーム管理 |
 
 ## 移行と復旧
 

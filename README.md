@@ -8,7 +8,7 @@ PixiEden is a Rust-based [Pixi](https://github.com/prefix-dev/pixi/) development
 It distributes two focused executables:
 
 - `pixi-eden` (also callable as `pixi eden`): provisions and manages a dedicated Pixi runtime without touching your existing Pixi installation, generates project integrations (`direnv`, `devcontainer`, `dockerfile`), exposes verified Pixi Global commands, and manages NFS shared releases.
-- `home-out`: manages a machine-local home directory on NFS hosts by delegating dotfiles to `chezmoi` while keeping persistent state and cache off NFS.
+- `eden-home`: manages a machine-local home directory on NFS hosts by delegating dotfiles to `chezmoi` while keeping persistent state and cache off NFS.
 
 Initial supported platforms: x86_64 Ubuntu 24.04 LTS, WSL2 Ubuntu 24.04, and NFSv4.1.
 
@@ -21,7 +21,7 @@ Initial supported platforms: x86_64 Ubuntu 24.04 LTS, WSL2 Ubuntu 24.04, and NFS
 - NFS-shared home support for unprivileged users
   + Host-local payload, `PIXI_HOME`, and cache separated from the shared account registry; machine-scoped leases remain shared to protect peer operations
   + Immutable shared releases with atomic `current` selection and host-local drift detection
-  + Dotfiles management delegated to `home-out` and `chezmoi`
+  + Dotfiles management delegated to `eden-home` and `chezmoi`
 - Project integration generators (templates embedded in the binary)
   + Native `direnv` `layout pixi` integration (`pixi-eden generate direnv`)
   + Multi-stage `Dockerfile` and `.dockerignore` (`pixi-eden generate dockerfile`)
@@ -38,7 +38,7 @@ Initial supported platforms: x86_64 Ubuntu 24.04 LTS, WSL2 Ubuntu 24.04, and NFS
 curl -fsSL https://raw.githubusercontent.com/arkbig/pixied/main/install.sh | bash
 ```
 
-`install.sh` downloads `pixi-eden` and `home-out` for `x86_64-unknown-linux-gnu`, verifies their SHA-256 checksums, and atomically promotes them into `${XDG_BIN_HOME:-$HOME/.local/bin}`. A checksum detects transfer corruption and is not a cryptographic signature.
+`install.sh` downloads `pixi-eden` and `eden-home` for `x86_64-unknown-linux-gnu`, verifies their SHA-256 checksums, and atomically promotes them into `${XDG_BIN_HOME:-$HOME/.local/bin}`. A checksum detects transfer corruption and is not a cryptographic signature.
 
 ### Build and Install from Source
 
@@ -55,7 +55,7 @@ pixi-eden status
 pixi-eden run pixi --version
 ```
 
-`home-out` is not required in local mode.
+`eden-home` is not required in local mode.
 
 ### Enable Shell Activation (Optional)
 
@@ -84,16 +84,16 @@ mkdir -p "/scratch/$USER"
 pixi-eden install --home-mode nfs --local-home "/scratch/$USER"
 ```
 
-Then initialize `home-out` (requires `chezmoi` v2.75.0 in `PATH`):
+Then initialize `eden-home` (requires `chezmoi` v2.75.0 in `PATH`):
 
 ```bash
-home-out init --local-home "/scratch/$USER"
-home-out status --local-home "/scratch/$USER"
+eden-home init --local-home "/scratch/$USER"
+eden-home status --local-home "/scratch/$USER"
 ```
 
-- `home-out init` seeds only existing shell startup files (`.bashrc`, `.bash_profile`, `.profile`, `.bash_logout`, `.zshrc`, `.zprofile`, `.zlogin`, `.zlogout`) into `$XDG_DATA_HOME/home-out/source` and stores `init.json`, `chezmoi` persistent state, and cache exclusively under the machine-local home.
-- `pixi-eden shell` and `pixi-eden run` run `home-out apply` before starting the runtime. Dotfile conflicts degrade with a warning and keep the last applied state; safety failures or `chezmoi` crashes stop startup.
-- `pixi-eden hook` and `pixi-eden install` never run `home-out apply`.
+- `eden-home init` seeds only existing shell startup files (`.bashrc`, `.bash_profile`, `.profile`, `.bash_logout`, `.zshrc`, `.zprofile`, `.zlogin`, `.zlogout`) into `$XDG_DATA_HOME/eden-home/source` and stores `init.json`, `chezmoi` persistent state, and cache exclusively under the machine-local home.
+- `pixi-eden shell` and `pixi-eden run` run `eden-home apply` before starting the runtime. Dotfile conflicts degrade with a warning and keep the last applied state; safety failures or `chezmoi` crashes stop startup.
+- `pixi-eden hook` and `pixi-eden install` never run `eden-home apply`.
 
 ### Multi-Host NFS Releases
 
@@ -105,7 +105,7 @@ home-out status --local-home "/scratch/$USER"
 
 ## Commands
 
-Run `pixi-eden help` or `pixi-eden <command> --help` (and `home-out help`) for authoritative CLI usage.
+Run `pixi-eden help` or `pixi-eden <command> --help` (and `eden-home help`) for authoritative CLI usage.
 
 | Command | Purpose |
 | --- | --- |
@@ -118,7 +118,7 @@ Run `pixi-eden help` or `pixi-eden <command> --help` (and `home-out help`) for a
 | `pixi-eden expose` / `unexpose` | Expose or safely remove a verified Pixi Global command or Docker CLI plugin |
 | `pixi-eden status` / `version` | Read-only diagnostics and CLI / shared / local release versions |
 | `pixi-eden prune` | Remove unused shared NFS releases (NFS mode only) |
-| `home-out init\|apply\|status\|version\|help` | Manage machine-local home dotfiles via `chezmoi` |
+| `eden-home init\|apply\|status\|version\|help` | Manage machine-local home dotfiles via `chezmoi` |
 
 ## Migration and Recovery
 

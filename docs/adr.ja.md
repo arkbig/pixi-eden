@@ -1,6 +1,6 @@
 # 意思決定記録（ADR）
 
-この文書は、PixiEden（Rust版: `pixi-eden`および`home-out`）の要件を実現するために採用した方針と、検討した不採用案を記録する。受入条件は[US/AC](user-stories.ja.md)、システム境界は[UC](use-cases.ja.md)、目的とスコープは[PRD](prd.ja.md)を参照する。
+この文書は、PixiEden（Rust版: `pixi-eden`および`eden-home`）の要件を実現するために採用した方針と、検討した不採用案を記録する。受入条件は[US/AC](user-stories.ja.md)、システム境界は[UC](use-cases.ja.md)、目的とスコープは[PRD](prd.ja.md)を参照する。
 
 ## ADR-001
 
@@ -46,7 +46,7 @@ shell起動時の自動有効化は便利だが、PixiEdenが既存のshell設�
 
 ## ADR-003
 
-NFSのdotfiles管理を独立バイナリ`home-out`と`chezmoi`へ分離委譲する
+NFSのdotfiles管理を独立バイナリ`eden-home`と`chezmoi`へ分離委譲する
 
 **Status**: Accepted (Supersedes legacy Bash sync)
 
@@ -56,7 +56,7 @@ NFSのdotfiles管理を独立バイナリ`home-out`と`chezmoi`へ分離委譲�
 
 ### Decision
 
-NFSのlocal home初期化とdotfiles管理をPixi非依存の別バイナリ`home-out`へ分離し、dotfiles適用を`chezmoi`（`v2.75.0`）へ委譲する。`home-out init`はaccount homeの8シェル設定ファイルだけを`$XDG_DATA_HOME/home-out/source`へ初回シードし、永続stateとキャッシュはlocal home配下に置く。`pixi-eden`とはCLI子プロセスとreserved `--result-file PATH`のみで連携し、`applied` / `conflict` / `safety-failure` / `external-failure`の構造化結果でdegraded継続と厳格停止を判定する。
+NFSのlocal home初期化とdotfiles管理をPixi非依存の別バイナリ`eden-home`へ分離し、dotfiles適用を`chezmoi`（`v2.75.0`）へ委譲する。`eden-home init`はaccount homeの8シェル設定ファイルだけを`$XDG_DATA_HOME/eden-home/source`へ初回シードし、永続stateとキャッシュはlocal home配下に置く。`pixi-eden`とはCLI子プロセスとreserved `--result-file PATH`のみで連携し、`applied` / `conflict` / `safety-failure` / `external-failure`の構造化結果でdegraded継続と厳格停止を判定する。
 
 ### Rejected alternatives
 
@@ -156,7 +156,7 @@ Release versionを`Cargo.toml`の単一ソースから導出し全ゲート通�
 
 ### Context
 
-`pixi-eden`と`home-out`のバージョンやGitタグがずれると、インストーラーのartifact解決とchecksum検証が破綻する。
+`pixi-eden`と`eden-home`のバージョンやGitタグがずれると、インストーラーのartifact解決とchecksum検証が破綻する。
 
 ### Decision
 
@@ -200,7 +200,7 @@ NFS共有account homeには複数ホストが同時アクセスし、各ホス�
 
 ### Decision
 
-共有領域（`~/.local/state/pixi-eden-nfs`）にはmachine別state、lease、immutable release、`current.json`と共有dispatcherだけを置き、payload・`PIXI_HOME`・キャッシュ・`home-out`永続stateはhost-localへ分離する。peer state検査にはpeerのlocal pathを自ホストでstatしない`load_peer`を使う。また`eden-core::atomic`は`RENAME_NOREPLACE`が`EINVAL` / `ENOSYS` / `EOPNOTSUPP`を返した場合に`linkat` + inode再検証 + `unlinkat`へフォールバックし、NFSv4.1でも無上書きの原子移動を保証する。
+共有領域（`~/.local/state/pixi-eden-nfs`）にはmachine別state、lease、immutable release、`current.json`と共有dispatcherだけを置き、payload・`PIXI_HOME`・キャッシュ・`eden-home`永続stateはhost-localへ分離する。peer state検査にはpeerのlocal pathを自ホストでstatしない`load_peer`を使う。また`eden-core::atomic`は`RENAME_NOREPLACE`が`EINVAL` / `ENOSYS` / `EOPNOTSUPP`を返した場合に`linkat` + inode再検証 + `unlinkat`へフォールバックし、NFSv4.1でも無上書きの原子移動を保証する。
 
 ### Rejected alternatives
 
@@ -257,7 +257,7 @@ Rust単一Cargo Workspaceへ完全移行し旧Bashプロトタイプを撤去す
 
 ### Context
 
-Rust実装（`pixi-eden`および`home-out`）がlocal / WSL2 / Docker / PTY / 実NFSv4.1 2-client E2E / cutover・rollback / fault-injectionの全検証ゲートを通過した。旧Bash版（`bin/pixied`, `lib/*.sh`, `install-local.sh`, 旧`release.yml`）をリポジトリ内に残すと、インストーラー・ドキュメント・CIが2系統並存して利用者と開発者の混乱およびリリース誤発火の原因となる。
+Rust実装（`pixi-eden`および`eden-home`）がlocal / WSL2 / Docker / PTY / 実NFSv4.1 2-client E2E / cutover・rollback / fault-injectionの全検証ゲートを通過した。旧Bash版（`bin/pixied`, `lib/*.sh`, `install-local.sh`, 旧`release.yml`）をリポジトリ内に残すと、インストーラー・ドキュメント・CIが2系統並存して利用者と開発者の混乱およびリリース誤発火の原因となる。
 
 ### Decision
 

@@ -636,13 +636,13 @@ fn install_with_locked(
         && !paths
             .launcher_path
             .parent()
-            .is_some_and(|parent| parent.join("home-out").exists())
+            .is_some_and(|parent| parent.join("eden-home").exists())
     {
         message.push_str(
-            "\nhome-out is not installed; NFS shell/run will remain unavailable. Install home-out and run `home-out init` for the host-local home.",
+            "\neden-home is not installed; NFS shell/run will remain unavailable. Install eden-home and run `eden-home init` for the host-local home.",
         );
         eprintln!(
-            "[pixi-eden] WARN partial NFS install: install home-out and initialize {}",
+            "[pixi-eden] WARN partial NFS install: install eden-home and initialize {}",
             paths.account_home.display()
         );
     }

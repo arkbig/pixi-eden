@@ -44,6 +44,6 @@ package_binary() {
 rm -rf -- "$DIST"
 mkdir -p "$DIST"
 package_binary pixi-eden
-package_binary home-out
+package_binary eden-home
 printf 'Packaged PixiEden %s for %s in %s\n' \
     "$VERSION" "$TARGET" "$DIST"

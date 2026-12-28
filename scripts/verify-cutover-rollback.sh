@@ -35,7 +35,7 @@ env -i \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     PIXI_EDEN_RELEASE_BASE="file://$DIST" \
     bash "$ROOT/install.sh"
-if [ ! -x "$clean_home/.local/bin/pixi-eden" ] || [ ! -x "$clean_home/.local/bin/home-out" ]; then
+if [ ! -x "$clean_home/.local/bin/pixi-eden" ] || [ ! -x "$clean_home/.local/bin/eden-home" ]; then
     cutover_fail "install.sh did not promote both binaries into clean home"
 fi
 

@@ -178,7 +178,7 @@ jobs:
           set -Eeuo pipefail
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
           tag="v$version"
-          (cd dist && sha256sum -c pixi-eden-x86_64-unknown-linux-gnu.sha256 && sha256sum -c home-out-x86_64-unknown-linux-gnu.sha256)
+          (cd dist && sha256sum -c pixi-eden-x86_64-unknown-linux-gnu.sha256 && sha256sum -c eden-home-x86_64-unknown-linux-gnu.sha256)
           if [ "$PUBLISH" = "true" ]; then
             if ! gh release view "$tag" >/dev/null 2>&1; then
               gh release create "$tag" --generate-notes
@@ -186,8 +186,8 @@ jobs:
             gh release upload "$tag" \
               dist/pixi-eden-x86_64-unknown-linux-gnu \
               dist/pixi-eden-x86_64-unknown-linux-gnu.sha256 \
-              dist/home-out-x86_64-unknown-linux-gnu \
-              dist/home-out-x86_64-unknown-linux-gnu.sha256 \
+              dist/eden-home-x86_64-unknown-linux-gnu \
+              dist/eden-home-x86_64-unknown-linux-gnu.sha256 \
               --clobber
           else
             echo "Release gate passed for $tag (dry-run; publish_release=false)"

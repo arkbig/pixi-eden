@@ -45,7 +45,7 @@
    **Then** 安全にquoteされた環境変数exportと対話時direnv hook評価コードだけがstdoutへ出力される。
 2. **Given** 利用者が既存のshell設定を持っている
    **When** `hook`を生成または評価する
-   **Then** PixiEdenはshell設定ファイルを自動編集せず、NFS modeでも`home-out apply`を実行しない。
+   **Then** PixiEdenはshell設定ファイルを自動編集せず、NFS modeでも`eden-home apply`を実行しない。
 
 ## US-103
 
@@ -112,11 +112,11 @@
 
 ## US-106
 
-### NFSホームと`home-out`で開発する
+### NFSホームと`eden-home`で開発する
 
 ### User Story
 
-NFSホームを使う開発者として、高I/Oデータをhost-localへ隔離し、dotfilesは`home-out`と`chezmoi`で安全に適用したい。
+NFSホームを使う開発者として、高I/Oデータをhost-localへ隔離し、dotfilesは`eden-home`と`chezmoi`で安全に適用したい。
 
 **関連UC**: [UC-06](use-cases.ja.md#uc-06)
 
@@ -124,14 +124,14 @@ NFSホームを使う開発者として、高I/Oデータをhost-localへ隔離�
 
 ### Acceptance Criteria
 
-1. **Given** NFS modeで`home-out`が未導入である
+1. **Given** NFS modeで`eden-home`が未導入である
    **When** `pixi-eden install --home-mode nfs --local-home <PATH>`を実行する
-   **Then** partial installは成功し導入手順を警告表示するが、`shell` / `run`は`home-out`導入・初期化まで失敗する。
-2. **Given** `home-out init --local-home <PATH>`を実行する
+   **Then** partial installは成功し導入手順を警告表示するが、`shell` / `run`は`eden-home`導入・初期化まで失敗する。
+2. **Given** `eden-home init --local-home <PATH>`を実行する
    **When** account homeにシェル設定ファイルが存在する
-   **Then** 8対象ファイルのみが`$XDG_DATA_HOME/home-out/source`へシードされ、`init.json`、`chezmoi`永続state、キャッシュはlocal home外（NFS側）へ配置されない。symlinkやspecial fileは拒否される。
+   **Then** 8対象ファイルのみが`$XDG_DATA_HOME/eden-home/source`へシードされ、`init.json`、`chezmoi`永続state、キャッシュはlocal home外（NFS側）へ配置されない。symlinkやspecial fileは拒否される。
 3. **Given** `pixi-eden run` / `shell`をNFS modeで実行する
-   **When** `home-out apply --result-file`が`conflict`を返す
+   **When** `eden-home apply --result-file`が`conflict`を返す
    **Then** 警告を出して前回適用済みdotfilesでruntimeを継続する。一方`safety-failure`や`chezmoi`破損（`external-failure`）ではruntimeを開始せず停止する。
 
 ## US-107

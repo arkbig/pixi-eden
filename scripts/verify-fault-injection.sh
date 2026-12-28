@@ -44,7 +44,7 @@ if env -i \
     bash "$ROOT/install.sh" >/dev/null 2>&1; then
     fault_fail "install.sh accepted a corrupted checksum"
 fi
-if [ -e "$bad_home/.local/bin/pixi-eden" ] || [ -e "$bad_home/.local/bin/home-out" ]; then
+if [ -e "$bad_home/.local/bin/pixi-eden" ] || [ -e "$bad_home/.local/bin/eden-home" ]; then
     fault_fail "checksum mismatch left promoted binary behind"
 fi
 printf '[fault-injection] PASS 2: installer checksum mismatch leaves destination clean\n'
@@ -52,18 +52,18 @@ printf '[fault-injection] PASS 2: installer checksum mismatch leaves destination
 # 3. Installer mid-promotion failure preserves existing file and leaves no partial first binary
 mid_home="$WORK_ROOT/mid-home"
 mkdir -p "$mid_home/.local/bin"
-printf 'keep-existing-home-out\n' >"$mid_home/.local/bin/home-out"
+printf 'keep-existing-eden-home\n' >"$mid_home/.local/bin/eden-home"
 if env -i \
     HOME="$mid_home" \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     PIXI_EDEN_RELEASE_BASE="file://$DIST" \
     bash "$ROOT/install.sh" >/dev/null 2>&1; then
-    fault_fail "install.sh overwrote existing home-out destination"
+    fault_fail "install.sh overwrote existing eden-home destination"
 fi
 [ ! -e "$mid_home/.local/bin/pixi-eden" ] ||
     fault_fail "mid-promotion collision left pixi-eden behind"
-[ "$(cat "$mid_home/.local/bin/home-out")" = "keep-existing-home-out" ] ||
-    fault_fail "mid-promotion collision altered existing home-out"
+[ "$(cat "$mid_home/.local/bin/eden-home")" = "keep-existing-eden-home" ] ||
+    fault_fail "mid-promotion collision altered existing eden-home"
 printf '[fault-injection] PASS 3: installer destination collision rolls back cleanly\n'
 
 # 4. Corrupted state fails closed on hook/status/uninstall

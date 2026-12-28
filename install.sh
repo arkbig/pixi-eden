@@ -126,7 +126,7 @@ mkdir -p -- "$PIXI_EDEN_TEMP_ROOT" "$command_bin"
 downloads=()
 staged=()
 destinations=()
-for binary in pixi-eden home-out; do
+for binary in pixi-eden eden-home; do
     artifact="${binary}-${target}"
     downloaded=$(install_download "$artifact")
     checksum=$(install_download "${artifact}.sha256")
@@ -145,5 +145,5 @@ for index in "${!staged[@]}"; do
 done
 
 INSTALL_COMPLETE=1
-printf 'Installed pixi-eden and home-out %s into %s\n' \
+printf 'Installed pixi-eden and eden-home %s into %s\n' \
     "$PIXI_EDEN_VERSION" "$command_bin"

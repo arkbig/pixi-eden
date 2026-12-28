@@ -54,24 +54,24 @@ pub fn init(account_home: &Path, xdg_data_home: &Path, local_home: &Path) -> App
     ensure_owned_directory(xdg_data_home).map_err(AppError::from)?;
     let xdg_data_home = validate_canonical_path(xdg_data_home).map_err(AppError::from)?;
     let management_root =
-        ensure_owned_directory(&xdg_data_home.join("home-out")).map_err(AppError::from)?;
+        ensure_owned_directory(&xdg_data_home.join("eden-home")).map_err(AppError::from)?;
     let source = management_root.join("source");
 
-    let state_root = ensure_owned_directory(&local_home.join(".local/state/home-out"))
+    let state_root = ensure_owned_directory(&local_home.join(".local/state/eden-home"))
         .map_err(AppError::from)?;
     let cache =
-        ensure_owned_directory(&local_home.join(".cache/home-out")).map_err(AppError::from)?;
+        ensure_owned_directory(&local_home.join(".cache/eden-home")).map_err(AppError::from)?;
     let persistent_state = state_root.join("chezmoi-state.json");
     let state_file = state_root.join("init.json");
     let lock_path = state_root.join(".init.lock");
-    let lock = match ShortLock::acquire(&lock_path, LockKind::State, "home-out") {
+    let lock = match ShortLock::acquire(&lock_path, LockKind::State, "eden-home") {
         Ok(lock) => lock,
         Err(eden_core::lock::LockError::Unavailable {
             status: eden_core::lock::LockStatus::Stale,
             ..
         }) => {
             eden_core::lock::recover_stale_lock(&lock_path).map_err(AppError::from)?;
-            ShortLock::acquire(&lock_path, LockKind::State, "home-out").map_err(AppError::from)?
+            ShortLock::acquire(&lock_path, LockKind::State, "eden-home").map_err(AppError::from)?
         }
         Err(error) => return Err(AppError::from(error)),
     };
@@ -94,7 +94,7 @@ pub fn init(account_home: &Path, xdg_data_home: &Path, local_home: &Path) -> App
             validate_owned_directory(&state.source).map_err(AppError::from)?;
             remove_source_marker_if_valid(&management_root, &state.source)?;
             return Ok(format!(
-                "home-out is already initialized for {}",
+                "eden-home is already initialized for {}",
                 local_home.display()
             ));
         }
@@ -132,19 +132,19 @@ pub fn init(account_home: &Path, xdg_data_home: &Path, local_home: &Path) -> App
         let serialized = serde_json::to_vec_pretty(&state).map_err(|error| {
             AppError::new(
                 ErrorKind::System,
-                format!("could not encode home-out state: {error}"),
+                format!("could not encode eden-home state: {error}"),
             )
         })?;
         atomic_write(AtomicWrite::new(&state_file, &serialized, 0o600)).map_err(AppError::from)?;
         remove_source_marker_if_valid(&management_root, &state.source)?;
         if source_existed {
             Ok(format!(
-                "home-out initialized using the existing source at {}",
+                "eden-home initialized using the existing source at {}",
                 state.source.display()
             ))
         } else {
             Ok(format!(
-                "home-out initialized for {} ({} files seeded)",
+                "eden-home initialized for {} ({} files seeded)",
                 local_home.display(),
                 state.seeded_files.len()
             ))
@@ -155,7 +155,7 @@ pub fn init(account_home: &Path, xdg_data_home: &Path, local_home: &Path) -> App
         (Err(original), Ok(())) => Err(original),
         (Ok(_), Err(release)) => Err(AppError::new(
             ErrorKind::System,
-            format!("home-out init completed but lock release failed: {release}"),
+            format!("eden-home init completed but lock release failed: {release}"),
         )),
         (Err(original), Err(release)) => Err(AppError::new(
             original.kind(),
@@ -198,7 +198,7 @@ pub fn apply_from_environment(
             return Err(error);
         }
     };
-    let state_file = local_home.join(".local/state/home-out/init.json");
+    let state_file = local_home.join(".local/state/eden-home/init.json");
     let state = match load_state(&state_file) {
         Ok(state) => state,
         Err(error) => {
@@ -232,12 +232,12 @@ fn apply_with_chezmoi(
         record_apply_result(result_file, "safety-failure", error.exit_code())?;
         return Err(error);
     }
-    let state_file = local_home.join(".local/state/home-out/init.json");
+    let state_file = local_home.join(".local/state/eden-home/init.json");
     let lock_path = state_file
         .parent()
         .expect("state file path has a parent")
         .join(".apply.lock");
-    let lock = match ShortLock::acquire(&lock_path, LockKind::Apply, "home-out") {
+    let lock = match ShortLock::acquire(&lock_path, LockKind::Apply, "eden-home") {
         Ok(lock) => lock,
         Err(eden_core::lock::LockError::Unavailable {
             status: eden_core::lock::LockStatus::Stale,
@@ -249,7 +249,7 @@ fn apply_with_chezmoi(
                 record_apply_result(result_file, "safety-failure", error.exit_code())?;
                 return Err(error);
             }
-            match ShortLock::acquire(&lock_path, LockKind::Apply, "home-out")
+            match ShortLock::acquire(&lock_path, LockKind::Apply, "eden-home")
                 .map_err(AppError::from)
             {
                 Ok(lock) => lock,
@@ -270,9 +270,9 @@ fn apply_with_chezmoi(
         (Ok(()), Ok(())) => {
             record_apply_result(result_file, "applied", 0)?;
             Ok(if dry_run {
-                "home-out apply dry-run completed".to_owned()
+                "eden-home apply dry-run completed".to_owned()
             } else {
-                "home-out apply completed".to_owned()
+                "eden-home apply completed".to_owned()
             })
         }
         (Err((kind, original)), Ok(())) => {
@@ -286,7 +286,7 @@ fn apply_with_chezmoi(
         (Ok(()), Err(release)) => {
             let error = AppError::new(
                 ErrorKind::System,
-                format!("home-out apply completed but apply lock release failed: {release}"),
+                format!("eden-home apply completed but apply lock release failed: {release}"),
             );
             record_apply_result(result_file, "safety-failure", error.exit_code())?;
             Err(error)
@@ -336,7 +336,7 @@ pub fn status_from_environment(local_home_override: Option<&Path>) -> AppResult<
         Some(path) => path.to_path_buf(),
         None => environment_path("HOME", None)?,
     };
-    let state_file = local_home.join(".local/state/home-out/init.json");
+    let state_file = local_home.join(".local/state/eden-home/init.json");
     if !state_file.exists() {
         return Ok(format!(
             "state: uninitialized\nlocal home: {}\ninit state: missing ({})",
@@ -351,7 +351,7 @@ pub fn status_from_environment(local_home_override: Option<&Path>) -> AppResult<
 
 fn status_for_state(state: &InitState, local_home: &Path, chezmoi: &Chezmoi) -> AppResult<String> {
     validate_apply_state(state, local_home)?;
-    let state_file = local_home.join(".local/state/home-out/init.json");
+    let state_file = local_home.join(".local/state/eden-home/init.json");
     let inspection = match chezmoi.inspect(state) {
         Ok(inspection) => inspection,
         Err(error) => {
@@ -554,14 +554,14 @@ fn load_state(path: &Path) -> AppResult<InitState> {
     let state: InitState = serde_json::from_slice(&serialized).map_err(|error| {
         AppError::new(
             ErrorKind::User,
-            format!("invalid home-out state {}: {error}", path.display()),
+            format!("invalid eden-home state {}: {error}", path.display()),
         )
     })?;
     if state.state_version != INIT_STATE_VERSION {
         return Err(AppError::new(
             ErrorKind::User,
             format!(
-                "unsupported home-out state version: {}",
+                "unsupported eden-home state version: {}",
                 state.state_version
             ),
         ));
@@ -637,7 +637,7 @@ fn create_missing_local_home_after_confirmation(
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> AppResult {
-    writeln!(output, "[home-out] local home does not exist.").map_err(|error| {
+    writeln!(output, "[eden-home] local home does not exist.").map_err(|error| {
         AppError::new(
             ErrorKind::System,
             format!("could not write confirmation prompt: {error}"),
@@ -729,7 +729,7 @@ mod tests {
         }
 
         init(&account_home, &xdg_data_home, &local_home).unwrap();
-        let state_file = local_home.join(".local/state/home-out/init.json");
+        let state_file = local_home.join(".local/state/eden-home/init.json");
         let state = load_state(&state_file).unwrap();
         assert_eq!(state.seeded_files.len(), SHELL_FILES.len());
         assert_eq!(
@@ -744,7 +744,7 @@ mod tests {
     fn existing_source_is_preserved() {
         let context = TestContext::new();
         let (account_home, xdg_data_home, local_home) = paths(&context);
-        let source = ensure_owned_directory(&xdg_data_home.join("home-out/source")).unwrap();
+        let source = ensure_owned_directory(&xdg_data_home.join("eden-home/source")).unwrap();
         let marker = source.join("custom");
         std::fs::write(&marker, b"keep").unwrap();
 
@@ -762,9 +762,9 @@ mod tests {
         std::os::unix::fs::symlink(target, account_home.join(".bashrc")).unwrap();
 
         assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
-        assert!(!xdg_data_home.join("home-out/source/dot_bashrc").exists());
-        assert!(xdg_data_home.join("home-out/source").exists());
-        assert!(xdg_data_home.join("home-out/.source-init-v1").exists());
+        assert!(!xdg_data_home.join("eden-home/source/dot_bashrc").exists());
+        assert!(xdg_data_home.join("eden-home/source").exists());
+        assert!(xdg_data_home.join("eden-home/.source-init-v1").exists());
 
         std::fs::remove_file(account_home.join(".bashrc")).unwrap();
         std::fs::write(account_home.join(".bashrc"), b"unreadable").unwrap();
@@ -774,7 +774,7 @@ mod tests {
         )
         .unwrap();
         assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
-        assert!(xdg_data_home.join("home-out/source").exists());
+        assert!(xdg_data_home.join("eden-home/source").exists());
 
         std::fs::remove_file(account_home.join(".bashrc")).unwrap();
         rustix::fs::mkfifoat(
@@ -784,7 +784,7 @@ mod tests {
         )
         .unwrap();
         assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
-        assert!(xdg_data_home.join("home-out/source").exists());
+        assert!(xdg_data_home.join("eden-home/source").exists());
     }
 
     #[test]
@@ -813,11 +813,11 @@ mod tests {
         let context = TestContext::new();
         let (account_home, xdg_data_home, local_home) = paths(&context);
         init(&account_home, &xdg_data_home, &local_home).unwrap();
-        let state = load_state(&local_home.join(".local/state/home-out/init.json")).unwrap();
+        let state = load_state(&local_home.join(".local/state/eden-home/init.json")).unwrap();
         let lock = ShortLock::acquire(
-            &local_home.join(".local/state/home-out/.apply.lock"),
+            &local_home.join(".local/state/eden-home/.apply.lock"),
             LockKind::Apply,
-            "home-out",
+            "eden-home",
         )
         .unwrap();
         let fake = context.fake_command("chezmoi", "printf 'should not run' >&2; exit 99");
@@ -836,7 +836,7 @@ mod tests {
         let (account_home, xdg_data_home, local_home) = paths(&context);
         std::fs::write(account_home.join(".bashrc"), b"first").unwrap();
         init(&account_home, &xdg_data_home, &local_home).unwrap();
-        let state = load_state(&local_home.join(".local/state/home-out/init.json")).unwrap();
+        let state = load_state(&local_home.join(".local/state/eden-home/init.json")).unwrap();
         let log = context.root().join("chezmoi-args");
         let script = format!(
             r#"
@@ -893,7 +893,7 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
         let context = TestContext::new();
         let (account_home, xdg_data_home, local_home) = paths(&context);
         std::fs::write(account_home.join(".bashrc"), b"seeded").unwrap();
-        let management_root = ensure_owned_directory(&xdg_data_home.join("home-out")).unwrap();
+        let management_root = ensure_owned_directory(&xdg_data_home.join("eden-home")).unwrap();
         let source = ensure_owned_directory(&management_root.join("source")).unwrap();
         std::fs::write(source.join("dot_bashrc"), b"partial").unwrap();
         std::fs::write(source.join("dot_bashrc.bak"), b"older").unwrap();
@@ -916,12 +916,13 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
         let context = TestContext::new();
         let (account_home, xdg_data_home, local_home) = paths(&context);
         std::fs::write(account_home.join(".bashrc"), b"seeded").unwrap();
-        let state_root = ensure_owned_directory(&local_home.join(".local/state/home-out")).unwrap();
-        let lock = ShortLock::acquire(&state_root.join(".init.lock"), LockKind::State, "home-out")
+        let state_root =
+            ensure_owned_directory(&local_home.join(".local/state/eden-home")).unwrap();
+        let lock = ShortLock::acquire(&state_root.join(".init.lock"), LockKind::State, "eden-home")
             .unwrap();
 
         assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
-        assert!(!xdg_data_home.join("home-out/source/dot_bashrc").exists());
+        assert!(!xdg_data_home.join("eden-home/source/dot_bashrc").exists());
         lock.release().unwrap();
     }
 
@@ -932,7 +933,7 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
         init(&account_home, &xdg_data_home, &local_home).unwrap();
 
         let missing = Chezmoi::new(context.root().join("missing-chezmoi"));
-        let state = load_state(&local_home.join(".local/state/home-out/init.json")).unwrap();
+        let state = load_state(&local_home.join(".local/state/eden-home/init.json")).unwrap();
         let status = status_for_state(&state, &local_home, &missing).unwrap();
 
         assert!(status.contains("state: initialized"));
@@ -946,8 +947,8 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
         let context = TestContext::new();
         let (account_home, xdg_data_home, local_home) = paths(&context);
         init(&account_home, &xdg_data_home, &local_home).unwrap();
-        let state = load_state(&local_home.join(".local/state/home-out/init.json")).unwrap();
-        let lock_path = local_home.join(".local/state/home-out/.apply.lock");
+        let state = load_state(&local_home.join(".local/state/eden-home/init.json")).unwrap();
+        let lock_path = local_home.join(".local/state/eden-home/.apply.lock");
         std::fs::create_dir(&lock_path).unwrap();
         let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .unwrap()
@@ -956,7 +957,7 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
         let record = serde_json::json!({
             "token": "stale-apply",
             "kind": "apply",
-            "machine_id": "home-out",
+            "machine_id": "eden-home",
             "pid": 999_999_999,
             "boot_id": boot_id,
             "process_start_ticks": 1,
@@ -983,7 +984,7 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
         let context = TestContext::new();
         let (account_home, xdg_data_home, local_home) = paths(&context);
         init(&account_home, &xdg_data_home, &local_home).unwrap();
-        let state = load_state(&local_home.join(".local/state/home-out/init.json")).unwrap();
+        let state = load_state(&local_home.join(".local/state/eden-home/init.json")).unwrap();
         let conflict_chezmoi = context.fake_command(
             "chezmoi-conflict",
             r#"

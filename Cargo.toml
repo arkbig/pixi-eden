@@ -1,8 +1,8 @@
 [workspace]
 members = [
     "crates/eden-core",
+    "crates/eden-home",
     "crates/eden-test-support",
-    "crates/home-out",
     "crates/pixi-eden",
 ]
 resolver = "2"

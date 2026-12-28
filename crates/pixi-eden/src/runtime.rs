@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HomeOutApplyResult {
+struct EdenHomeApplyResult {
     result_version: u32,
     outcome: String,
     exit_code: i32,
@@ -94,7 +94,7 @@ fn prepare_nfs_home(state: &State) -> AppResult {
         return Ok(());
     }
     warn_nfs_drift(state);
-    let home_out = validate_nfs_home_out(state)?;
+    let eden_home = validate_nfs_eden_home(state)?;
 
     fn warn_nfs_drift(state: &State) {
         let shared_root = state.account_home.join(".local/state/pixi-eden-nfs");
@@ -119,10 +119,10 @@ fn prepare_nfs_home(state: &State) -> AppResult {
         .unwrap_or_default()
         .as_nanos();
     let result_file = result_dir.join(format!(
-        "home-out-apply-{}-{stamp}.json",
+        "eden-home-apply-{}-{stamp}.json",
         std::process::id()
     ));
-    let output = Command::new(&home_out)
+    let output = Command::new(&eden_home)
         .arg("apply")
         .arg("--local-home")
         .arg(&state.local_home)
@@ -133,7 +133,7 @@ fn prepare_nfs_home(state: &State) -> AppResult {
         .map_err(|error| {
             AppError::new(
                 ErrorKind::External,
-                format!("could not execute home-out apply: {error}"),
+                format!("could not execute eden-home apply: {error}"),
             )
         })?;
     if !output.stdout.is_empty() {
@@ -142,60 +142,60 @@ fn prepare_nfs_home(state: &State) -> AppResult {
     if !output.stderr.is_empty() {
         eprint!("{}", String::from_utf8_lossy(&output.stderr));
     }
-    let recorded = read_and_cleanup_home_out_result(&result_file)?;
+    let recorded = read_and_cleanup_eden_home_result(&result_file)?;
     match recorded.as_ref().map(|record| record.outcome.as_str()) {
         Some("applied") if output.status.success() => Ok(()),
         Some("conflict") => {
             eprintln!(
-                "[pixi-eden] WARN home-out apply conflict; continuing with last successfully applied dotfiles"
+                "[pixi-eden] WARN eden-home apply conflict; continuing with last successfully applied dotfiles"
             );
             Ok(())
         }
         Some("safety-failure") => Err(AppError::new(
             ErrorKind::User,
             format!(
-                "home-out apply failed local home safety check (exit {})",
+                "eden-home apply failed local home safety check (exit {})",
                 recorded.map_or(child_exit_code(output.status), |record| record.exit_code)
             ),
         )),
-        Some("external-failure") => Err(AppError::external("home-out apply", output.status)),
+        Some("external-failure") => Err(AppError::external("eden-home apply", output.status)),
         Some(other) => Err(AppError::new(
             ErrorKind::External,
-            format!("home-out apply reported an unknown outcome: {other}"),
+            format!("eden-home apply reported an unknown outcome: {other}"),
         )),
         None => {
             if output.status.success() {
                 Err(AppError::new(
                     ErrorKind::External,
-                    "home-out apply did not write its structured result file",
+                    "eden-home apply did not write its structured result file",
                 ))
             } else {
-                Err(AppError::external("home-out apply", output.status))
+                Err(AppError::external("eden-home apply", output.status))
             }
         }
     }
 }
 
-fn validate_nfs_home_out(state: &State) -> AppResult<PathBuf> {
-    let home_out = state
+fn validate_nfs_eden_home(state: &State) -> AppResult<PathBuf> {
+    let eden_home = state
         .launcher
         .path
         .parent()
         .ok_or_else(|| AppError::new(ErrorKind::System, "NFS launcher has no parent directory"))?
-        .join("home-out");
-    if !home_out.is_file() {
+        .join("eden-home");
+    if !eden_home.is_file() {
         return Err(AppError::new(
             ErrorKind::User,
             format!(
-                "home-out is required in NFS mode but was not found at {}",
-                home_out.display()
+                "eden-home is required in NFS mode but was not found at {}",
+                eden_home.display()
             ),
         ));
     }
-    Ok(home_out)
+    Ok(eden_home)
 }
 
-fn read_and_cleanup_home_out_result(path: &Path) -> AppResult<Option<HomeOutApplyResult>> {
+fn read_and_cleanup_eden_home_result(path: &Path) -> AppResult<Option<EdenHomeApplyResult>> {
     if !path.exists() && std::fs::symlink_metadata(path).is_err() {
         return Ok(None);
     }
@@ -204,21 +204,24 @@ fn read_and_cleanup_home_out_result(path: &Path) -> AppResult<Option<HomeOutAppl
     let serialized = std::fs::read(path).map_err(|error| {
         AppError::new(
             ErrorKind::System,
-            format!("could not read home-out result {}: {error}", path.display()),
+            format!(
+                "could not read eden-home result {}: {error}",
+                path.display()
+            ),
         )
     })?;
     remove_verified_regular(path, &hash).map_err(AppError::from)?;
-    let parsed: HomeOutApplyResult = serde_json::from_slice(&serialized).map_err(|error| {
+    let parsed: EdenHomeApplyResult = serde_json::from_slice(&serialized).map_err(|error| {
         AppError::new(
             ErrorKind::External,
-            format!("invalid home-out apply result: {error}"),
+            format!("invalid eden-home apply result: {error}"),
         )
     })?;
     if parsed.result_version != 1 {
         return Err(AppError::new(
             ErrorKind::External,
             format!(
-                "unsupported home-out apply result version: {}",
+                "unsupported eden-home apply result version: {}",
                 parsed.result_version
             ),
         ));
@@ -274,7 +277,7 @@ fn run_with_environment(command: &[OsString], runtime: &RuntimeEnvironment) -> A
 pub fn hook(shell: Shell) -> AppResult<String> {
     let state = state_from_environment()?;
     if state.home_mode == eden_core::state::HomeMode::Nfs {
-        validate_nfs_home_out(&state)?;
+        validate_nfs_eden_home(&state)?;
     }
     let runtime = environment_from_state(&state);
     activation_from_environment(&runtime, shell)
@@ -791,17 +794,17 @@ mod tests {
     }
 
     #[test]
-    fn nfs_hook_preflight_requires_home_out_without_applying_it() {
+    fn nfs_hook_preflight_requires_eden_home_without_applying_it() {
         let context = TestContext::new();
         let mut state = state(&context);
         state.home_mode = eden_core::state::HomeMode::Nfs;
-        let home_out = state.launcher.path.parent().unwrap().join("home-out");
-        std::fs::write(&home_out, b"not executed").unwrap();
+        let eden_home = state.launcher.path.parent().unwrap().join("eden-home");
+        std::fs::write(&eden_home, b"not executed").unwrap();
 
-        assert_eq!(validate_nfs_home_out(&state).unwrap(), home_out);
+        assert_eq!(validate_nfs_eden_home(&state).unwrap(), eden_home);
 
-        std::fs::remove_file(home_out).unwrap();
-        assert!(validate_nfs_home_out(&state).is_err());
+        std::fs::remove_file(eden_home).unwrap();
+        assert!(validate_nfs_eden_home(&state).is_err());
     }
 
     #[test]
@@ -918,7 +921,7 @@ find "$(dirname "$PIXI_EDEN_STATE_FILE")/leases" \
     }
 
     #[test]
-    fn nfs_runtime_requires_home_out_and_degrades_only_conflicts() {
+    fn nfs_runtime_requires_eden_home_and_degrades_only_conflicts() {
         let context = TestContext::new();
         let mut state = state(&context);
         state.home_mode = eden_core::state::HomeMode::Nfs;
@@ -927,7 +930,7 @@ find "$(dirname "$PIXI_EDEN_STATE_FILE")/leases" \
         state.local_home = local_home.clone();
         let launcher_dir = state.launcher.path.parent().unwrap().to_path_buf();
         let missing = prepare_nfs_home(&state).unwrap_err();
-        assert!(missing.to_string().contains("home-out is required"));
+        assert!(missing.to_string().contains("eden-home is required"));
 
         let script = r#"
 result_file=
@@ -941,17 +944,17 @@ printf '{"result_version":1,"outcome":"conflict","exit_code":1}\n' > "$result_fi
 exit 1
 "#;
         std::fs::write(
-            launcher_dir.join("home-out"),
+            launcher_dir.join("eden-home"),
             format!("#!/usr/bin/env bash\nset -eu\n{script}\n"),
         )
         .unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
-            let mut permissions = std::fs::metadata(launcher_dir.join("home-out"))
+            let mut permissions = std::fs::metadata(launcher_dir.join("eden-home"))
                 .unwrap()
                 .permissions();
             permissions.set_mode(0o755);
-            std::fs::set_permissions(launcher_dir.join("home-out"), permissions).unwrap();
+            std::fs::set_permissions(launcher_dir.join("eden-home"), permissions).unwrap();
         }
         prepare_nfs_home(&state).unwrap();
 
@@ -967,14 +970,14 @@ printf '{"result_version":1,"outcome":"applied","exit_code":0}\n' > "$result_fil
 exit 0
 "#;
         std::fs::write(
-            launcher_dir.join("home-out"),
+            launcher_dir.join("eden-home"),
             format!("#!/usr/bin/env bash\nset -eu\n{applied_script}\n"),
         )
         .unwrap();
         prepare_nfs_home(&state).unwrap();
 
         std::fs::write(
-            launcher_dir.join("home-out"),
+            launcher_dir.join("eden-home"),
             "#!/usr/bin/env bash\nexit 17\n",
         )
         .unwrap();

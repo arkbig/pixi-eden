@@ -1,6 +1,6 @@
 # Migration and Recovery
 
-PixiEden is implemented in Rust as two separate executables: `pixi-eden` and `home-out`.
+PixiEden is implemented in Rust as two separate executables: `pixi-eden` and `eden-home`.
 Legacy Bash prototype installations used the `pixied` namespace and are never read,
 migrated automatically, modified, or removed by `pixi-eden`.
 
@@ -19,7 +19,7 @@ bash scripts/package-release.sh
 HOME="$isolated_home" PIXI_EDEN_RELEASE_BASE="file://$PWD/dist" bash ./install.sh
 ```
 
-`install.sh` downloads `pixi-eden` and `home-out`, verifies each SHA-256 checksum,
+`install.sh` downloads `pixi-eden` and `eden-home`, verifies each SHA-256 checksum,
 stages both binaries in the target directory, and promotes them via hard links with
 inode-tracked rollback on failure. A checksum detects corruption and is not a signature.
 
@@ -33,7 +33,7 @@ pixi-eden hook bash
 
 ## Cutover from the Legacy Bash Prototype (`pixied`)
 
-`install.sh` places `pixi-eden` and `home-out`; it does not overwrite an existing
+`install.sh` places `pixi-eden` and `eden-home`; it does not overwrite an existing
 `pixied` launcher or touch `~/.local/{share,config,state}/pixied`. Both installations
 can coexist safely during cutover.
 
@@ -59,14 +59,14 @@ mkdir -p "/scratch/$USER"
 pixi-eden install --home-mode nfs --local-home "/scratch/$USER"
 ```
 
-Initialize `home-out` separately (requires `chezmoi` v2.75.0 in `PATH`):
+Initialize `eden-home` separately (requires `chezmoi` v2.75.0 in `PATH`):
 
 ```bash
-home-out init --local-home "/scratch/$USER"
+eden-home init --local-home "/scratch/$USER"
 ```
 
-`pixi-eden shell` and `pixi-eden run` fail in NFS mode until `home-out` is installed
-and initialized. `pixi-eden hook` and `pixi-eden install` never run `home-out apply`.
+`pixi-eden shell` and `pixi-eden run` fail in NFS mode until `eden-home` is installed
+and initialized. `pixi-eden hook` and `pixi-eden install` never run `eden-home apply`.
 
 ## Recovery
 

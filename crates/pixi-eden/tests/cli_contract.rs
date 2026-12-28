@@ -31,17 +31,21 @@ fn reports_invalid_options_with_usage_status() {
 }
 
 #[test]
-fn reports_non_nfs_prune_as_usage_failure() {
+fn commands_that_need_an_installation_say_that_it_is_missing() {
     let context = TestContext::new();
-    let output = run(&context, &["prune"], None);
+    for arguments in [
+        &["prune", "--yes"][..],
+        &["run", "true"],
+        &["hook", "bash"],
+        &["uninstall", "--yes"],
+        &["unexpose", "/tmp/tool"],
+    ] {
+        let output = run(&context, arguments, None);
 
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("available only in NFS mode")
-            || String::from_utf8_lossy(&output.stderr).contains("pixi-eden-nfs")
-            || String::from_utf8_lossy(&output.stderr).contains("state file is unavailable")
-    );
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("PixiEden is not installed"));
+    }
 }
 
 #[test]
@@ -77,16 +81,6 @@ fn rejects_direnv_force_without_creating_project_files() {
     assert!(output.stdout.is_empty());
     assert!(!context.root().join(".envrc").exists());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--force"));
-}
-
-#[test]
-fn invalid_state_is_reported_without_partial_hook_output() {
-    let context = TestContext::new();
-    let output = run(&context, &["hook", "bash"], None);
-
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(!output.stderr.is_empty());
 }
 
 #[test]

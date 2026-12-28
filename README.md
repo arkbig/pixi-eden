@@ -19,7 +19,7 @@ Initial supported platforms: x86_64 Ubuntu 24.04 LTS, WSL2 Ubuntu 24.04, and NFS
   + Bash and zsh activation hooks (`pixi-eden hook bash|zsh`)
   + Read-only diagnostics (`pixi-eden status`, `pixi-eden version`)
 - NFS-shared home support for unprivileged users
-  + Host-local payload, `PIXI_HOME`, and cache separated from the shared account registry; machine-scoped leases remain shared to protect peer operations
+  + Host-local payload, `PIXI_HOME`, and cache, with only releases, machine states, and leases in the shared account home
   + Immutable shared releases with atomic `current` selection and host-local drift detection
   + Dotfiles management delegated to `eden-home` and `chezmoi`
 - Project integration generators (templates embedded in the binary)
@@ -28,17 +28,17 @@ Initial supported platforms: x86_64 Ubuntu 24.04 LTS, WSL2 Ubuntu 24.04, and NFS
   + DevContainer (`compose.yaml`, `Dockerfile`, `devcontainer.json`, `postCreateCommand.sh`) (`pixi-eden generate devcontainer`)
 - Safe command exposure
   + Generic symlink exposure and Docker CLI plugin exposure (`pixi-eden expose` / `pixi-eden unexpose`)
-- Ownership-verified `uninstall` with quarantine, lease protection, and crash recovery
+- `uninstall` that removes only verified files, refuses while the runtime is in use, and resumes after an interruption
 
 ## Quick Start
 
 ### Install from a GitHub Release
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/arkbig/pixied/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/arkbig/pixi-eden/main/install.sh | bash
 ```
 
-`install.sh` downloads `pixi-eden` and `eden-home` for `x86_64-unknown-linux-gnu`, verifies their SHA-256 checksums, and atomically promotes them into `${XDG_BIN_HOME:-$HOME/.local/bin}`. A checksum detects transfer corruption and is not a cryptographic signature.
+`install.sh` downloads `pixi-eden` and `eden-home` for `x86_64-unknown-linux-gnu`, verifies their SHA-256 checksums, and places both in `${XDG_BIN_HOME:-$HOME/.local/bin}`, or changes nothing on failure. It installs the latest release unless `PIXI_EDEN_VERSION` is set, and running it again updates both programs. A checksum detects transfer corruption and is not a cryptographic signature.
 
 ### Build and Install from Source
 
@@ -62,8 +62,11 @@ pixi-eden run pixi --version
 PixiEden never edits your shell startup files automatically. Add the hook manually to `~/.bashrc` (or `~/.zshrc` with `hook zsh`):
 
 ```bash
-if [ -x "${XDG_BIN_HOME:-$HOME/.local/bin}/pixi-eden" ]; then
-    eval "$("${XDG_BIN_HOME:-$HOME/.local/bin}/pixi-eden" hook bash)"
+if ! command -v pixi-eden >/dev/null; then
+    PATH="${XDG_BIN_HOME:-$HOME/.local/bin}:$PATH"
+fi
+if command -v pixi-eden >/dev/null; then
+    eval "$(pixi-eden hook bash)"
 fi
 ```
 
@@ -92,15 +95,15 @@ eden-home status --local-home "/scratch/$USER"
 ```
 
 - `eden-home init` seeds only existing shell startup files (`.bashrc`, `.bash_profile`, `.profile`, `.bash_logout`, `.zshrc`, `.zprofile`, `.zlogin`, `.zlogout`) into `$XDG_DATA_HOME/eden-home/source` and stores `init.json`, `chezmoi` persistent state, and cache exclusively under the machine-local home.
-- `pixi-eden shell` and `pixi-eden run` run `eden-home apply` before starting the runtime. Dotfile conflicts degrade with a warning and keep the last applied state; safety failures or `chezmoi` crashes stop startup.
+- `pixi-eden shell` and `pixi-eden run` run `eden-home apply` before starting the runtime. Conflicting dotfiles, including files that `eden-home` does not manage yet, are kept with a warning; safety failures or `chezmoi` crashes stop startup.
 - `pixi-eden hook` and `pixi-eden install` never run `eden-home apply`.
 
 ### Multi-Host NFS Releases
 
-1. Install on host A: publishes an immutable verified release under `~/.local/state/pixi-eden-nfs`, updates `current.json`, installs the stable shared dispatcher at `~/.local/bin/pixi-eden`, and provisions host A's local payload.
+1. Install on host A: publishes an immutable verified release under `~/.local/state/pixi-eden-nfs`, updates `current.json`, installs the shared launcher at `~/.local/bin/pixi-eden`, and provisions host A's local payload.
 2. On host B: create host B's own local home and run `pixi-eden install --home-mode nfs --local-home /local-b/$USER`. Host B reuses the verified shared release without re-downloading PixiEden.
 3. When a newer shared release is published, `pixi-eden version` and `pixi-eden status` report drift. `pixi-eden shell` and `pixi-eden run` warn once on stderr and continue using the verified local payload without auto-updating.
-4. Run `pixi-eden install --home-mode nfs --local-home <path> --reinstall-mode initialize --confirm-initialize` on a host when you are ready to update its local payload.
+4. Run `pixi-eden install --home-mode nfs --local-home <path> --reinstall-mode merge` on a host when you are ready to update its local payload.
 5. Clean unused immutable releases with `pixi-eden prune --keep 1 --yes` (always protects `current`, retained count, and live peer leases).
 
 ## Commands
@@ -109,8 +112,8 @@ Run `pixi-eden help` or `pixi-eden <command> --help` (and `eden-home help`) for 
 
 | Command | Purpose |
 | --- | --- |
-| `pixi-eden install` | Install or reinstall the dedicated Pixi (`0.87.0`) and direnv (`2.38.2`) runtime |
-| `pixi-eden uninstall` | Quarantine and remove verified managed resources |
+| `pixi-eden install` | Install, update, or repair the dedicated Pixi (`0.87.0`) and direnv (`2.38.2`) runtime |
+| `pixi-eden uninstall` | Remove verified managed resources |
 | `pixi-eden shell` | Start an interactive Bash shell in the dedicated runtime (default when no subcommand is given) |
 | `pixi-eden run <cmd...>` | Run a command directly in the dedicated runtime without shell reinterpretation |
 | `pixi-eden hook bash\|zsh` | Print shell activation code after verifying state and artifacts |
@@ -120,9 +123,13 @@ Run `pixi-eden help` or `pixi-eden <command> --help` (and `eden-home help`) for 
 | `pixi-eden prune` | Remove unused shared NFS releases (NFS mode only) |
 | `eden-home init\|apply\|status\|version\|help` | Manage machine-local home dotfiles via `chezmoi` |
 
-## Migration and Recovery
+## Update, Repair, and Uninstall
 
-If you previously used the legacy Bash prototype (`pixied`), see [docs/rust-migration.md](docs/rust-migration.md) for non-destructive cutover, recovery, and rollback procedures.
+- Update: run `install.sh` again, then `pixi-eden install --reinstall-mode merge`.
+- Repair changed or missing files: `pixi-eden install --reinstall-mode initialize`.
+- Uninstall: `pixi-eden uninstall`.
+
+A shell that evaluated the hook uses the runtime until it exits. Remove the hook line and open a new shell before any of these. See [docs/operations.md](docs/operations.md) for details, recovery, and the removal of `eden-home`.
 
 ## Development
 

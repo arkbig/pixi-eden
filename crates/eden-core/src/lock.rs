@@ -1,30 +1,47 @@
-use crate::atomic::{AtomicWrite, atomic_write};
-use crate::safe_fs::{
-    DirectoryHandle, SafeFsError, current_uid, same_inode, validate_owned_directory,
-};
-use crate::state::machine_id_is_safe;
+use crate::atomic::create_temporary_file;
+use crate::process::{ProcessIdentity, ProcessStatus};
+use crate::safe_fs::{DirectoryHandle, SafeFsError, current_uid, same_inode};
 use crate::{AppError, ErrorKind};
-use rustix::fs::{AtFlags, Mode, Stat, fstat, fsync, mkdirat, statat, unlinkat};
-use rustix::process::geteuid;
+use rustix::fs::{AtFlags, FileType, Stat, fstat, linkat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::fs;
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const RECORD_FILE: &str = "record.json";
-static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
+const MIN_BACKOFF: Duration = Duration::from_millis(2);
+const MAX_BACKOFF: Duration = Duration::from_millis(100);
+const ABANDONED_CLAIM_MS: u128 = 60_000;
 
+/// What a lock protects, which determines how long it can legitimately be held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LockKind {
-    State,
+    /// Millisecond-scale lease registry updates.
+    Registry,
+    /// One dotfiles apply, including user scripts.
     Apply,
-    Publish,
+    /// One install, uninstall, or prune, including downloads.
     Operation,
-    Delete,
+}
+
+impl LockKind {
+    /// How long to wait for the current holder before giving up.
+    const fn wait(self) -> Duration {
+        match self {
+            Self::Registry | Self::Operation => Duration::from_secs(10),
+            Self::Apply => Duration::from_secs(60),
+        }
+    }
+
+    /// The age after which a holder that cannot be judged from this host is presumed dead.
+    const fn unverifiable_after_ms(self) -> u128 {
+        match self {
+            Self::Registry => 5 * 60 * 1000,
+            Self::Apply | Self::Operation => 60 * 60 * 1000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,33 +52,25 @@ pub enum LockStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LockRecord {
-    token: String,
     kind: LockKind,
-    machine_id: String,
-    pid: i32,
-    boot_id: String,
-    process_start_ticks: u64,
-    owner_uid: u32,
+    process: ProcessIdentity,
     acquired_unix_ms: u128,
 }
 
 #[derive(Debug)]
 pub enum LockError {
-    Invalid(&'static str),
     Unavailable {
         path: PathBuf,
         status: LockStatus,
+        holder: Option<ProcessIdentity>,
     },
     Lost {
         path: PathBuf,
     },
-    UnsafeRecord {
+    Unsafe {
         path: PathBuf,
-    },
-    CleanupFailed {
-        original: Box<LockError>,
-        cleanup: Box<LockError>,
     },
     Filesystem(SafeFsError),
     Io {
@@ -75,19 +84,29 @@ pub enum LockError {
 impl fmt::Display for LockError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(reason) => write!(formatter, "invalid lock request: {reason}"),
-            Self::Unavailable { path, status } => write!(
-                formatter,
-                "lock is {status:?} and unavailable: {}",
-                path.display()
-            ),
-            Self::Lost { path } => write!(formatter, "lock was lost: {}", path.display()),
-            Self::UnsafeRecord { path } => {
-                write!(formatter, "lock record is unsafe: {}", path.display())
+            Self::Unavailable {
+                path,
+                status,
+                holder,
+            } => {
+                write!(formatter, "timed out waiting for {}", path.display())?;
+                match (status, holder) {
+                    (LockStatus::Live, Some(holder)) => {
+                        write!(formatter, "; it is held by running process {}", holder.pid)
+                    }
+                    (_, Some(holder)) => write!(
+                        formatter,
+                        "; it is held by process {} on another host or container ({})",
+                        holder.pid, holder.host
+                    ),
+                    (_, None) => write!(formatter, "; its record is unreadable"),
+                }
             }
-            Self::CleanupFailed { original, cleanup } => write!(
+            Self::Lost { path } => write!(formatter, "lock was lost: {}", path.display()),
+            Self::Unsafe { path } => write!(
                 formatter,
-                "lock acquisition failed ({original}); cleanup also failed: {cleanup}"
+                "lock path is not an owned regular file: {}",
+                path.display()
             ),
             Self::Filesystem(error) => write!(formatter, "{error}"),
             Self::Io {
@@ -114,75 +133,77 @@ impl From<LockError> for AppError {
     }
 }
 
+/// An exclusive lock file that works across processes, hosts, and NFS.
+///
+/// The complete record is written to a temporary file and hard-linked into place, so a visible
+/// lock always names its holder. A lock whose holder provably exited is taken over.
 #[derive(Debug)]
 pub struct ShortLock {
     path: PathBuf,
-    parent_name: PathBuf,
+    name: PathBuf,
     parent: DirectoryHandle,
-    directory: DirectoryHandle,
-    record: LockRecord,
-    directory_stat: Stat,
+    /// Kept open so that the inode number cannot be reused while the lock is held.
+    _file: File,
+    stat: Stat,
+    released: bool,
+}
+
+struct ExistingLock {
+    stat: Stat,
+    status: LockStatus,
+    holder: Option<ProcessIdentity>,
 }
 
 impl ShortLock {
-    pub fn acquire(path: &Path, kind: LockKind, machine_id: &str) -> Result<Self, LockError> {
-        if !machine_id_is_safe(machine_id) {
-            return Err(LockError::Invalid("machine ID is unsafe"));
-        }
-        let (parent_path, name) = split_lock_path(path)?;
+    /// Acquire the lock, waiting a bounded time for the current holder.
+    pub fn acquire(path: &Path, kind: LockKind) -> Result<Self, LockError> {
+        Self::acquire_within(path, kind, kind.wait())
+    }
+
+    fn acquire_within(path: &Path, kind: LockKind, wait: Duration) -> Result<Self, LockError> {
+        let (parent_path, name) = crate::safe_fs::split_path(path)?;
         let parent = DirectoryHandle::open(parent_path)?;
-        match mkdirat(&parent.descriptor, name, Mode::from_raw_mode(0o700)) {
-            Ok(()) => {}
-            Err(error) if error == rustix::io::Errno::EXIST => {
+        let deadline = Instant::now() + wait;
+        let mut backoff = MIN_BACKOFF;
+        loop {
+            let existing = inspect(&parent, name, path, kind)?;
+            let Some(existing) = existing else {
+                if let Some(lock) = try_create(&parent, name, path, kind)? {
+                    return Ok(lock);
+                }
+                continue;
+            };
+            if existing.status == LockStatus::Stale
+                && take_over(&parent, name, path, kind, &existing.stat)?
+            {
+                continue;
+            }
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(LockError::Unavailable {
                     path: path.to_path_buf(),
-                    status: lock_status(path)?,
+                    status: existing.status,
+                    holder: existing.holder,
                 });
             }
-            Err(error) => {
-                return Err(io_error("create lock directory", path, error));
-            }
-        }
-
-        let directory_result = (|| {
-            let directory = DirectoryHandle::open(path)?;
-            let directory_stat = statat(&parent.descriptor, name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|error| io_error("inspect lock directory", path, error))?;
-            let record = LockRecord::for_current(kind, machine_id)?;
-            let serialized = serde_json::to_vec(&record).map_err(LockError::Encode)?;
-            atomic_write(AtomicWrite::new(
-                &path.join(RECORD_FILE),
-                &serialized,
-                0o600,
-            ))?;
-            fsync(&directory.descriptor)
-                .map_err(|error| io_error("sync lock record", path, error))?;
-            fsync(&parent.descriptor)
-                .map_err(|error| io_error("sync lock parent", parent_path, error))?;
-            Ok(Self {
-                path: path.to_path_buf(),
-                parent_name: name.to_path_buf(),
-                parent,
-                directory,
-                record,
-                directory_stat,
-            })
-        })();
-
-        match directory_result {
-            Ok(lock) => Ok(lock),
-            Err(original) => match remove_empty_lock_directory(path) {
-                Ok(()) => Err(original),
-                Err(cleanup) => Err(LockError::CleanupFailed {
-                    original: Box::new(original),
-                    cleanup: Box::new(cleanup),
-                }),
-            },
+            std::thread::sleep(jittered(backoff).min(deadline - now));
+            backoff = (backoff * 2).min(MAX_BACKOFF);
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Require that the lock is still held.
+    ///
+    /// Another host may presume the holder dead, for example after this one was suspended, so
+    /// a long operation checks this right before it changes what the lock protects.
+    pub fn verify(&self) -> Result<(), LockError> {
+        let current = stat_optional(&self.parent, &self.name, &self.path)?;
+        if current.is_some_and(|current| same_inode(&current, &self.stat)) {
+            Ok(())
+        } else {
+            Err(LockError::Lost {
+                path: self.path.clone(),
+            })
+        }
     }
 
     pub fn release(mut self) -> Result<(), LockError> {
@@ -190,242 +211,212 @@ impl ShortLock {
     }
 
     fn release_inner(&mut self) -> Result<(), LockError> {
-        let current = statat(
-            &self.parent.descriptor,
-            &self.parent_name,
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .map_err(|_| LockError::Lost {
-            path: self.path.clone(),
-        })?;
-        if !same_inode(&current, &self.directory_stat) {
-            return Err(LockError::Lost {
-                path: self.path.clone(),
-            });
+        self.released = true;
+        self.verify()?;
+        unlink(&self.parent, &self.name, &self.path)
+    }
+}
+
+impl Drop for ShortLock {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = self.release_inner();
         }
-        let record = read_record(&self.path, &self.directory)?;
-        if record != self.record {
-            return Err(LockError::UnsafeRecord {
-                path: self.path.clone(),
-            });
-        }
-        unlinkat(&self.directory.descriptor, RECORD_FILE, AtFlags::empty())
-            .map_err(|error| io_error("remove lock record", &self.path, error))?;
-        if let Err(error) = unlinkat(
-            &self.parent.descriptor,
-            &self.parent_name,
-            AtFlags::REMOVEDIR,
+    }
+}
+
+fn try_create(
+    parent: &DirectoryHandle,
+    name: &Path,
+    path: &Path,
+    kind: LockKind,
+) -> Result<Option<ShortLock>, LockError> {
+    let record = LockRecord {
+        kind,
+        process: ProcessIdentity::current().map_err(|source| LockError::Io {
+            action: "identify the current process for",
+            path: path.to_path_buf(),
+            source,
+        })?,
+        acquired_unix_ms: now_ms(),
+    };
+    let contents = serde_json::to_vec(&record).map_err(LockError::Encode)?;
+    let (temporary, _) = create_temporary_file(parent, parent.canonical_path(), &contents, 0o600)?;
+    let linked = (|| {
+        let file = parent.open_regular_file(&temporary)?;
+        let stat = fstat(&file).map_err(|error| io_error("inspect", path, error))?;
+        match linkat(
+            &parent.descriptor,
+            &temporary,
+            &parent.descriptor,
+            name,
+            AtFlags::empty(),
         ) {
-            atomic_write(AtomicWrite::new(
-                &self.path.join(RECORD_FILE),
-                &serde_json::to_vec(&self.record).map_err(LockError::Encode)?,
-                0o600,
-            ))?;
-            return Err(io_error("remove lock directory", &self.path, error));
+            Ok(()) => Ok(Some((file, stat))),
+            // An NFS client may retry a link that already succeeded and report EEXIST.
+            Err(rustix::io::Errno::EXIST) => Ok(stat_optional(parent, name, path)?
+                .is_some_and(|current| same_inode(&current, &stat))
+                .then_some((file, stat))),
+            Err(error) => Err(io_error("create lock", path, error)),
         }
-        fsync(&self.parent.descriptor).map_err(|error| {
-            io_error(
-                "sync lock parent after release",
-                self.parent.canonical_path(),
-                error,
-            )
-        })?;
-        Ok(())
-    }
-}
-
-impl LockRecord {
-    fn for_current(kind: LockKind, machine_id: &str) -> Result<Self, LockError> {
-        let pid = std::process::id();
-        let process_start_ticks = process_start_ticks(pid).map_err(|error| LockError::Io {
-            action: "read process start time",
-            path: PathBuf::from(format!("/proc/{pid}/stat")),
-            source: error,
-        })?;
-        let acquired_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| LockError::Io {
-                action: "read clock",
-                path: PathBuf::from("/"),
-                source: std::io::Error::other(error),
-            })?
-            .as_millis();
-        let sequence = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-        Ok(Self {
-            token: format!("{pid}-{process_start_ticks}-{acquired_unix_ms}-{sequence}"),
-            kind,
-            machine_id: machine_id.to_owned(),
-            pid: pid as i32,
-            boot_id: read_boot_id()?,
-            process_start_ticks,
-            owner_uid: geteuid().as_raw(),
-            acquired_unix_ms,
-        })
-    }
-}
-
-pub fn lock_status(path: &Path) -> Result<LockStatus, LockError> {
-    let record = match read_existing_record(path) {
-        Ok(record) => record,
-        Err(_) => return Ok(LockStatus::Unknown),
+    })();
+    let unlinked = unlink(parent, &temporary, path);
+    let Some((file, stat)) = linked? else {
+        unlinked?;
+        return Ok(None);
     };
-    if record.owner_uid != current_uid() {
-        return Ok(LockStatus::Unknown);
-    }
-    let current_boot = match read_boot_id() {
-        Ok(boot_id) => boot_id,
-        Err(_) => return Ok(LockStatus::Unknown),
-    };
-    if record.boot_id != current_boot {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let stale_after_ms = match record.kind {
-            LockKind::Publish => Some(300_000),
-            LockKind::Operation => Some(3_600_000),
-            _ => None,
-        };
-        if stale_after_ms
-            .is_some_and(|timeout| now.saturating_sub(record.acquired_unix_ms) >= timeout)
-        {
-            return Ok(LockStatus::Stale);
-        }
-        return Ok(LockStatus::Unknown);
-    }
-    match process_start_ticks(record.pid as u32) {
-        Ok(start_ticks) if start_ticks == record.process_start_ticks => Ok(LockStatus::Live),
-        Ok(_) => Ok(LockStatus::Stale),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LockStatus::Stale),
-        Err(_) => Ok(LockStatus::Unknown),
-    }
-}
-
-pub fn recover_stale_lock(path: &Path) -> Result<(), LockError> {
-    if lock_status(path)? != LockStatus::Stale {
-        return Err(LockError::Unavailable {
-            path: path.to_path_buf(),
-            status: lock_status(path)?,
-        });
-    }
-    let (parent_path, name) = split_lock_path(path)?;
-    let parent = DirectoryHandle::open(parent_path)?;
-    let directory = DirectoryHandle::open(path)?;
-    let record_before = read_record(path, &directory)?;
-    if lock_status(path)? != LockStatus::Stale {
-        return Err(LockError::Unavailable {
-            path: path.to_path_buf(),
-            status: LockStatus::Unknown,
-        });
-    }
-    unlinkat(&directory.descriptor, RECORD_FILE, AtFlags::empty())
-        .map_err(|error| io_error("remove stale lock record", path, error))?;
-    if let Err(error) = unlinkat(&parent.descriptor, name, AtFlags::REMOVEDIR) {
-        atomic_write(AtomicWrite::new(
-            &path.join(RECORD_FILE),
-            &serde_json::to_vec(&record_before).map_err(LockError::Encode)?,
-            0o600,
-        ))?;
-        return Err(io_error("remove stale lock directory", path, error));
-    }
-    fsync(&parent.descriptor)
-        .map_err(|error| io_error("sync recovered lock parent", parent_path, error))
-}
-
-fn read_existing_record(path: &Path) -> Result<LockRecord, LockError> {
-    validate_owned_directory(path)?;
-    let directory = DirectoryHandle::open(path)?;
-    read_record(path, &directory)
-}
-
-fn read_record(path: &Path, directory: &DirectoryHandle) -> Result<LockRecord, LockError> {
-    let mut file = directory
-        .open_regular_file(Path::new(RECORD_FILE))
-        .map_err(LockError::Filesystem)?;
-    let metadata = fstat(&file).map_err(|error| io_error("inspect lock record", path, error))?;
-    if metadata.st_uid != current_uid() {
-        return Err(LockError::UnsafeRecord {
-            path: path.to_path_buf(),
-        });
-    }
-    let mut serialized = Vec::new();
-    file.read_to_end(&mut serialized)
-        .map_err(|source| LockError::Io {
-            action: "read lock record",
-            path: path.join(RECORD_FILE),
-            source,
-        })?;
-    let record: LockRecord =
-        serde_json::from_slice(&serialized).map_err(|_| LockError::UnsafeRecord {
-            path: path.to_path_buf(),
-        })?;
-    if record.owner_uid != current_uid() || !machine_id_is_safe(&record.machine_id) {
-        return Err(LockError::UnsafeRecord {
-            path: path.to_path_buf(),
-        });
-    }
-    Ok(record)
-}
-
-pub(crate) fn process_start_ticks(pid: u32) -> Result<u64, std::io::Error> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    let after_command = stat
-        .rsplit_once(") ")
-        .map(|(_, suffix)| suffix)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid proc stat"))?;
-    after_command
-        .split_whitespace()
-        .nth(19)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing start time"))?
-        .parse()
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-}
-
-pub(crate) fn read_boot_id() -> Result<String, LockError> {
-    let path = Path::new("/proc/sys/kernel/random/boot_id");
-    let value = fs::read_to_string(path).map_err(|source| LockError::Io {
-        action: "read kernel boot ID",
+    let lock = ShortLock {
         path: path.to_path_buf(),
-        source,
-    })?;
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(LockError::UnsafeRecord {
+        name: name.to_path_buf(),
+        parent: DirectoryHandle::open(parent.canonical_path())?,
+        _file: file,
+        stat,
+        released: false,
+    };
+    unlinked?;
+    Ok(Some(lock))
+}
+
+/// Remove a stale lock, returning whether the caller may retry immediately.
+///
+/// Linking the stale lock to a claim named after its inode elects exactly one remover. Without
+/// the claim, a second process could delete the lock that the first one just acquired.
+fn take_over(
+    parent: &DirectoryHandle,
+    name: &Path,
+    path: &Path,
+    kind: LockKind,
+    stale: &Stat,
+) -> Result<bool, LockError> {
+    let claim = PathBuf::from(format!("{}.stale-{}", name.to_string_lossy(), stale.st_ino));
+    match linkat(
+        &parent.descriptor,
+        name,
+        &parent.descriptor,
+        &claim,
+        AtFlags::empty(),
+    ) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::NOENT) => return Ok(true),
+        Err(rustix::io::Errno::EXIST) => {
+            // The claimer needs only a few system calls, so an old claim means that it crashed.
+            if let Some(stat) = stat_optional(parent, &claim, path)? {
+                if now_ms().saturating_sub(stat_ms(stat.st_ctime)) >= ABANDONED_CLAIM_MS {
+                    unlink(parent, &claim, path)?;
+                }
+            }
+            return Ok(false);
+        }
+        Err(error) => return Err(io_error("claim stale lock", path, error)),
+    }
+    let still_stale = inspect(parent, &claim, path, kind)
+        .map(|claimed| claimed.is_some_and(|claimed| claimed.status == LockStatus::Stale));
+    let removed = match still_stale {
+        Ok(true) => unlink(parent, name, path),
+        Ok(false) => Ok(()),
+        Err(error) => Err(error),
+    };
+    unlink(parent, &claim, path)?;
+    removed.map(|()| true)
+}
+
+fn inspect(
+    parent: &DirectoryHandle,
+    name: &Path,
+    path: &Path,
+    kind: LockKind,
+) -> Result<Option<ExistingLock>, LockError> {
+    let Some(stat) = stat_optional(parent, name, path)? else {
+        return Ok(None);
+    };
+    if !FileType::from_raw_mode(stat.st_mode).is_file() || stat.st_uid != current_uid() {
+        return Err(LockError::Unsafe {
             path: path.to_path_buf(),
         });
     }
-    Ok(value.to_owned())
-}
-
-fn split_lock_path(path: &Path) -> Result<(&Path, &Path), LockError> {
-    crate::safe_fs::validate_absolute_path(path)?;
-    let parent = path
-        .parent()
-        .ok_or(LockError::Invalid("lock path must have a parent directory"))?;
-    let name = path
-        .file_name()
-        .map(Path::new)
-        .ok_or(LockError::Invalid("lock path must have a final name"))?;
-    crate::safe_fs::validate_single_component(name)?;
-    Ok((parent, name))
-}
-
-fn remove_empty_lock_directory(path: &Path) -> Result<(), LockError> {
-    match fs::remove_dir(path) {
-        Ok(()) => Ok(()),
-        Err(source) => Err(LockError::Io {
-            action: "remove incomplete lock directory",
-            path: path.to_path_buf(),
-            source,
-        }),
+    let mut contents = Vec::new();
+    let read = parent.open_regular_file(name).and_then(|mut file| {
+        file.read_to_end(&mut contents)
+            .map_err(|source| SafeFsError::Io {
+                action: "read lock",
+                path: path.to_path_buf(),
+                source,
+            })
+    });
+    if let Err(error) = read {
+        // The holder may have released the lock since the stat above.
+        return match stat_optional(parent, name, path)? {
+            Some(current) if same_inode(&current, &stat) => Err(error.into()),
+            _ => Ok(None),
+        };
     }
+    let record = serde_json::from_slice::<LockRecord>(&contents).ok();
+    let process = record.as_ref().map(|record| record.process.status());
+    let acquired = record
+        .as_ref()
+        .map_or_else(|| stat_ms(stat.st_mtime), |record| record.acquired_unix_ms);
+    let status = match process {
+        Some(ProcessStatus::Live) => LockStatus::Live,
+        Some(ProcessStatus::Exited) => LockStatus::Stale,
+        Some(ProcessStatus::Unknown) | None => {
+            if now_ms().saturating_sub(acquired) >= kind.unverifiable_after_ms() {
+                LockStatus::Stale
+            } else {
+                LockStatus::Unknown
+            }
+        }
+    };
+    Ok(Some(ExistingLock {
+        stat,
+        status,
+        holder: record.map(|record| record.process),
+    }))
+}
+
+fn stat_optional(
+    parent: &DirectoryHandle,
+    name: &Path,
+    path: &Path,
+) -> Result<Option<Stat>, LockError> {
+    match statat(&parent.descriptor, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(stat)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(error) => Err(io_error("inspect lock", path, error)),
+    }
+}
+
+fn unlink(parent: &DirectoryHandle, name: &Path, path: &Path) -> Result<(), LockError> {
+    match unlinkat(&parent.descriptor, name, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(error) => Err(io_error("remove lock", path, error)),
+    }
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn stat_ms(seconds: i64) -> u128 {
+    u128::try_from(seconds).unwrap_or_default() * 1000
+}
+
+/// Spread waiters out so that they do not retry in lockstep.
+fn jittered(backoff: Duration) -> Duration {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    backoff / 2 + backoff.mul_f64(f64::from(nanos % 1000) / 1000.0)
 }
 
 fn io_error(action: &'static str, path: &Path, source: rustix::io::Errno) -> LockError {
     LockError::Io {
         action,
         path: path.to_path_buf(),
-        source: std::io::Error::from_raw_os_error(source.raw_os_error()),
+        source: source.into(),
     }
 }
 
@@ -433,127 +424,160 @@ fn io_error(action: &'static str, path: &Path, source: rustix::io::Errno) -> Loc
 mod tests {
     use super::*;
     use eden_test_support::TestContext;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn write_lock(path: &Path, edit: impl FnOnce(&mut LockRecord)) {
+        let mut record = LockRecord {
+            kind: LockKind::Registry,
+            process: ProcessIdentity::current().unwrap(),
+            acquired_unix_ms: now_ms(),
+        };
+        edit(&mut record);
+        std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+    }
+
+    fn acquire_now(path: &Path, kind: LockKind) -> Result<ShortLock, LockError> {
+        ShortLock::acquire_within(path, kind, Duration::ZERO)
+    }
+
+    fn entry_count(context: &TestContext) -> usize {
+        std::fs::read_dir(context.home()).unwrap().count()
+    }
 
     #[test]
-    fn serializes_local_contention_and_recovery() {
+    fn excludes_other_holders_until_released() {
         let context = TestContext::new();
-        let path = context.root().join("state.lock");
-        let lock = ShortLock::acquire(&path, LockKind::State, "test-machine").unwrap();
+        let path = context.home().join("state.lock");
+        let lock = acquire_now(&path, LockKind::Registry).unwrap();
 
-        assert_eq!(lock_status(&path).unwrap(), LockStatus::Live);
+        let error = acquire_now(&path, LockKind::Registry).unwrap_err();
         assert!(matches!(
-            ShortLock::acquire(&path, LockKind::State, "test-machine"),
-            Err(LockError::Unavailable {
+            error,
+            LockError::Unavailable {
                 status: LockStatus::Live,
+                ..
+            }
+        ));
+        assert!(error.to_string().contains("held by running process"));
+
+        lock.release().unwrap();
+        drop(acquire_now(&path, LockKind::Registry).unwrap());
+        assert_eq!(entry_count(&context), 0);
+    }
+
+    #[test]
+    fn concurrent_acquirers_wait_instead_of_failing() {
+        let context = TestContext::new();
+        let path = context.home().join("state.lock");
+        // Start from a stale lock so that takeover races are covered as well.
+        write_lock(&path, |record| record.process.pid = 999_999_999);
+        let holders = AtomicU32::new(0);
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        let lock = ShortLock::acquire(&path, LockKind::Registry).unwrap();
+                        assert_eq!(holders.fetch_add(1, Ordering::SeqCst), 0);
+                        holders.fetch_sub(1, Ordering::SeqCst);
+                        lock.release().unwrap();
+                    }
+                });
+            }
+        });
+
+        assert_eq!(entry_count(&context), 0);
+    }
+
+    #[test]
+    fn takes_over_locks_whose_holder_exited_or_rebooted() {
+        let context = TestContext::new();
+        let path = context.home().join("apply.lock");
+
+        write_lock(&path, |record| record.process.pid = 999_999_999);
+        drop(acquire_now(&path, LockKind::Apply).unwrap());
+
+        if crate::machine::machine_id().is_some() {
+            write_lock(&path, |record| {
+                record.process.boot_id = "previous-boot".to_owned()
+            });
+            drop(acquire_now(&path, LockKind::Apply).unwrap());
+        }
+        assert_eq!(entry_count(&context), 0);
+    }
+
+    #[test]
+    fn unverifiable_holders_are_presumed_dead_only_after_a_bounded_time() {
+        let context = TestContext::new();
+        let path = context.home().join("operation.lock");
+        let other_host = |record: &mut LockRecord| {
+            record.process.host = "other-host".to_owned();
+            record.process.boot_id = "other-boot".to_owned();
+        };
+
+        write_lock(&path, other_host);
+        assert!(matches!(
+            acquire_now(&path, LockKind::Operation),
+            Err(LockError::Unavailable {
+                status: LockStatus::Unknown,
                 ..
             })
         ));
-        lock.release().unwrap();
-        assert!(!path.exists());
 
-        ShortLock::acquire(&path, LockKind::State, "test-machine")
-            .unwrap()
-            .release()
-            .unwrap();
+        write_lock(&path, |record| {
+            other_host(record);
+            record.acquired_unix_ms = 1;
+        });
+        drop(acquire_now(&path, LockKind::Operation).unwrap());
     }
 
     #[test]
-    fn recovers_only_a_verified_stale_lock() {
+    fn unreadable_records_and_unsafe_paths_are_never_taken_over_early() {
         let context = TestContext::new();
-        let path = context.root().join("apply.lock");
-        fs::create_dir(&path).unwrap();
-        let record = LockRecord {
-            token: "stale-token".to_owned(),
-            kind: LockKind::Apply,
-            machine_id: "test-machine".to_owned(),
-            pid: 999_999_999,
-            boot_id: read_boot_id().unwrap(),
-            process_start_ticks: 1,
-            owner_uid: current_uid(),
-            acquired_unix_ms: 1,
-        };
-        std::fs::write(path.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
-
-        assert_eq!(lock_status(&path).unwrap(), LockStatus::Stale);
-        recover_stale_lock(&path).unwrap();
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn unknown_lock_is_never_recovered() {
-        let context = TestContext::new();
-        let path = context.root().join("publish.lock");
-        fs::create_dir(&path).unwrap();
-        std::fs::write(path.join(RECORD_FILE), b"{broken").unwrap();
-
-        assert_eq!(lock_status(&path).unwrap(), LockStatus::Unknown);
-        assert!(recover_stale_lock(&path).is_err());
+        let path = context.home().join("publish.lock");
+        std::fs::write(&path, b"{broken").unwrap();
+        assert!(matches!(
+            acquire_now(&path, LockKind::Operation),
+            Err(LockError::Unavailable {
+                status: LockStatus::Unknown,
+                holder: None,
+                ..
+            })
+        ));
         assert!(path.exists());
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            acquire_now(&path, LockKind::Operation),
+            Err(LockError::Unsafe { .. })
+        ));
     }
 
     #[test]
-    fn expired_publish_lock_from_other_boot_can_be_recovered() {
+    fn a_fresh_claim_blocks_other_removers_of_the_same_stale_lock() {
         let context = TestContext::new();
-        let path = context.root().join("publish.lock");
-        fs::create_dir(&path).unwrap();
-        let record = LockRecord {
-            token: "old-publish".to_owned(),
-            kind: LockKind::Publish,
-            machine_id: "peer-machine".to_owned(),
-            pid: 999_999_999,
-            boot_id: "another-boot".to_owned(),
-            process_start_ticks: 1,
-            owner_uid: current_uid(),
-            acquired_unix_ms: 1,
-        };
-        std::fs::write(path.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
+        let path = context.home().join("state.lock");
+        write_lock(&path, |record| record.process.pid = 999_999_999);
+        let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap());
+        let claim = context.home().join(format!("state.lock.stale-{inode}"));
+        std::fs::hard_link(&path, &claim).unwrap();
 
-        assert_eq!(lock_status(&path).unwrap(), LockStatus::Stale);
+        assert!(acquire_now(&path, LockKind::Registry).is_err());
+        assert!(path.exists() && claim.exists());
     }
 
     #[test]
-    fn operation_lock_from_other_boot_is_only_recoverable_after_bounded_timeout() {
+    fn release_detects_a_replaced_lock() {
         let context = TestContext::new();
-        let path = context.root().join("operation.lock");
-        fs::create_dir(&path).unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        let record = LockRecord {
-            token: "old-operation".to_owned(),
-            kind: LockKind::Operation,
-            machine_id: "peer-machine".to_owned(),
-            pid: 999_999_999,
-            boot_id: "another-boot".to_owned(),
-            process_start_ticks: 1,
-            owner_uid: current_uid(),
-            acquired_unix_ms: now.saturating_sub(60_000),
-        };
-        std::fs::write(path.join(RECORD_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
-        assert_eq!(lock_status(&path).unwrap(), LockStatus::Unknown);
+        let path = context.home().join("state.lock");
+        let lock = acquire_now(&path, LockKind::Registry).unwrap();
+        lock.verify().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"{replacement").unwrap();
 
-        let mut expired = record;
-        expired.acquired_unix_ms = 1;
-        std::fs::write(
-            path.join(RECORD_FILE),
-            serde_json::to_vec(&expired).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(lock_status(&path).unwrap(), LockStatus::Stale);
-    }
-
-    #[test]
-    fn release_detects_lock_replacement() {
-        let context = TestContext::new();
-        let path = context.root().join("delete.lock");
-        let lock = ShortLock::acquire(&path, LockKind::Delete, "test-machine").unwrap();
-        fs::remove_file(path.join(RECORD_FILE)).unwrap();
-        fs::remove_dir(&path).unwrap();
-        fs::create_dir(&path).unwrap();
-        std::fs::write(path.join(RECORD_FILE), b"{replacement").unwrap();
-
-        assert!(lock.release().is_err());
+        assert!(matches!(lock.verify(), Err(LockError::Lost { .. })));
+        assert!(matches!(lock.release(), Err(LockError::Lost { .. })));
         assert!(path.exists());
     }
 }

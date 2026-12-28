@@ -20,7 +20,8 @@ a non-zero exit so releases cannot proceed on partial evidence.
 
 Modes:
     fast  Run fmt, clippy, workspace tests, shell lint, and release packaging.
-    full  Run fast checks plus contract, cutover/rollback, and fault injection.
+    full  Run fast checks plus CLI contract, install lifecycle, and fault injection.
+          Requires zsh, python3, and network access.
 USAGE
 }
 
@@ -91,14 +92,13 @@ esac
 cargo fmt --manifest-path "$ROOT/Cargo.toml" --all -- --check
 cargo clippy --manifest-path "$ROOT/Cargo.toml" --workspace --all-targets --all-features -- -D warnings
 cargo test --manifest-path "$ROOT/Cargo.toml" --workspace </dev/null
-cargo build --manifest-path "$ROOT/Cargo.toml" --workspace --release
 gate_shell_lint
 gate_artifact_smoke
 printf '[release-gate] PASS fast gate\n'
 
 if [ "$MODE" = full ]; then
     bash "$ROOT/scripts/verify-contract.sh"
-    bash "$ROOT/scripts/verify-cutover-rollback.sh"
+    bash "$ROOT/scripts/verify-install-lifecycle.sh"
     bash "$ROOT/scripts/verify-fault-injection.sh"
     printf '[release-gate] PASS full gate\n'
 fi

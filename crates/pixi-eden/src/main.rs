@@ -1,18 +1,26 @@
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use eden_core::{AppError, AppResult, report_error};
+use eden_core::{AppError, AppResult, ErrorKind, report_error};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const PROGRAM: &str = "pixi-eden";
 
+mod child;
+mod dependencies;
 mod diagnostics;
+mod docker_plugin;
 mod expose;
+#[cfg(test)]
+mod fixture;
 mod generate;
 mod install;
 mod nfs;
+mod operation;
 mod paths;
+mod pixi_global;
 mod runtime;
+mod transaction;
 mod uninstall;
 
 #[derive(Debug, Parser)]
@@ -29,7 +37,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Install or repair the dedicated runtime.
+    /// Install, update, or repair the dedicated runtime.
     Install(InstallArgs),
     /// Remove verified PixiEden-managed resources.
     Uninstall(UninstallArgs),
@@ -62,7 +70,7 @@ enum Command {
 struct InstallArgs {
     /// Select local or NFS-shared account home mode.
     #[arg(long, value_enum, value_name = "MODE")]
-    home_mode: Option<HomeMode>,
+    home_mode: Option<HomeModeArgument>,
     /// Machine-local home used in NFS mode.
     #[arg(long, value_name = "PATH")]
     local_home: Option<PathBuf>,
@@ -72,16 +80,16 @@ struct InstallArgs {
     /// Advanced override for the dedicated Pixi home.
     #[arg(long, value_name = "PATH")]
     pixi_home: Option<PathBuf>,
-    /// Accept interactive confirmations.
+    /// Confirm lease recovery without asking.
     #[arg(long)]
     yes: bool,
-    /// Reinstall strategy for an existing Rust state.
+    /// Update an existing installation, or replace all of its managed files.
     #[arg(long, value_enum, value_name = "MODE")]
     reinstall_mode: Option<ReinstallMode>,
-    /// Explicitly recover one stale lease before initialization.
+    /// Recover one lease whose process ended on another host or container.
     #[arg(long, value_name = "LEASE_ID")]
     force_stale_lease: Option<String>,
-    /// Explicit confirmation required to initialize an existing installation.
+    /// Confirm --reinstall-mode initialize without asking.
     #[arg(long)]
     confirm_initialize: bool,
 }
@@ -91,20 +99,22 @@ struct UninstallArgs {
     /// Skip the destructive confirmation prompt.
     #[arg(long)]
     yes: bool,
-    /// Explicitly recover one stale lease before uninstalling.
+    /// Recover one lease whose process ended on another host or container.
     #[arg(long, value_name = "LEASE_ID")]
     force_stale_lease: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum HomeMode {
+enum HomeModeArgument {
     Local,
     Nfs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ReinstallMode {
+    /// Update a verified installation to this version.
     Merge,
+    /// Replace every managed file, including changed and missing ones.
     Initialize,
 }
 
@@ -163,7 +173,7 @@ enum GenerateFormat {
 
 #[derive(Debug, Args)]
 struct ExposeArgs {
-    /// Pixi Global command to expose.
+    /// Exposed name of the Pixi Global command.
     command: String,
     /// Destination path for the exposure.
     #[arg(long, value_name = "PATH")]
@@ -174,7 +184,7 @@ struct ExposeArgs {
     /// Pixi Global environment containing the command.
     #[arg(long, value_name = "NAME")]
     environment: Option<String>,
-    /// Pixi package providing the command version.
+    /// Pixi package providing the version of a Docker CLI plugin.
     #[arg(long, value_name = "NAME")]
     package: Option<String>,
 }
@@ -195,103 +205,41 @@ struct PruneArgs {
     yes: bool,
 }
 
-fn run() -> AppResult {
-    let cli = Cli::parse();
-
-    match cli.command {
-        None | Some(Command::Shell) => runtime::shell(),
-        Some(Command::Install(args)) => {
-            println!("{}", install::install(&args)?);
-            Ok(())
+fn run(command: Command) -> AppResult {
+    let message = match command {
+        Command::Shell => return runtime::shell(),
+        Command::Run(args) => return runtime::run(&args.command),
+        Command::Help => {
+            return Cli::command().print_help().map_err(|error| {
+                AppError::new(
+                    ErrorKind::System,
+                    format!("could not print the help: {error}"),
+                )
+            });
         }
-        Some(Command::Uninstall(args)) => {
-            println!("{}", uninstall::uninstall(&args)?);
-            Ok(())
+        Command::Install(args) => install::install(&args)?,
+        Command::Uninstall(args) => uninstall::uninstall(&args)?,
+        Command::Hook(args) => runtime::hook(args.shell)?,
+        Command::HookLeaseAcquire(args) => {
+            runtime::acquire_hook_parent_lease(args.pid, &args.existing_lease_id)?
         }
-        Some(Command::Run(args)) => runtime::run(&args.command),
-        Some(Command::Hook(args)) => {
-            print!("{}", runtime::hook(args.shell)?);
-            Ok(())
-        }
-        Some(Command::HookLeaseAcquire(args)) => {
-            println!(
-                "{}",
-                runtime::acquire_hook_parent_lease(args.pid, &args.existing_lease_id)?
-            );
-            Ok(())
-        }
-        Some(Command::Generate(args)) => {
-            if args.format == GenerateFormat::Direnv && args.force {
-                Err(AppError::usage("generate direnv does not accept --force"))
-            } else if args.print_envrc && args.format != GenerateFormat::Direnv {
-                Err(AppError::usage(
-                    "--print-envrc is available only for direnv",
-                ))
-            } else if args.format == GenerateFormat::Direnv {
-                if args.print_envrc {
-                    print!("{}", generate::print_direnv_activation()?);
-                    Ok(())
-                } else {
-                    println!("{}", generate::generate_direnv()?);
-                    Ok(())
-                }
-            } else {
-                println!("{}", generate::generate_container(args.format, args.force)?);
-                Ok(())
-            }
-        }
-        Some(Command::Expose(args)) => {
-            println!("{}", expose::expose(&args)?);
-            Ok(())
-        }
-        Some(Command::Unexpose(args)) => {
-            println!("{}", expose::unexpose(&args.path)?);
-            Ok(())
-        }
-        Some(Command::Version) => {
-            println!("{}", diagnostics::version()?);
-            Ok(())
-        }
-        Some(Command::Prune(args)) => {
-            let state = runtime::state_from_environment()?;
-            if state.home_mode != eden_core::state::HomeMode::Nfs {
-                return Err(AppError::usage("prune is available only in NFS mode"));
-            }
-            if !args.yes {
-                return Err(AppError::new(
-                    eden_core::ErrorKind::User,
-                    "prune requires --yes in this non-interactive implementation",
-                ));
-            }
-            let removed = nfs::prune(
-                &state.account_home.join(".local/state/pixi-eden-nfs"),
-                &state.account_home,
-                args.keep,
-            )?;
-            println!("Quarantined {} NFS release(s)", removed.len());
-            Ok(())
-        }
-        Some(Command::Status) => {
-            println!("{}", diagnostics::status()?);
-            Ok(())
-        }
-        Some(Command::Help) => Cli::command().print_help().map_err(|error| {
-            AppError::new(
-                eden_core::ErrorKind::System,
-                format!("could not print help: {error}"),
-            )
-        }),
-    }
+        Command::Generate(args) => generate::generate(&args)?,
+        Command::Expose(args) => expose::expose(&args)?,
+        Command::Unexpose(args) => expose::unexpose(&args.path)?,
+        Command::Version => diagnostics::version()?,
+        Command::Prune(args) => nfs::prune_command(&args)?,
+        Command::Status => diagnostics::status()?,
+    };
+    println!("{}", message.trim_end());
+    Ok(())
 }
 
 fn main() -> ExitCode {
-    if let Some(code) = expose::try_dispatch_invocation() {
-        return ExitCode::from(code as u8);
-    }
-    if let Some(code) = runtime::try_dispatch_local_payload() {
-        return ExitCode::from(code as u8);
-    }
-    match run() {
+    let result = docker_plugin::dispatch().unwrap_or_else(|| {
+        runtime::dispatch_to_payload();
+        run(Cli::parse().command.unwrap_or(Command::Shell))
+    });
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report_error(PROGRAM, &error);
@@ -346,23 +294,6 @@ mod tests {
         assert_eq!(args.command[2], "");
         assert_eq!(args.command[3], "two words");
         assert_eq!(args.command[4], "--flag");
-    }
-
-    #[test]
-    fn rejects_generate_direnv_force_as_usage_error_at_dispatch() {
-        let args = GenerateArgs {
-            format: GenerateFormat::Direnv,
-            force: true,
-            print_envrc: false,
-        };
-        let error = if args.format == GenerateFormat::Direnv && args.force {
-            Some(AppError::usage("generate direnv does not accept --force"))
-        } else {
-            None
-        }
-        .unwrap();
-
-        assert_eq!(error.exit_code(), eden_core::EXIT_USAGE);
     }
 
     #[test]

@@ -74,7 +74,5 @@ fn non_interactive_init_requires_a_preexisting_local_home() {
 
     assert_eq!(output.status.code(), Some(1));
     assert!(!local_home.exists());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("must exist before non-interactive init")
-    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must be created beforehand"));
 }

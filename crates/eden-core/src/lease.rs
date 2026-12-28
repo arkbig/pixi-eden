@@ -1,9 +1,11 @@
 use crate::atomic::{AtomicWrite, atomic_write};
-use crate::lock::{LockKind, ShortLock, process_start_ticks, read_boot_id};
+use crate::lock::{LockKind, ShortLock};
+use crate::machine::machine_id_is_safe;
+use crate::process::{ProcessIdentity, ProcessStatus};
 use crate::safe_fs::{
-    DirectoryHandle, SafeFsError, current_uid, same_inode, validate_owned_directory,
+    DirectoryHandle, SafeFsError, current_uid, path_is_occupied, same_inode,
+    validate_owned_directory,
 };
-use crate::state::machine_id_is_safe;
 use crate::{AppError, ErrorKind};
 use rustix::fs::{AtFlags, Stat, fstat, fsync, statat, unlinkat};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -26,7 +28,6 @@ pub enum LeaseKind {
     Shell,
     HookParent,
     Management,
-    Publish,
 }
 
 impl LeaseKind {
@@ -36,17 +37,28 @@ impl LeaseKind {
             Self::Shell => "shell",
             Self::HookParent => "hook-parent",
             Self::Management => "management",
-            Self::Publish => "publish",
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseStatus {
+    /// The leased process is running.
     Live,
+    /// The leased process provably exited; the lease is recovered automatically.
     Stale,
+    /// The process cannot be judged from this host or PID namespace.
     Unknown,
-    PidReuseSuspected,
+}
+
+impl fmt::Display for LeaseStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Live => "live",
+            Self::Stale => "stale",
+            Self::Unknown => "unknown",
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,9 +67,7 @@ pub struct LeaseRecord {
     pub lease_id: String,
     pub kind: LeaseKind,
     pub machine_id: String,
-    pub pid: u32,
-    pub boot_id: String,
-    pub process_start_ticks: u64,
+    pub process: ProcessIdentity,
     pub generation: u64,
     pub owner_uid: u32,
     pub acquired_unix_ms: u128,
@@ -75,10 +85,22 @@ struct DeletingMarker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseInfo {
     pub path: PathBuf,
-    pub lease_id: String,
     pub status: LeaseStatus,
-    pub generation: u64,
-    pub kind: LeaseKind,
+    pub record: LeaseRecord,
+}
+
+impl fmt::Display for LeaseInfo {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} {} pid={} generation={} ({})",
+            self.record.kind.as_str(),
+            self.record.lease_id,
+            self.record.process.pid,
+            self.record.generation,
+            self.status
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -120,13 +142,24 @@ impl fmt::Display for LeaseError {
             Self::Invalid(reason) => write!(formatter, "invalid lease request: {reason}"),
             Self::BusyDeletion { generation } => write!(
                 formatter,
-                "resource generation {generation} is marked for deletion"
+                "an install or uninstall of generation {generation} is in progress or was interrupted; if none is running, run the same command again to finish it"
             ),
-            Self::LeasesBlockDeletion { leases } => write!(
-                formatter,
-                "deletion is blocked by {} live or unverifiable leases",
-                leases.len()
-            ),
+            Self::LeasesBlockDeletion { leases } => {
+                write!(formatter, "the runtime is still in use:")?;
+                for lease in leases {
+                    write!(formatter, "\n  {lease}")?;
+                }
+                if leases
+                    .iter()
+                    .any(|lease| lease.status == LeaseStatus::Unknown)
+                {
+                    write!(
+                        formatter,
+                        "\nunknown leases belong to another host or container; once their process has ended, recover them with --force-stale-lease LEASE_ID"
+                    )?;
+                }
+                Ok(())
+            }
             Self::LeaseChanged { path } => {
                 write!(
                     formatter,
@@ -178,7 +211,13 @@ impl From<crate::lock::LockError> for LeaseError {
 
 impl From<LeaseError> for AppError {
     fn from(error: LeaseError) -> Self {
-        Self::new(ErrorKind::System, error.to_string())
+        let kind = match error {
+            LeaseError::LeasesBlockDeletion { .. } | LeaseError::BusyDeletion { .. } => {
+                ErrorKind::User
+            }
+            _ => ErrorKind::System,
+        };
+        Self::new(kind, error.to_string())
     }
 }
 
@@ -222,22 +261,15 @@ impl LeaseRegistry {
                     generation: self.generation,
                 });
             }
+            self.sweep_stale_leases();
             let record = LeaseRecord::for_process(kind, pid, self)?;
             let path = self.path.join(format!("{}.json", record.lease_id));
             let serialized = serde_json::to_vec(&record).map_err(LeaseError::Encode)?;
             atomic_write(AtomicWrite::new(&path, &serialized, 0o600))?;
-            let directory = DirectoryHandle::open(&self.path)?;
-            let file = directory
-                .open_regular_file(lease_file_name(&path)?)
-                .map_err(LeaseError::Filesystem)?;
+            let file =
+                DirectoryHandle::open(&self.path)?.open_regular_file(lease_file_name(&path)?)?;
             let file_stat = fstat(&file)
                 .map_err(|source| io_error("inspect registered lease", &path, source))?;
-            let loaded = read_json_file::<LeaseRecord>(&mut std::io::BufReader::new(file), &path)?;
-            if loaded != record {
-                return Err(LeaseError::LeaseChanged { path });
-            }
-            fsync(&directory.descriptor)
-                .map_err(|source| io_error("sync lease registry", &self.path, source))?;
             Ok(LeaseGuard {
                 registry: self.clone(),
                 path,
@@ -269,19 +301,45 @@ impl LeaseRegistry {
                 continue;
             }
             let path = self.path.join(name);
-            let (record, status) = read_and_classify_lease(&directory, &path, &self.machine_id)?;
+            let (record, status) =
+                match read_and_classify_lease(&directory, &path, &self.machine_id) {
+                    Ok(classified) => classified,
+                    // Diagnostics list without the registry lock, so a lease may be released here.
+                    Err(_) if !path_is_occupied(&path) => continue,
+                    Err(error) => return Err(error),
+                };
             leases.push(LeaseInfo {
                 path,
-                lease_id: record.lease_id,
                 status,
-                generation: record.generation,
-                kind: record.kind,
+                record,
             });
         }
         verify_directory_identity(&self.path, &directory)?;
         Ok(leases)
     }
 
+    /// Remove leases whose process exited, such as those of closed shells and previous boots.
+    ///
+    /// This is housekeeping: a lease that cannot be read must not prevent registering a new one,
+    /// and `begin_deletion` still refuses it.
+    fn sweep_stale_leases(&self) {
+        let Ok(entries) = fs::read_dir(&self.path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let _ = self.recover_lease_locked(&entry.path(), &[LeaseStatus::Stale]);
+        }
+    }
+
+    /// Clear the marker of a crashed operation. The caller must exclude concurrent operations.
+    pub fn clear_abandoned_deletion(&self) -> Result<(), LeaseError> {
+        self.with_registry_lock(|| match self.read_delete_marker()? {
+            Some(marker) => remove_owned_file(&self.path.join(DELETE_MARKER), &marker),
+            None => Ok(()),
+        })
+    }
+
+    /// Block new leases and require that none is in use.
     pub fn begin_deletion(&self) -> Result<DeletionGuard, LeaseError> {
         self.begin_deletion_with(|_| Ok(()))
     }
@@ -316,15 +374,12 @@ impl LeaseRegistry {
                 hook(DeleteStep::AfterMarker)?;
                 let leases = self.list()?;
                 hook(DeleteStep::AfterLeaseScan)?;
-                for lease in leases.iter().filter(|lease| {
-                    matches!(
-                        lease.status,
-                        LeaseStatus::Stale | LeaseStatus::PidReuseSuspected
-                    )
-                }) {
-                    self.recover_stale_lease_locked(&lease.path)?;
+                let (stale, leases): (Vec<_>, Vec<_>) = leases
+                    .into_iter()
+                    .partition(|lease| lease.status == LeaseStatus::Stale);
+                for lease in stale {
+                    self.recover_lease_locked(&lease.path, &[LeaseStatus::Stale])?;
                 }
-                let leases = self.list()?;
                 if !leases.is_empty() {
                     return Err(LeaseError::LeasesBlockDeletion { leases });
                 }
@@ -349,8 +404,11 @@ impl LeaseRegistry {
         })
     }
 
-    pub fn recover_stale_lease(&self, path: &Path) -> Result<(), LeaseError> {
-        self.with_registry_lock(|| self.recover_stale_lease_locked(path))
+    /// Remove one lease that the user vouches for because it cannot be judged from here.
+    pub fn recover_unverifiable_lease(&self, path: &Path) -> Result<(), LeaseError> {
+        self.with_registry_lock(|| {
+            self.recover_lease_locked(path, &[LeaseStatus::Stale, LeaseStatus::Unknown])
+        })
     }
 
     pub fn has_live_hook_parent_lease(&self, lease_id: &str, pid: u32) -> Result<bool, LeaseError> {
@@ -373,16 +431,20 @@ impl LeaseRegistry {
             let (record, status) = read_and_classify_lease(&directory, &path, &self.machine_id)?;
             Ok(status == LeaseStatus::Live
                 && record.kind == LeaseKind::HookParent
-                && record.pid == pid
+                && record.process.pid == pid
                 && record.generation == self.generation)
         })
     }
 
-    fn recover_stale_lease_locked(&self, path: &Path) -> Result<(), LeaseError> {
+    fn recover_lease_locked(
+        &self,
+        path: &Path,
+        recoverable: &[LeaseStatus],
+    ) -> Result<(), LeaseError> {
         self.validate_lease_path(path)?;
         let directory = DirectoryHandle::open(&self.path)?;
         let (record, status) = read_and_classify_lease(&directory, path, &self.machine_id)?;
-        if !matches!(status, LeaseStatus::Stale | LeaseStatus::PidReuseSuspected) {
+        if !recoverable.contains(&status) {
             return Err(LeaseError::UnknownLease {
                 path: path.to_path_buf(),
             });
@@ -433,27 +495,11 @@ impl LeaseRegistry {
         Ok(Some(marker))
     }
 
-    fn acquire_registry_lock(&self) -> Result<ShortLock, LeaseError> {
-        let lock_path = self.path.join(LEASE_LOCK);
-        match ShortLock::acquire(&lock_path, LockKind::State, &self.machine_id) {
-            Ok(lock) => Ok(lock),
-            Err(crate::lock::LockError::Unavailable {
-                status: crate::lock::LockStatus::Stale,
-                ..
-            }) => {
-                crate::lock::recover_stale_lock(&lock_path).map_err(LeaseError::Lock)?;
-                ShortLock::acquire(&lock_path, LockKind::State, &self.machine_id)
-                    .map_err(LeaseError::Lock)
-            }
-            Err(error) => Err(LeaseError::Lock(error)),
-        }
-    }
-
     fn with_registry_lock<T>(
         &self,
         operation: impl FnOnce() -> Result<T, LeaseError>,
     ) -> Result<T, LeaseError> {
-        let lock = self.acquire_registry_lock()?;
+        let lock = ShortLock::acquire(&self.path.join(LEASE_LOCK), LockKind::Registry)?;
         match operation() {
             Ok(result) => {
                 lock.release()?;
@@ -500,10 +546,6 @@ pub struct DeletionGuard {
 }
 
 impl DeletionGuard {
-    pub fn generation(&self) -> u64 {
-        self.marker.generation
-    }
-
     pub fn finish(self) -> Result<(), LeaseError> {
         self.registry
             .with_registry_lock(|| remove_owned_file(&self.marker_path, &self.marker))
@@ -522,11 +564,8 @@ impl LeaseRecord {
         pid: u32,
         registry: &LeaseRegistry,
     ) -> Result<Self, LeaseError> {
-        if pid == 0 {
-            return Err(LeaseError::Invalid("process ID must be positive"));
-        }
-        let process_start_ticks = process_start_ticks(pid).map_err(|source| LeaseError::Io {
-            action: "read lease process start time",
+        let process = ProcessIdentity::of(pid).map_err(|source| LeaseError::Io {
+            action: "identify lease process",
             path: PathBuf::from(format!("/proc/{pid}/stat")),
             source,
         })?;
@@ -542,9 +581,7 @@ impl LeaseRecord {
             lease_id: new_identifier("lease"),
             kind,
             machine_id: registry.machine_id.clone(),
-            pid,
-            boot_id: read_boot_id()?,
-            process_start_ticks,
+            process,
             generation: registry.generation,
             owner_uid: current_uid(),
             acquired_unix_ms,
@@ -573,15 +610,10 @@ fn read_and_classify_lease(
             path: path.to_path_buf(),
         });
     }
-    let boot_id = read_boot_id()?;
-    if record.boot_id != boot_id {
-        return Ok((record, LeaseStatus::Unknown));
-    }
-    let status = match process_start_ticks(record.pid) {
-        Ok(start) if start == record.process_start_ticks => LeaseStatus::Live,
-        Ok(_) => LeaseStatus::PidReuseSuspected,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => LeaseStatus::Stale,
-        Err(_) => LeaseStatus::Unknown,
+    let status = match record.process.status() {
+        ProcessStatus::Live => LeaseStatus::Live,
+        ProcessStatus::Exited => LeaseStatus::Stale,
+        ProcessStatus::Unknown => LeaseStatus::Unknown,
     };
     Ok((record, status))
 }
@@ -727,7 +759,7 @@ mod tests {
 
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].status, LeaseStatus::Live);
-        assert_eq!(listed[0].generation, 1);
+        assert_eq!(listed[0].record.generation, 1);
         lease.release().unwrap();
         assert!(registry.list().unwrap().is_empty());
     }
@@ -794,43 +826,69 @@ mod tests {
         assert!(!context.root().join(DELETE_MARKER).exists());
     }
 
-    #[test]
-    fn stale_lease_is_recovered_automatically_before_deletion() {
-        let context = TestContext::new();
-        let registry = registry(&context, 1);
+    fn leave_lease(registry: &LeaseRegistry, edit: impl FnOnce(&mut ProcessIdentity)) -> PathBuf {
         let lease = registry.acquire(LeaseKind::Shell).unwrap();
-        let path = lease.path.clone();
         let mut record = lease.record.clone();
-        record.pid = 999_999_999;
-        record.process_start_ticks = 1;
-        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-        std::mem::forget(lease);
-
-        let status = registry.list().unwrap();
-        assert_eq!(status[0].status, LeaseStatus::Stale);
-        let deletion = registry.begin_deletion().unwrap();
-        assert!(!path.exists());
-        deletion.finish().unwrap();
-        assert!(registry.list().unwrap().is_empty());
+        edit(&mut record.process);
+        std::fs::write(&lease.path, serde_json::to_vec(&record).unwrap()).unwrap();
+        lease.path
     }
 
     #[test]
-    fn pid_reuse_suspected_lease_is_recoverable() {
+    fn stale_leases_are_recovered_before_deletion_and_on_the_next_acquisition() {
+        let context = TestContext::new();
+        let registry = registry(&context, 1);
+        let path = leave_lease(&registry, |process| process.pid = 999_999_999);
+        assert_eq!(registry.list().unwrap()[0].status, LeaseStatus::Stale);
+        registry.begin_deletion().unwrap().finish().unwrap();
+        assert!(!path.exists());
+
+        // A reused PID proves the original process exited as well.
+        let path = leave_lease(&registry, |process| process.start_ticks += 1);
+        let lease = registry.acquire(LeaseKind::Run).unwrap();
+        assert!(!path.exists());
+        assert_eq!(registry.list().unwrap().len(), 1);
+        lease.release().unwrap();
+    }
+
+    #[test]
+    fn unverifiable_leases_block_deletion_until_the_user_recovers_them() {
+        let context = TestContext::new();
+        let registry = registry(&context, 1);
+        let path = leave_lease(&registry, |process| {
+            process.pid = 999_999_999;
+            process.pid_namespace = "pid:[1]".to_owned();
+        });
+
+        assert_eq!(registry.list().unwrap()[0].status, LeaseStatus::Unknown);
+        let error = registry.begin_deletion().unwrap_err();
+        assert!(error.to_string().contains("--force-stale-lease"));
+        registry.acquire(LeaseKind::Run).unwrap().release().unwrap();
+        assert!(path.exists());
+
+        registry.recover_unverifiable_lease(&path).unwrap();
+        registry.begin_deletion().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn live_leases_cannot_be_recovered_by_request() {
         let context = TestContext::new();
         let registry = registry(&context, 1);
         let lease = registry.acquire(LeaseKind::Shell).unwrap();
-        let path = lease.path.clone();
-        let mut record = lease.record.clone();
-        record.process_start_ticks = 1;
-        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-        std::mem::forget(lease);
 
-        assert_eq!(
-            registry.list().unwrap()[0].status,
-            LeaseStatus::PidReuseSuspected
-        );
-        registry.recover_stale_lease(&path).unwrap();
-        assert!(!path.exists());
+        assert!(registry.recover_unverifiable_lease(&lease.path).is_err());
+        lease.release().unwrap();
+    }
+
+    #[test]
+    fn unreadable_leases_block_deletion_but_not_new_leases() {
+        let context = TestContext::new();
+        let registry = registry(&context, 1);
+        context.write_fixture("lease-broken.json", "{broken");
+
+        registry.acquire(LeaseKind::Run).unwrap().release().unwrap();
+        assert!(registry.begin_deletion().is_err());
+        assert!(!context.root().join(DELETE_MARKER).exists());
     }
 
     #[test]
@@ -841,7 +899,7 @@ mod tests {
         std::mem::forget(deletion);
 
         let resumed = first_registry.begin_deletion().unwrap();
-        assert_eq!(resumed.generation(), 1);
+        assert_eq!(resumed.marker.generation, 1);
         assert!(matches!(
             registry(&context, 2).begin_deletion(),
             Err(LeaseError::BusyDeletion { generation: 1 })
@@ -855,35 +913,40 @@ mod tests {
         let registry = registry(&context, 1);
         let external = context.write_fixture("external/lease-fake.json", "{}");
 
-        assert!(registry.recover_stale_lease(&external).is_err());
+        assert!(registry.recover_unverifiable_lease(&external).is_err());
         assert!(external.exists());
     }
 
     #[test]
-    fn automatically_recovers_a_stale_registry_short_lock() {
+    fn abandoned_deletion_markers_can_be_cleared() {
+        let context = TestContext::new();
+        std::mem::forget(registry(&context, 1).begin_deletion().unwrap());
+        let next_generation = registry(&context, 2);
+        assert!(next_generation.acquire(LeaseKind::Run).is_err());
+
+        next_generation.clear_abandoned_deletion().unwrap();
+        next_generation.clear_abandoned_deletion().unwrap();
+
+        next_generation
+            .acquire(LeaseKind::Run)
+            .unwrap()
+            .release()
+            .unwrap();
+    }
+
+    #[test]
+    fn concurrent_acquisitions_and_releases_all_succeed() {
         let context = TestContext::new();
         let registry = registry(&context, 1);
-        let lock_path = context.root().join(LEASE_LOCK);
-        std::fs::create_dir(&lock_path).unwrap();
-        let record = serde_json::json!({
-            "token": "stale-lock",
-            "kind": "state",
-            "machine_id": "test-machine",
-            "pid": 999_999_999,
-            "boot_id": crate::lock::read_boot_id().unwrap(),
-            "process_start_ticks": 1,
-            "owner_uid": current_uid(),
-            "acquired_unix_ms": 1
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..5 {
+                        registry.acquire(LeaseKind::Run).unwrap().release().unwrap();
+                    }
+                });
+            }
         });
-        std::fs::write(
-            lock_path.join("record.json"),
-            serde_json::to_vec(&record).unwrap(),
-        )
-        .unwrap();
-
-        let lease = registry.acquire(LeaseKind::Run).unwrap();
-
-        lease.release().unwrap();
-        assert!(!lock_path.exists());
+        assert!(registry.list().unwrap().is_empty());
     }
 }

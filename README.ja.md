@@ -19,7 +19,7 @@ PixiEdenは、x86_64 Linux、WSL2、およびNFS共有ホームの非特権サ�
   + Bash / zsh 起動フック（`pixi-eden hook bash|zsh`）
   + 読み取り専用診断（`pixi-eden status`、`pixi-eden version`）
 - 非特権ユーザー向けNFS共有ホーム対応
-  + host-localなpayload、`PIXI_HOME`、キャッシュを共有アカウントregistryから分離し、machine別lease registryはpeer操作保護のため共有
+  + payload、`PIXI_HOME`、キャッシュはhost-localに置き、共有account homeにはリリース、machine別state、leaseだけを配置
   + immutableな共有リリース、atomicな`current`切替、host-localのdrift通知
   + `eden-home` + `chezmoi`によるdotfiles管理
 - バイナリ埋め込みテンプレートによるプロジェクト連携生成
@@ -28,17 +28,17 @@ PixiEdenは、x86_64 Linux、WSL2、およびNFS共有ホームの非特権サ�
   + DevContainer定義一式（`pixi-eden generate devcontainer`）
 - 安全なコマンド公開
   + 汎用symlink公開およびDocker CLIプラグイン公開（`pixi-eden expose` / `pixi-eden unexpose`）
-- 所有境界・ハッシュ・lease検証とquarantineによる安全な`uninstall`
+- 検証済みファイルだけを削除し、使用中は拒否し、中断後に再開できる`uninstall`
 
 ## クイックスタート
 
 ### GitHub Releaseからインストールする
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/arkbig/pixied/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/arkbig/pixi-eden/main/install.sh | bash
 ```
 
-`install.sh`は`x86_64-unknown-linux-gnu`向けの`pixi-eden`と`eden-home`を取得し、SHA-256チェックサムを検証したうえで`${XDG_BIN_HOME:-$HOME/.local/bin}`へatomicに配置します。チェックサムは転送破損の検出であり、暗号学的署名ではありません。
+`install.sh`は`x86_64-unknown-linux-gnu`向けの`pixi-eden`と`eden-home`を取得し、SHA-256チェックサムを検証したうえで`${XDG_BIN_HOME:-$HOME/.local/bin}`へ両方を配置します。失敗した場合は何も変更しません。`PIXI_EDEN_VERSION`を指定しなければ最新リリースを導入し、再実行すると両方を更新します。チェックサムは転送破損の検出であり、暗号学的署名ではありません。
 
 ### ソースからビルドしてインストールする
 
@@ -62,8 +62,11 @@ pixi-eden run pixi --version
 PixiEdenはシェル設定ファイルを自動編集しません。必要に応じて`~/.bashrc`（zshは`~/.zshrc`で`hook zsh`）へ手動追加してください。
 
 ```bash
-if [ -x "${XDG_BIN_HOME:-$HOME/.local/bin}/pixi-eden" ]; then
-    eval "$("${XDG_BIN_HOME:-$HOME/.local/bin}/pixi-eden" hook bash)"
+if ! command -v pixi-eden >/dev/null; then
+    PATH="${XDG_BIN_HOME:-$HOME/.local/bin}:$PATH"
+fi
+if command -v pixi-eden >/dev/null; then
+    eval "$(pixi-eden hook bash)"
 fi
 ```
 
@@ -92,15 +95,15 @@ eden-home status --local-home "/scratch/$USER"
 ```
 
 - `eden-home init`はaccount homeに存在する8つのシェル設定ファイル（`.bashrc`、`.bash_profile`、`.profile`、`.bash_logout`、`.zshrc`、`.zprofile`、`.zlogin`、`.zlogout`）だけを`$XDG_DATA_HOME/eden-home/source`へシードし、`init.json`、`chezmoi`永続state、キャッシュはすべてマシンローカルホーム配下へ配置します。
-- `pixi-eden shell`および`pixi-eden run`は起動時に`eden-home apply`を一度実行します。dotfiles競合時は警告を出して前回適用済み状態で継続し、安全性エラーや`chezmoi`異常終了時は起動を停止します。
+- `pixi-eden shell`および`pixi-eden run`は起動時に`eden-home apply`を一度実行します。競合するdotfiles（`eden-home`がまだ管理していない既存ファイルを含む）は警告を出して残し、安全性エラーや`chezmoi`異常終了時は起動を停止します。
 - `pixi-eden hook`および`pixi-eden install`は`eden-home apply`を実行しません。
 
 ### 複数NFSホストでのリリース運用
 
-1. ホストAでインストールを実行すると、`~/.local/state/pixi-eden-nfs`へ検証済みimmutableリリースがpublishされ、`current.json`と共有dispatcher（`~/.local/bin/pixi-eden`）およびホストAのlocal payloadが作成されます。
+1. ホストAでインストールを実行すると、`~/.local/state/pixi-eden-nfs`へ検証済みimmutableリリースがpublishされ、`current.json`と共有launcher（`~/.local/bin/pixi-eden`）およびホストAのlocal payloadが作成されます。
 2. ホストBでは自身のlocal homeを作成し、`pixi-eden install --home-mode nfs --local-home /local-b/$USER`を実行します。共有リリースを再利用するため、PixiEden本体の再ダウンロードは発生しません。
 3. 新しい共有リリースがpublishされると、`pixi-eden version`と`pixi-eden status`がdriftを表示します。`pixi-eden shell` / `run`は標準エラーへ一度警告しつつ、自動更新せず検証済みlocal payloadで継続します。
-4. 各ホストを更新したいタイミングで`pixi-eden install --home-mode nfs --local-home <path> --reinstall-mode initialize --confirm-initialize`を実行します。
+4. 各ホストを更新したいタイミングで`pixi-eden install --home-mode nfs --local-home <path> --reinstall-mode merge`を実行します。
 5. 不要になった旧共有リリースは`pixi-eden prune --keep 1 --yes`で整理します（`current`、保持数、live peer leaseは常に保護されます）。
 
 ## コマンド一覧
@@ -109,8 +112,8 @@ eden-home status --local-home "/scratch/$USER"
 
 | コマンド | 目的 |
 | --- | --- |
-| `pixi-eden install` | 専用Pixi（`0.87.0`）とdirenv（`2.38.2`）runtimeの導入・再構築 |
-| `pixi-eden uninstall` | 検証済み管理資源をquarantine経由で安全に削除 |
+| `pixi-eden install` | 専用Pixi（`0.87.0`）とdirenv（`2.38.2`）runtimeの導入・更新・修復 |
+| `pixi-eden uninstall` | 検証済み管理資源を削除 |
 | `pixi-eden shell` | 専用runtimeで対話Bashを開始（サブコマンド省略時の既定） |
 | `pixi-eden run <cmd...>` | シェル再解釈なしで専用runtime上のコマンドを一度実行 |
 | `pixi-eden hook bash\|zsh` | state・artifact検証後にシェル有効化コードを出力 |
@@ -120,9 +123,13 @@ eden-home status --local-home "/scratch/$USER"
 | `pixi-eden prune` | 未使用のNFS共有リリースを整理（NFSモード専用） |
 | `eden-home init\|apply\|status\|version\|help` | `chezmoi`経由のマシンローカルホーム管理 |
 
-## 移行と復旧
+## 更新・修復・アンインストール
 
-旧Bashプロトタイプ（`pixied`）を利用していた環境からの切替・復旧・ロールバック手順は[docs/rust-migration.md](docs/rust-migration.md)を参照してください。
+- 更新: `install.sh`を再実行し、`pixi-eden install --reinstall-mode merge`を実行します。
+- 変更・削除された管理ファイルの修復: `pixi-eden install --reinstall-mode initialize`
+- アンインストール: `pixi-eden uninstall`
+
+フックを評価したシェルは、終了するまでruntimeを使用します。いずれの操作も、フックの行を外して新しいシェルを開いてから実行してください。詳細、復旧方法、`eden-home`の削除方法は[docs/operations.md](docs/operations.md)を参照してください。
 
 ## 開発者向け情報
 

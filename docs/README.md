@@ -15,7 +15,7 @@ PRD (purpose and background)
 | UC | [use-cases.ja.md](use-cases.ja.md) | Actors, system boundary, goals, and normal flows |
 | US/AC | [user-stories.ja.md](user-stories.ja.md) | User value and acceptance conditions |
 | ADR | [adr.ja.md](adr.ja.md) | Decision reasons, alternatives, and trade-offs |
-| Migration | [rust-migration.md](rust-migration.md) | Fresh install, legacy Bash cutover, recovery, and rollback |
+| Operations | [operations.md](operations.md) | Install, update, repair, uninstall, and manual verification on WSL2 and NFS |
 
 ## Source of Truth
 
@@ -25,18 +25,18 @@ CLI parsing, state schemas, safety checks, locking, leases, atomic operations, a
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/eden-core` | Shared error kinds, safe filesystem checks (`safe_fs`), atomic file/multi-file writes & quarantine (`atomic`), versioned state & peer state validation (`state`), short locks (`lock`), and leases/deleting markers (`lease`) |
+| `crates/eden-core` | Shared error kinds, safe filesystem checks (`safe_fs`), atomic single- and multi-file writes (`atomic`), versioned state (`state`), short locks (`lock`), process identity (`process`), and leases (`lease`) |
 | `crates/pixi-eden` | `pixi-eden` CLI: install/reinstall, uninstall, runtime (`run`, `shell`, `hook`), project generators (`generate`), command/Docker plugin exposure (`expose`, `unexpose`), NFS release publish/prune/cleanup (`nfs`), and read-only diagnostics (`status`, `version`) |
 | `crates/eden-home` | Standalone `eden-home` CLI: local home validation, 8-file shell seed `init`, `chezmoi` process boundary, `apply` with structured `--result-file`, and read-only `status` |
 | `crates/eden-test-support` | Isolated temporary home, XDG, PATH, and fake command fixtures for tests |
-| `install.sh` | Public release installer with SHA-256 verification, staging, hard-link promotion, and inode-tracked rollback |
+| `install.sh` | Public release installer with SHA-256 verification that installs or updates both binaries, or neither |
 | `scripts/` | Packaging (`package-release.sh`), tagging (`tag-release.sh`), dependency version checks (`check-dependency-versions.sh`), and verification gates (`verify-*.sh`) |
 
 `eden-home` has zero dependency on `pixi-eden` or Pixi; `pixi-eden` interacts with `eden-home` strictly across a CLI subprocess boundary using `--result-file`.
 
 ## Development Checks
 
-Run the fast verification gate locally (matches `.github/workflows/ci.yml`):
+Run the fast verification gate while developing:
 
 ```bash
 bash scripts/verify-release-gate.sh --mode fast
@@ -48,14 +48,13 @@ It runs:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace < /dev/null
-cargo build --workspace --release
 bash -n install.sh scripts/*.sh
 shellcheck -x install.sh scripts/*.sh
 shfmt -d -i 4 install.sh scripts/*.sh
 bash scripts/package-release.sh
 ```
 
-Run the full verification gate (requires network access for real Pixi/direnv download verification):
+CI runs the full verification gate, which adds the CLI contract, the install lifecycle, and fault injection. It requires zsh, python3, and network access:
 
 ```bash
 bash scripts/verify-release-gate.sh --mode full
@@ -75,7 +74,7 @@ bash scripts/check-dependency-versions.sh
 
 ## Release Process
 
-1. Update `[workspace.package].version` in `Cargo.toml` and `PIXI_EDEN_VERSION` default in `install.sh`, then commit.
-2. Verify all gates (`fast`, `full`, Docker/PTY, WSL2, and real 2-client NFSv4.1 E2E).
-3. Validate the tag with `bash scripts/tag-release.sh --dry-run`.
-4. Trigger `.github/workflows/release.yml` with the verified WSL2 and NFS commit SHAs (every gate must succeed without skips).
+1. Update `[workspace.package].version` in `Cargo.toml` and commit it with the updated `Cargo.lock`.
+2. Verify that commit on WSL2 and on NFSv4.1 with two clients as described in [operations.md](operations.md#verification-before-a-release).
+3. Optionally create the tag with `bash scripts/tag-release.sh --push`. Otherwise the release workflow creates it.
+4. Run `.github/workflows/release.yml` with the verified commit SHAs and `publish_release` enabled. It publishes exactly the artifacts that passed its checks, and never replaces an existing release.

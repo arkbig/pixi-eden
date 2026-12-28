@@ -1,19 +1,18 @@
-use crate::safe_fs::{
-    DirectoryHandle, SafeFsError, same_inode, stat_without_symlinks, validate_owned_directory,
-    validate_single_component,
-};
+use crate::safe_fs::{DirectoryHandle, SafeFsError, same_inode, split_path, stat_without_symlinks};
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fstat, fsync, linkat, openat,
-    renameat_with, statat, unlinkat,
+    AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fchmod, fstat, fsync, linkat, openat,
+    renameat, renameat_with, statat, unlinkat,
 };
 use sha2::Digest;
 use std::collections::HashSet;
-use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Prefix of temporary files, which only a crash leaves behind.
+pub const TEMPORARY_PREFIX: &str = ".eden-tmp-";
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
@@ -24,6 +23,7 @@ pub struct AtomicWrite<'a> {
 }
 
 impl<'a> AtomicWrite<'a> {
+    /// Describe one write. The mode is applied exactly, regardless of the umask.
     pub fn new(path: &'a Path, contents: &'a [u8], mode: u32) -> Self {
         Self {
             path,
@@ -35,53 +35,33 @@ impl<'a> AtomicWrite<'a> {
     pub fn path(&self) -> &Path {
         self.path
     }
+
+    pub fn contents(&self) -> &[u8] {
+        self.contents
+    }
 }
 
+/// Create or replace one file. Readers always see either the old or the new contents.
 pub fn atomic_write(write: AtomicWrite<'_>) -> Result<(), SafeFsError> {
-    atomic_write_many(std::slice::from_ref(&write))
+    commit_with(&[write], Backup::Discard, |_, _| Ok(()))
 }
 
-pub fn atomic_write_many(writes: &[AtomicWrite<'_>]) -> Result<(), SafeFsError> {
-    commit_with(writes, |_, _| Ok(()))
+/// Commit several files, rolling every one back when any of them fails.
+///
+/// Each replaced file remains at the sibling path named by `backup`, and an existing file there
+/// stops the commit before anything changes.
+pub fn atomic_write_many(
+    writes: &[AtomicWrite<'_>],
+    backup: fn(&Path) -> PathBuf,
+) -> Result<(), SafeFsError> {
+    commit_with(writes, Backup::Keep(backup), |_, _| Ok(()))
 }
 
-pub fn quarantine(path: &Path, quarantine_path: &Path) -> Result<(), SafeFsError> {
-    let (source_parent, source_name) = split_path(path)?;
-    let (destination_parent, destination_name) = split_path(quarantine_path)?;
-    let source_handle = DirectoryHandle::open(source_parent)?;
-    let destination_handle = DirectoryHandle::open(destination_parent)?;
-    let source_stat = inspect_owned_regular(path, &source_handle, source_name)?;
-
-    if stat_optional(&destination_handle, destination_name, quarantine_path)?.is_some() {
-        return Err(SafeFsError::Conflict {
-            path: quarantine_path.to_path_buf(),
-            reason: "quarantine destination already exists",
-        });
-    }
-    rename_noreplace(
-        &source_handle,
-        source_name,
-        &destination_handle,
-        destination_name,
-        "quarantine",
-        path,
-    )?;
-
-    let moved = stat_optional(&destination_handle, destination_name, quarantine_path)?.ok_or_else(
-        || SafeFsError::ReplacementDetected {
-            path: quarantine_path.to_path_buf(),
-        },
-    )?;
-    if !same_inode(&source_stat, &moved) {
-        return Err(SafeFsError::ReplacementDetected {
-            path: quarantine_path.to_path_buf(),
-        });
-    }
-    sync_directory(&source_handle, source_parent)?;
-    if source_handle.canonical_path() != destination_handle.canonical_path() {
-        sync_directory(&destination_handle, destination_parent)?;
-    }
-    Ok(())
+/// The one-generation backup that users see beside a replaced project file.
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(".bak");
+    PathBuf::from(value)
 }
 
 pub fn remove_verified_regular(path: &Path, expected_sha256: &str) -> Result<(), SafeFsError> {
@@ -166,10 +146,7 @@ pub fn restore_verified_backup(
                 .map_err(|source| io_error("remove duplicate backup", backup, source))?;
             return sync_directory(&handle, parent);
         }
-        if replacement_sha256.is_some_and(|expected| expected == actual) {
-            unlinkat(&handle.descriptor, name, AtFlags::empty())
-                .map_err(|source| io_error("remove replacement before restore", path, source))?;
-        } else {
+        if replacement_sha256 != Some(actual.as_str()) {
             return Err(SafeFsError::ReplacementDetected {
                 path: path.to_path_buf(),
             });
@@ -191,15 +168,15 @@ pub fn restore_verified_backup(
             path: backup.to_path_buf(),
         });
     }
-    rename_noreplace(
-        &handle,
-        backup_name,
-        &handle,
-        name,
-        "restore verified backup",
-        path,
-    )?;
+    renameat(&handle.descriptor, backup_name, &handle.descriptor, name)
+        .map_err(|source| io_error("restore verified backup", path, source))?;
     sync_directory(&handle, parent)
+}
+
+#[derive(Clone, Copy)]
+enum Backup {
+    Keep(fn(&Path) -> PathBuf),
+    Discard,
 }
 
 struct StagedWrite {
@@ -209,10 +186,8 @@ struct StagedWrite {
     backup_name: PathBuf,
     temporary_name: PathBuf,
     handle: DirectoryHandle,
-    original: Option<Stat>,
-    original_sha256: Option<String>,
-    temporary: Option<Stat>,
-    replacement_sha256: String,
+    original: Option<(Stat, String)>,
+    temporary: Stat,
     backed_up: bool,
     installed: bool,
 }
@@ -220,18 +195,15 @@ struct StagedWrite {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommitStep {
     BeforeBackup,
-    AfterBackup,
+    BeforeInstall,
     AfterInstall,
 }
 
 fn commit_with(
     writes: &[AtomicWrite<'_>],
+    backup: Backup,
     mut hook: impl FnMut(CommitStep, usize) -> Result<(), SafeFsError>,
 ) -> Result<(), SafeFsError> {
-    if writes.is_empty() {
-        return Ok(());
-    }
-
     let mut destinations = HashSet::new();
     for write in writes {
         if !destinations.insert(write.path) {
@@ -243,102 +215,17 @@ fn commit_with(
     }
 
     let mut staged = Vec::with_capacity(writes.len());
-    for write in writes {
-        match stage_write(write.clone()) {
-            Ok(entry) => staged.push(entry),
-            Err(error) => {
-                if let Err(cleanup) = cleanup_staged(&staged) {
-                    return Err(SafeFsError::RollbackFailed {
-                        original: Box::new(error),
-                        rollback: Box::new(cleanup),
-                    });
-                }
-                return Err(error);
-            }
+    let result = (|| {
+        for write in writes {
+            staged.push(stage_write(write, backup)?);
         }
-    }
-
-    let mut committed = 0;
-    let result = (|| -> Result<(), SafeFsError> {
         for (index, entry) in staged.iter_mut().enumerate() {
-            if let Some(original) = entry.original.as_ref() {
-                hook(CommitStep::BeforeBackup, index)?;
-                verify_file_at(
-                    &entry.handle,
-                    &entry.destination_name,
-                    &entry.destination,
-                    original,
-                    entry
-                        .original_sha256
-                        .as_deref()
-                        .expect("original hash exists"),
-                )?;
-                rename_noreplace(
-                    &entry.handle,
-                    &entry.destination_name,
-                    &entry.handle,
-                    &entry.backup_name,
-                    "create backup for",
-                    &entry.destination,
-                )?;
-                entry.backed_up = true;
-                verify_file_at(
-                    &entry.handle,
-                    &entry.backup_name,
-                    &entry.parent.join(&entry.backup_name),
-                    original,
-                    entry
-                        .original_sha256
-                        .as_deref()
-                        .expect("original hash exists"),
-                )?;
-                hook(CommitStep::AfterBackup, index)?;
-                verify_file_at(
-                    &entry.handle,
-                    &entry.backup_name,
-                    &entry.parent.join(&entry.backup_name),
-                    original,
-                    entry
-                        .original_sha256
-                        .as_deref()
-                        .expect("original hash exists"),
-                )?;
-            } else {
-                hook(CommitStep::BeforeBackup, index)?;
-                if stat_optional(&entry.handle, &entry.destination_name, &entry.destination)?
-                    .is_some()
-                {
-                    return Err(SafeFsError::ReplacementDetected {
-                        path: entry.destination.clone(),
-                    });
-                }
-            }
-
-            rename_noreplace(
-                &entry.handle,
-                &entry.temporary_name,
-                &entry.handle,
-                &entry.destination_name,
-                "install",
-                &entry.destination,
-            )?;
-            entry.installed = true;
-            verify_file_at(
-                &entry.handle,
-                &entry.destination_name,
-                &entry.destination,
-                entry.temporary.as_ref().expect("temporary stat exists"),
-                &entry.replacement_sha256,
-            )?;
-            hook(CommitStep::AfterInstall, index)?;
-            committed = index + 1;
+            install_staged(entry, backup, |step| hook(step, index))?;
         }
-        sync_all_directories(&staged)?;
-        Ok(())
+        sync_all_directories(&staged)
     })();
-
     if let Err(original) = result {
-        if let Err(rollback) = rollback(&mut staged, committed) {
+        if let Err(rollback) = rollback(&mut staged) {
             return Err(SafeFsError::RollbackFailed {
                 original: Box::new(original),
                 rollback: Box::new(rollback),
@@ -349,38 +236,85 @@ fn commit_with(
     Ok(())
 }
 
-fn stage_write(write: AtomicWrite<'_>) -> Result<StagedWrite, SafeFsError> {
+fn install_staged(
+    entry: &mut StagedWrite,
+    backup: Backup,
+    mut hook: impl FnMut(CommitStep) -> Result<(), SafeFsError>,
+) -> Result<(), SafeFsError> {
+    hook(CommitStep::BeforeBackup)?;
+    if entry.original.is_some() && matches!(backup, Backup::Keep(_)) {
+        // The destination stays in place, so readers never observe it missing.
+        linkat(
+            &entry.handle.descriptor,
+            &entry.destination_name,
+            &entry.handle.descriptor,
+            &entry.backup_name,
+            AtFlags::empty(),
+        )
+        .map_err(|source| io_error("create backup for", &entry.destination, source))?;
+        entry.backed_up = true;
+    }
+    hook(CommitStep::BeforeInstall)?;
+    if let Some((original, original_sha256)) = &entry.original {
+        verify_file_at(
+            &entry.handle,
+            &entry.destination_name,
+            &entry.destination,
+            original,
+            original_sha256,
+        )?;
+        renameat(
+            &entry.handle.descriptor,
+            &entry.temporary_name,
+            &entry.handle.descriptor,
+            &entry.destination_name,
+        )
+        .map_err(|source| io_error("replace", &entry.destination, source))?;
+    } else {
+        rename_noreplace(
+            &entry.handle,
+            &entry.temporary_name,
+            &entry.handle,
+            &entry.destination_name,
+            "install",
+            &entry.destination,
+        )?;
+    }
+    entry.installed = true;
+    hook(CommitStep::AfterInstall)
+}
+
+fn stage_write(write: &AtomicWrite<'_>, backup: Backup) -> Result<StagedWrite, SafeFsError> {
     let (parent, name) = split_path(write.path)?;
     let handle = DirectoryHandle::open(parent)?;
     validate_mode(write.mode, write.path)?;
-    let original = inspect_existing_destination(write.path, &handle, name)?;
-    let original_sha256 = original
-        .as_ref()
-        .map(|_| sha256_regular_at(&handle, name, write.path))
+    let original = inspect_existing_destination(write.path, &handle, name)?
+        .map(|stat| Ok::<_, SafeFsError>((stat, sha256_regular_at(&handle, name, write.path)?)))
         .transpose()?;
-    let replacement_sha256 = format!("{:x}", sha2::Sha256::digest(write.contents));
-    let backup_name = append_suffix(name, ".bak");
-    if stat_optional(&handle, &backup_name, &parent.join(&backup_name))?.is_some() {
-        return Err(SafeFsError::Conflict {
-            path: parent.join(&backup_name),
-            reason: "one-generation backup already exists",
-        });
+    let backup_name = match backup {
+        Backup::Keep(backup) => backup(name),
+        Backup::Discard => backup_path(name),
+    };
+    if matches!(backup, Backup::Keep(_)) {
+        let path = parent.join(&backup_name);
+        if stat_optional(&handle, &backup_name, &path)?.is_some() {
+            return Err(SafeFsError::Conflict {
+                path,
+                reason: "one-generation backup already exists",
+            });
+        }
     }
-
-    let (temporary_name, temporary_stat) =
+    let (temporary_name, temporary) =
         create_temporary_file(&handle, parent, write.contents, write.mode)?;
-    let destination = write.path.to_path_buf();
     Ok(StagedWrite {
         parent: parent.to_path_buf(),
         destination_name: name.to_path_buf(),
-        destination,
+        destination: write.path.to_path_buf(),
         backup_name,
         temporary_name,
         handle,
         original,
-        original_sha256,
-        temporary: Some(temporary_stat),
-        replacement_sha256,
+        temporary,
         backed_up: false,
         installed: false,
     })
@@ -416,7 +350,8 @@ fn verify_file_at(
     Ok(())
 }
 
-fn create_temporary_file(
+/// Durably write a uniquely named sibling that a caller renames or links into place.
+pub(crate) fn create_temporary_file(
     handle: &DirectoryHandle,
     parent: &Path,
     contents: &[u8],
@@ -424,32 +359,43 @@ fn create_temporary_file(
 ) -> Result<(PathBuf, Stat), SafeFsError> {
     for _ in 0..100 {
         let sequence = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
-        let name = PathBuf::from(format!(".pixied-tmp-{}-{sequence}", std::process::id()));
-        validate_single_component(&name)?;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        // The process ID alone is not unique among hosts that share the directory.
+        let name = PathBuf::from(format!(
+            "{TEMPORARY_PREFIX}{}-{stamp}-{sequence}",
+            std::process::id()
+        ));
         let display_path = parent.join(&name);
-        match openat(
+        let descriptor = match openat(
             &handle.descriptor,
             &name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::from_raw_mode(mode),
+            Mode::from_raw_mode(0o600),
         ) {
-            Ok(descriptor) => {
-                let stat = fstat(&descriptor)
-                    .map_err(|source| io_error("inspect temporary file", &display_path, source))?;
-                let mut file = File::from(descriptor);
-                file.write_all(contents)
-                    .and_then(|()| file.sync_all())
-                    .map_err(|source| SafeFsError::Io {
-                        action: "write and sync temporary file",
-                        path: display_path,
-                        source,
-                    })?;
-                drop(file);
-                return Ok((name, stat));
-            }
-            Err(source) if source == rustix::io::Errno::EXIST => continue,
+            Ok(descriptor) => descriptor,
+            Err(rustix::io::Errno::EXIST) => continue,
             Err(source) => return Err(io_error("create temporary file", &display_path, source)),
-        }
+        };
+        let mut file = File::from(descriptor);
+        let written = file
+            .write_all(contents)
+            .and_then(|()| Ok(fchmod(&file, Mode::from_raw_mode(mode))?))
+            .and_then(|()| file.sync_all())
+            .and_then(|()| Ok(fstat(&file)?));
+        return match written {
+            Ok(stat) => Ok((name, stat)),
+            Err(source) => {
+                let _ = unlinkat(&handle.descriptor, &name, AtFlags::empty());
+                Err(SafeFsError::Io {
+                    action: "write and sync temporary file",
+                    path: display_path,
+                    source,
+                })
+            }
+        };
     }
     Err(SafeFsError::Conflict {
         path: parent.to_path_buf(),
@@ -457,95 +403,55 @@ fn create_temporary_file(
     })
 }
 
-fn rollback(staged: &mut [StagedWrite], committed: usize) -> Result<(), SafeFsError> {
-    for index in (0..staged.len()).rev() {
-        let entry = &mut staged[index];
+fn rollback(staged: &mut [StagedWrite]) -> Result<(), SafeFsError> {
+    for entry in staged.iter_mut().rev() {
         if entry.installed {
             let actual = stat_optional(&entry.handle, &entry.destination_name, &entry.destination)?;
-            let temporary = entry
-                .temporary
-                .as_ref()
-                .expect("installed file has temporary metadata");
-            if !actual
-                .as_ref()
-                .is_some_and(|stat| same_inode(stat, temporary))
-            {
+            if !actual.is_some_and(|stat| same_inode(&stat, &entry.temporary)) {
                 return Err(SafeFsError::ReplacementDetected {
                     path: entry.destination.clone(),
                 });
             }
-            unlinkat(
-                &entry.handle.descriptor,
-                &entry.destination_name,
-                AtFlags::empty(),
-            )
-            .map_err(|source| {
-                io_error("remove newly installed file", &entry.destination, source)
-            })?;
+            if entry.backed_up {
+                renameat(
+                    &entry.handle.descriptor,
+                    &entry.backup_name,
+                    &entry.handle.descriptor,
+                    &entry.destination_name,
+                )
+                .map_err(|source| io_error("restore backup for", &entry.destination, source))?;
+                entry.backed_up = false;
+            } else if entry.original.is_none() {
+                unlinkat(
+                    &entry.handle.descriptor,
+                    &entry.destination_name,
+                    AtFlags::empty(),
+                )
+                .map_err(|source| {
+                    io_error("remove newly installed file", &entry.destination, source)
+                })?;
+            }
             entry.installed = false;
+        } else {
+            unlink_if_present(&entry.handle, &entry.temporary_name, &entry.parent)?;
         }
         if entry.backed_up {
-            rename_noreplace(
-                &entry.handle,
-                &entry.backup_name,
-                &entry.handle,
-                &entry.destination_name,
-                "restore backup for",
-                &entry.destination,
-            )?;
+            unlink_if_present(&entry.handle, &entry.backup_name, &entry.parent)?;
             entry.backed_up = false;
-        }
-        if !entry.installed
-            && index >= committed
-            && stat_optional(
-                &entry.handle,
-                &entry.temporary_name,
-                &entry.parent.join(&entry.temporary_name),
-            )?
-            .is_some()
-        {
-            unlinkat(
-                &entry.handle.descriptor,
-                &entry.temporary_name,
-                AtFlags::empty(),
-            )
-            .map_err(|source| {
-                io_error(
-                    "remove staged temporary file",
-                    &entry.parent.join(&entry.temporary_name),
-                    source,
-                )
-            })?;
         }
     }
     sync_all_directories(staged)
 }
 
-fn cleanup_staged(staged: &[StagedWrite]) -> Result<(), SafeFsError> {
-    for entry in staged {
-        if stat_optional(
-            &entry.handle,
-            &entry.temporary_name,
-            &entry.parent.join(&entry.temporary_name),
-        )?
-        .is_some()
-        {
-            unlinkat(
-                &entry.handle.descriptor,
-                &entry.temporary_name,
-                AtFlags::empty(),
-            )
-            .map_err(|source| {
-                io_error(
-                    "remove staged temporary file",
-                    &entry.parent.join(&entry.temporary_name),
-                    source,
-                )
-            })?;
-            sync_directory(&entry.handle, &entry.parent)?;
-        }
+fn unlink_if_present(
+    handle: &DirectoryHandle,
+    name: &Path,
+    parent: &Path,
+) -> Result<(), SafeFsError> {
+    match unlinkat(&handle.descriptor, name, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(source) => Err(io_error("remove staged file", &parent.join(name), source)),
     }
-    Ok(())
 }
 
 fn sync_all_directories(staged: &[StagedWrite]) -> Result<(), SafeFsError> {
@@ -593,18 +499,6 @@ fn inspect_existing_destination(
     Ok(stat)
 }
 
-fn inspect_owned_regular(
-    display_path: &Path,
-    handle: &DirectoryHandle,
-    name: &Path,
-) -> Result<Stat, SafeFsError> {
-    inspect_existing_destination(display_path, handle, name)?.ok_or_else(|| SafeFsError::Io {
-        action: "inspect quarantine source",
-        path: display_path.to_path_buf(),
-        source: io::Error::from(io::ErrorKind::NotFound),
-    })
-}
-
 fn stat_optional(
     handle: &DirectoryHandle,
     name: &Path,
@@ -615,30 +509,6 @@ fn stat_optional(
         Err(source) if source == rustix::io::Errno::NOENT => Ok(None),
         Err(source) => Err(io_error("inspect path", display_path, source)),
     }
-}
-
-fn split_path(path: &Path) -> Result<(&Path, &Path), SafeFsError> {
-    crate::safe_fs::validate_absolute_path(path)?;
-    let parent = path.parent().ok_or_else(|| SafeFsError::InvalidPath {
-        path: path.to_path_buf(),
-        reason: "path has no parent",
-    })?;
-    let name = path
-        .file_name()
-        .map(Path::new)
-        .ok_or_else(|| SafeFsError::InvalidPath {
-            path: path.to_path_buf(),
-            reason: "path has no file name",
-        })?;
-    validate_single_component(name)?;
-    validate_owned_directory(parent)?;
-    Ok((parent, name))
-}
-
-fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut value = path.as_os_str().to_os_string();
-    value.push(OsStr::new(suffix));
-    PathBuf::from(value)
 }
 
 fn validate_mode(mode: u32, path: &Path) -> Result<(), SafeFsError> {
@@ -759,15 +629,58 @@ mod tests {
     }
 
     #[test]
-    fn preserves_one_generation_backup() {
+    fn single_writes_replace_repeatedly_without_leaving_a_backup() {
+        let context = TestContext::new();
+        let path = context.home().join("state");
+
+        for contents in ["v1", "v2", "v3"] {
+            atomic_write(AtomicWrite::new(&path, contents.as_bytes(), 0o640)).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        }
+
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(std::fs::read_dir(context.home()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn multi_file_commits_keep_a_one_generation_backup() {
         let context = TestContext::new();
         let path = context.write_fixture("state", "state-v1");
-        let backup = context.root().join("state.bak");
 
-        atomic_write(AtomicWrite::new(&path, b"state-v2", 0o600)).unwrap();
+        atomic_write_many(&[AtomicWrite::new(&path, b"state-v2", 0o600)], backup_path).unwrap();
 
         assert_eq!(std::fs::read(&path).unwrap(), b"state-v2");
-        assert_eq!(std::fs::read(backup).unwrap(), b"state-v1");
+        assert_eq!(std::fs::read(backup_path(&path)).unwrap(), b"state-v1");
+    }
+
+    #[test]
+    fn readers_never_observe_a_missing_destination() {
+        let context = TestContext::new();
+        let path = context.write_fixture("state", "initial");
+        let done = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    assert!(!std::fs::read(&path).unwrap().is_empty());
+                }
+            });
+            for index in 0..100 {
+                let contents = format!("version {index}");
+                let write = AtomicWrite::new(&path, contents.as_bytes(), 0o600);
+                if index % 2 == 0 {
+                    atomic_write(write).unwrap();
+                } else {
+                    atomic_write_many(&[write], backup_path).unwrap();
+                    std::fs::remove_file(backup_path(&path)).unwrap();
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            reader.join().unwrap();
+        });
     }
 
     #[test]
@@ -776,7 +689,9 @@ mod tests {
         let path = context.write_fixture("state", "state-v1");
         context.write_fixture("state.bak", "existing backup");
 
-        assert!(atomic_write(AtomicWrite::new(&path, b"state-v2", 0o600)).is_err());
+        assert!(
+            atomic_write_many(&[AtomicWrite::new(&path, b"state-v2", 0o600)], backup_path).is_err()
+        );
 
         assert_eq!(std::fs::read(path).unwrap(), b"state-v1");
     }
@@ -786,16 +701,20 @@ mod tests {
         let context = TestContext::new();
         let path = context.write_fixture("state", "state-v1");
 
-        let result = commit_with(&[AtomicWrite::new(&path, b"state-v2", 0o600)], |step, _| {
-            if step == CommitStep::BeforeBackup {
-                std::fs::write(&path, b"external update").unwrap();
-            }
-            Ok(())
-        });
+        for backup in [Backup::Keep(backup_path), Backup::Discard] {
+            std::fs::write(&path, b"state-v1").unwrap();
+            let writes = [AtomicWrite::new(&path, b"state-v2", 0o600)];
+            let result = commit_with(&writes, backup, |step, _| {
+                if step == CommitStep::BeforeInstall {
+                    std::fs::write(&path, b"external update").unwrap();
+                }
+                Ok(())
+            });
 
-        assert!(result.is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"external update");
-        assert!(!context.root().join("state.bak").exists());
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"external update");
+            assert!(!backup_path(&path).exists());
+        }
     }
 
     #[test]
@@ -819,7 +738,7 @@ mod tests {
             AtomicWrite::new(&unsafe_path, b"unsafe", 0o600),
         ];
 
-        assert!(atomic_write_many(&writes).is_err());
+        assert!(atomic_write_many(&writes, backup_path).is_err());
 
         assert_eq!(std::fs::read(first).unwrap(), b"first-v1");
         assert_eq!(std::fs::read(second).unwrap(), b"second-v1");
@@ -836,7 +755,7 @@ mod tests {
             AtomicWrite::new(&second, b"second-v2", 0o600),
         ];
 
-        let result = commit_with(&writes, |step, index| {
+        let result = commit_with(&writes, Backup::Keep(backup_path), |step, index| {
             if step == CommitStep::AfterInstall
                 && index == 0
                 && !failed.swap(true, Ordering::Relaxed)
@@ -855,20 +774,6 @@ mod tests {
         assert_eq!(std::fs::read(second).unwrap(), b"second-v1");
         assert!(!context.root().join("first.bak").exists());
         assert!(!context.root().join("second.bak").exists());
-    }
-
-    #[test]
-    fn quarantine_preserves_the_source_inode() {
-        let context = TestContext::new();
-        let source = context.write_fixture("state", "state-v1");
-        let quarantine_dir = context.root().join("quarantine");
-        std::fs::create_dir(&quarantine_dir).unwrap();
-        let destination = quarantine_dir.join("state");
-
-        quarantine(&source, &destination).unwrap();
-
-        assert!(!source.exists());
-        assert_eq!(std::fs::read(destination).unwrap(), b"state-v1");
     }
 
     #[test]

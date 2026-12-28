@@ -19,12 +19,15 @@
 1. **Given** x86_64 Linux環境と非特権ユーザー権限がある
    **When** `install.sh`の後に`pixi-eden install`を実行する
    **Then** SHA-256検証済みの専用Pixi（`0.87.0`）、direnv（`2.38.2`）、runtime artifact、stateがatomic transactionで導入される。
-2. **Given** 利用者が既存のPixi環境または旧Bash版（`pixied`）を持っている
+2. **Given** 利用者が既存のPixi環境を持っている
    **When** `pixi-eden install`を実行する
-   **Then** 既存Pixi環境および旧`pixied`ファイルは変更されず、旧Bash検出時のみ警告が表示される。
-3. **Given** 既にRust版が導入済みである
+   **Then** 既存Pixi環境は変更されない。
+3. **Given** 既に導入済みである
    **When** 非対話で再installを実行する
    **Then** `--reinstall-mode merge|initialize`の明示指定が必要であり、`--yes`単独では`initialize`されず、`initialize`には別途`--confirm-initialize`を要する。
+4. **Given** 導入済みの環境がある
+   **When** 新しい`install.sh`を実行し、`pixi-eden install --reinstall-mode merge`を実行する
+   **Then** `merge`までは従来のpayloadで動作し、`merge`後は新しいpayloadになる。変更された管理ファイルがある場合`merge`は停止し、`initialize`はすべての管理ファイルを置き換える。
 
 ## US-102
 
@@ -67,6 +70,9 @@
 2. **Given** stateまたはartifactが不正・破損している
    **When** `pixi-eden hook bash|zsh`を実行する
    **Then** stdoutへ何も出力せず非0で終了し、親shellを部分変更しない。
+3. **Given** hookを評価したshellが動作している
+   **When** そのshellの内外から`pixi-eden uninstall`または`install`を実行する
+   **Then** 使用中として拒否し、shellの終了後は追加の操作なしで実行できる。
 
 ## US-104
 
@@ -84,10 +90,10 @@
 
 1. **Given** PixiEdenがインストール済みである
    **When** 空白・空文字・引用符を含む引数で`pixi-eden run`を実行する
-   **Then** 引数配列がそのまま渡され、TTYなしでも実行でき、子プロセスの終了コードまたは`128 + signal`が返される。
+   **Then** 引数配列がそのまま渡され、TTYなしでも実行でき、子プロセスの終了コードまたは`128 + signal`が返される。SIGTERMとSIGHUPは子プロセスへ転送される。
 2. **Given** `pixi-eden run`が実行中である
    **When** leaseディレクトリを確認する
-   **Then** 実行中のみlive leaseが登録され、終了時に解放される。
+   **Then** 実行中のみlive leaseが登録され、終了時に解放される。複数の`run`を同時に実行できる。
 
 ## US-105
 
@@ -126,13 +132,13 @@ NFSホームを使う開発者として、高I/Oデータをhost-localへ隔離�
 
 1. **Given** NFS modeで`eden-home`が未導入である
    **When** `pixi-eden install --home-mode nfs --local-home <PATH>`を実行する
-   **Then** partial installは成功し導入手順を警告表示するが、`shell` / `run`は`eden-home`導入・初期化まで失敗する。
+   **Then** installは成功して導入手順を表示するが、`shell` / `run`は`eden-home`導入・初期化まで失敗する。
 2. **Given** `eden-home init --local-home <PATH>`を実行する
    **When** account homeにシェル設定ファイルが存在する
    **Then** 8対象ファイルのみが`$XDG_DATA_HOME/eden-home/source`へシードされ、`init.json`、`chezmoi`永続state、キャッシュはlocal home外（NFS側）へ配置されない。symlinkやspecial fileは拒否される。
 3. **Given** `pixi-eden run` / `shell`をNFS modeで実行する
    **When** `eden-home apply --result-file`が`conflict`を返す
-   **Then** 警告を出して前回適用済みdotfilesでruntimeを継続する。一方`safety-failure`や`chezmoi`破損（`external-failure`）ではruntimeを開始せず停止する。
+   **Then** 既存ファイルを残し、警告を出してruntimeを継続する。一方`safety-failure`や`chezmoi`破損（`external-failure`）ではruntimeを開始せず停止する。
 
 ## US-107
 
@@ -148,9 +154,9 @@ NFSホームを使う開発者として、高I/Oデータをhost-localへ隔離�
 
 ### Acceptance Criteria
 
-1. **Given** 改変済みartifact、live lease、unknown lease、PID再利用疑いlease、またはアクティブruntimeがある
+1. **Given** 改変済みartifact、live lease、unknown lease、またはアクティブruntimeがある
    **When** `pixi-eden uninstall --yes`を実行する
-   **Then** 削除を拒否し、対象ファイルを変更しない。verified stale leaseのみ`--force-stale-lease LEASE_ID`と確認（非対話時は`--yes`併用）で単一復旧できる。
+   **Then** 削除を拒否し、対象ファイルを変更しない。同じmachineで終了を証明できるleaseは自動回収する。別hostや別containerのleaseは、利用者がprocessの終了を確認したうえで`--force-stale-lease LEASE_ID`（非対話時は`--yes`併用）により1件ずつ回収できる。live leaseは回収できない。
 2. **Given** NFSにvalidなpeerホストが残っている
    **When** 1台目で`pixi-eden uninstall --yes`を実行する
    **Then** 自ホストのlocal payloadと`machines/<host>`だけを削除し、共有launcher・リリース・peerの稼働を保持する。
@@ -222,13 +228,13 @@ NFS共有ホームを使う開発者として、2台目以降が共有リリー�
 
 1. **Given** ホストAがNFS共有リリースをpublish済みである
    **When** ホストBが異なる`local_home`で共有launcherから`install`を実行する
-   **Then** 検証済みimmutableリリースを再利用してlocal payloadを構築し、stable dispatcherを壊さない。
+   **Then** 検証済みimmutableリリースを再利用してlocal payloadを構築し、共有launcherを壊さない。
 2. **Given** shared `current`が新しいversionへ更新されている
    **When** 未更新ホストで`version`、`status`、`run`を実行する
    **Then** shared/localの不一致を表示・警告し、自動更新せず検証済みlocal payloadで稼働を続ける。
 3. **Given** 別ホストが旧リリースでlive leaseを保持している
    **When** `pixi-eden prune --keep 0 --yes`を実行する
-   **Then** peerのlocal pathを自ホストでstatせずにpeer stateを検証し、live lease使用中のリリースを保護する。lease解放後はquarantine経由で削除する。
+   **Then** peerのlocal pathを自ホストでstatせずにpeer stateを検証し、live lease使用中のリリースを保護する。lease解放後は削除できる。
 4. **Given** クロスホストlock競合またはNFS通信断が発生している
    **When** `prune`や`uninstall`を実行する
    **Then** fail-closedで停止し、共有・ローカル資源を誤削除しない。

@@ -3,15 +3,11 @@
 set -Eeuo pipefail
 umask 022
 
-readonly PIXI_EDEN_VERSION="${PIXI_EDEN_VERSION:-${PIXIED_RUST_VERSION:-0.10.0}}"
-readonly PIXI_EDEN_RELEASE_BASE="${PIXI_EDEN_RELEASE_BASE:-${PIXIED_RUST_RELEASE_BASE:-https://github.com/arkbig/pixied/releases/download/v${PIXI_EDEN_VERSION}}}"
-readonly PIXI_EDEN_TEMP_ROOT="${TMPDIR:-/tmp}/pixi-eden-install.$$"
-PIXI_EDEN_ARCH="$(uname -m)"
-readonly PIXI_EDEN_ARCH
 INSTALL_COMPLETE=0
-INSTALL_STAGE=()
-INSTALL_PROMOTED=()
-INSTALL_PROMOTED_INODES=()
+INSTALL_WORK=
+INSTALL_STAGED=()
+INSTALL_PUBLISHED=()
+INSTALL_BACKUPS=()
 
 # @description Print an installer error and terminate.
 # @arg $1 string The error message.
@@ -22,128 +18,166 @@ install_die() {
     exit 1
 }
 
-# @description Download a release artifact with curl.
-# @arg $1 string The artifact name.
-# @stdout The downloaded file path.
-# @exitcode 0 When the download succeeds.
-# @exitcode 1 When curl fails.
-install_download() {
-    local name=$1 destination="$PIXI_EDEN_TEMP_ROOT/$1"
-    curl -fsSL \
-        "${PIXI_EDEN_RELEASE_BASE}/${name}" \
-        -o "$destination"
-    printf '%s\n' "$destination"
-}
-
-# @description Verify an artifact against its release checksum file.
-# @arg $1 string The artifact path.
-# @arg $2 string The checksum file path.
-# @exitcode 0 When the checksum matches.
-# @exitcode 1 When verification fails.
-install_verify_checksum() {
-    local artifact=$1 checksum=$2
-    (
-        cd "$(dirname "$artifact")"
-        sha256sum -c "$checksum"
-    )
-}
-
-# @description Stage a verified binary in the managed bin directory.
-# @arg $1 string The verified source path.
-# @arg $2 string The final destination path.
-# @set INSTALL_STAGE Adds the staged path.
-# @exitcode 0 When staging succeeds.
-# @exitcode 1 When the destination cannot be safely staged.
-install_stage() {
-    local source=$1 destination=$2 temporary
-    if [ -e "$destination" ] || [ -L "$destination" ]; then
-        install_die "destination already exists: $destination"
-    fi
-    temporary="${destination}.tmp.$$"
-    cp "$source" "$temporary"
-    chmod 0755 "$temporary"
-    INSTALL_STAGE+=("$temporary")
-}
-
-# @description Atomically publish one staged binary and track its inode for rollback.
-# @arg $1 string The staged source path.
-# @arg $2 string The destination path.
-# @set INSTALL_PROMOTED Adds the promoted destination path.
-# @set INSTALL_PROMOTED_INODES Adds the promoted inode identifier.
-# @exitcode 0 When publication succeeds.
-# @exitcode 1 When the destination cannot be safely published.
-install_promote() {
-    local source=$1 destination=$2 inode
-    inode=$(stat -c '%d:%i' "$source")
-    ln -- "$source" "$destination"
-    INSTALL_PROMOTED+=("$destination")
-    INSTALL_PROMOTED_INODES+=("$inode")
-    [ "$(stat -c '%d:%i' "$destination")" = "$inode" ] ||
-        install_die "destination inode changed during promotion: $destination"
-}
-
-# @description Determine the release target tuple for the current host.
+# @description Print the release target tuple of the current host.
 # @stdout The target tuple.
-# @exitcode 0 On supported x86_64 Linux.
+# @exitcode 0 On x86_64 Linux.
 # @exitcode 1 On an unsupported OS or CPU.
 install_target() {
-    [ "$(uname -s)" = Linux ] ||
-        install_die "only x86_64 Linux is supported"
-    case "$PIXI_EDEN_ARCH" in
-    x86_64 | amd64) printf 'x86_64-unknown-linux-gnu\n' ;;
-    *) install_die "unsupported CPU: $PIXI_EDEN_ARCH" ;;
+    case "$(uname -s) $(uname -m)" in
+    'Linux x86_64' | 'Linux amd64') printf 'x86_64-unknown-linux-gnu\n' ;;
+    *) install_die "only x86_64 Linux is supported" ;;
     esac
 }
 
-# @description Roll back promoted files on failure and remove temporary staging files.
-# @exitcode 0 Always after cleanup is attempted.
-install_cleanup() {
-    local index destination inode
-    if [ "$INSTALL_COMPLETE" -ne 1 ]; then
-        for ((index = 0; index < ${#INSTALL_PROMOTED[@]}; index++)); do
-            destination=${INSTALL_PROMOTED[$index]}
-            inode=${INSTALL_PROMOTED_INODES[$index]}
-            if [ "$(stat -c '%d:%i' "$destination" 2>/dev/null || true)" = "$inode" ]; then
-                rm -f -- "$destination"
-            fi
-        done
+# @description Print the URL that holds the release artifacts.
+# @stdout PIXI_EDEN_RELEASE_BASE, the release of PIXI_EDEN_VERSION, or the latest release.
+# @exitcode 0 Always.
+install_release_base() {
+    local releases=https://github.com/arkbig/pixi-eden/releases
+    if [ -n "${PIXI_EDEN_RELEASE_BASE:-}" ]; then
+        printf '%s\n' "$PIXI_EDEN_RELEASE_BASE"
+    elif [ -n "${PIXI_EDEN_VERSION:-}" ]; then
+        printf '%s/download/v%s\n' "$releases" "${PIXI_EDEN_VERSION#v}"
+    else
+        printf '%s/latest/download\n' "$releases"
     fi
-    for destination in "${INSTALL_STAGE[@]}"; do
-        rm -f -- "$destination"
-    done
-    rm -rf -- "$PIXI_EDEN_TEMP_ROOT"
 }
 
-trap install_cleanup EXIT
+# @description Download one binary into the work directory and verify its checksum.
+# @arg $1 string The URL that holds the release artifacts.
+# @arg $2 string The artifact name.
+# @exitcode 0 When the verified artifact is executable in the work directory.
+# @exitcode 1 When the download or the verification fails.
+install_fetch() {
+    local base=$1 artifact=$2 expected actual
+    curl -fsSL "$base/$artifact" -o "$INSTALL_WORK/$artifact" ||
+        install_die "could not download $base/$artifact"
+    curl -fsSL "$base/$artifact.sha256" -o "$INSTALL_WORK/$artifact.sha256" ||
+        install_die "could not download $base/$artifact.sha256"
+    read -r expected _ <"$INSTALL_WORK/$artifact.sha256" || true
+    actual=$(sha256sum <"$INSTALL_WORK/$artifact")
+    [ "${actual%% *}" = "$expected" ] ||
+        install_die "checksum mismatch: $artifact"
+    chmod 0755 "$INSTALL_WORK/$artifact"
+}
 
-account_home=${HOME:-}
-[ -n "$account_home" ] ||
-    install_die 'HOME is not set'
-command_bin=${XDG_BIN_HOME:-$account_home/.local/bin}
-target=$(install_target)
-mkdir -p -- "$PIXI_EDEN_TEMP_ROOT" "$command_bin"
+# @description Print the version a binary reports for itself.
+# @arg $1 string The binary path.
+# @arg $2 string The program name the binary must report.
+# @stdout The version.
+# @exitcode 0 When the binary identifies itself as the program.
+# @exitcode 1 Otherwise.
+install_version_of() {
+    local output name version
+    output=$("$1" --version </dev/null 2>/dev/null) || return 1
+    read -r name version _ <<<"$output"
+    [ "$name" = "$2" ] && [ -n "$version" ] || return 1
+    printf '%s\n' "$version"
+}
 
-downloads=()
-staged=()
-destinations=()
-for binary in pixi-eden eden-home; do
-    artifact="${binary}-${target}"
-    downloaded=$(install_download "$artifact")
-    checksum=$(install_download "${artifact}.sha256")
-    install_verify_checksum "$downloaded" "$checksum"
-    downloads+=("$downloaded")
-    destinations+=("$command_bin/$binary")
-done
+# @description Refuse a destination that is occupied by anything but an earlier installation.
+# @arg $1 string The destination path.
+# @arg $2 string The program name.
+# @exitcode 0 When the destination is free or holds the user's own copy of the program.
+# @exitcode 1 Otherwise.
+install_check_destination() {
+    local destination=$1 name=$2
+    if [ ! -e "$destination" ] && [ ! -L "$destination" ]; then
+        return 0
+    fi
+    if [ -L "$destination" ] || [ ! -f "$destination" ] || [ ! -O "$destination" ] ||
+        ! install_version_of "$destination" "$name" >/dev/null; then
+        install_die "$destination exists and is not $name; move it away and run the installer again"
+    fi
+}
 
-for index in "${!downloads[@]}"; do
-    install_stage "${downloads[$index]}" "${destinations[$index]}"
-    staged+=("${INSTALL_STAGE[-1]}")
-done
+# @description Atomically publish one staged binary, keeping the file it replaces for rollback.
+# @arg $1 string The staged path in the destination directory.
+# @arg $2 string The destination path.
+# @set INSTALL_PUBLISHED Adds the destination path.
+# @set INSTALL_BACKUPS Adds the path of the replaced file, or an empty string.
+# @exitcode 0 When the destination holds the staged binary.
+# @exitcode 1 When publication fails.
+install_publish() {
+    local staged=$1 destination=$2 backup=
+    if [ -e "$destination" ]; then
+        backup="$staged.previous"
+        cp -p -- "$destination" "$backup"
+    fi
+    INSTALL_PUBLISHED+=("$destination")
+    INSTALL_BACKUPS+=("$backup")
+    mv -fT -- "$staged" "$destination"
+}
 
-for index in "${!staged[@]}"; do
-    install_promote "${staged[$index]}" "${destinations[$index]}"
-done
+# @description Restore the previous binaries after a failure and remove temporary files.
+# @exitcode 0 Always.
+install_cleanup() {
+    local index
+    for index in "${!INSTALL_PUBLISHED[@]}"; do
+        if [ "$INSTALL_COMPLETE" -eq 1 ]; then
+            [ -z "${INSTALL_BACKUPS[$index]}" ] || rm -f -- "${INSTALL_BACKUPS[$index]}"
+        elif [ -n "${INSTALL_BACKUPS[$index]}" ]; then
+            mv -fT -- "${INSTALL_BACKUPS[$index]}" "${INSTALL_PUBLISHED[$index]}" ||
+                printf '[pixi-eden-install] ERROR restore %s from %s\n' \
+                    "${INSTALL_PUBLISHED[$index]}" "${INSTALL_BACKUPS[$index]}" >&2
+        else
+            rm -f -- "${INSTALL_PUBLISHED[$index]}"
+        fi
+    done
+    [ "${#INSTALL_STAGED[@]}" -eq 0 ] || rm -f -- "${INSTALL_STAGED[@]}"
+    [ -z "$INSTALL_WORK" ] || rm -rf -- "$INSTALL_WORK"
+}
 
-INSTALL_COMPLETE=1
-printf 'Installed pixi-eden and eden-home %s into %s\n' \
-    "$PIXI_EDEN_VERSION" "$command_bin"
+# @description Install or update both binaries of one release, or change nothing.
+# @stdout The installed version and the next step.
+# @exitcode 0 When both binaries are installed.
+# @exitcode 1 When any step fails.
+install_main() {
+    local command_bin target base version name index staged updating=0
+    local binaries=(pixi-eden eden-home)
+
+    [ -n "${HOME:-}" ] || install_die 'HOME is not set'
+    command_bin=${XDG_BIN_HOME:-$HOME/.local/bin}
+    [[ $command_bin = /* ]] || install_die "XDG_BIN_HOME must be an absolute path: $command_bin"
+    target=$(install_target)
+    base=$(install_release_base)
+    for name in "${binaries[@]}"; do
+        install_check_destination "$command_bin/$name" "$name"
+    done
+    [ ! -e "$command_bin/pixi-eden" ] || updating=1
+
+    trap install_cleanup EXIT
+    INSTALL_WORK=$(mktemp -d "${TMPDIR:-/tmp}/pixi-eden-install.XXXXXX")
+    for name in "${binaries[@]}"; do
+        install_fetch "$base" "$name-$target"
+    done
+    version=$(install_version_of "$INSTALL_WORK/pixi-eden-$target" pixi-eden) ||
+        install_die 'the downloaded pixi-eden does not run on this host'
+    [ "$(install_version_of "$INSTALL_WORK/eden-home-$target" eden-home)" = "$version" ] ||
+        install_die "the release does not provide eden-home $version"
+
+    mkdir -p -- "$command_bin"
+    for name in "${binaries[@]}"; do
+        staged=$(mktemp "$command_bin/.$name.XXXXXX")
+        INSTALL_STAGED+=("$staged")
+        cat -- "$INSTALL_WORK/$name-$target" >"$staged"
+        chmod 0755 "$staged"
+    done
+    for index in "${!binaries[@]}"; do
+        install_publish "${INSTALL_STAGED[$index]}" "$command_bin/${binaries[$index]}"
+    done
+    INSTALL_COMPLETE=1
+
+    printf 'Installed pixi-eden and eden-home %s into %s\n' "$version" "$command_bin"
+    case ":${PATH:-}:" in
+    *":$command_bin:"*) ;;
+    *) printf 'Add %s to PATH to run them by name.\n' "$command_bin" ;;
+    esac
+    if [ "$updating" -eq 1 ]; then
+        printf 'Next: %s/pixi-eden install --reinstall-mode merge\n' "$command_bin"
+    else
+        printf 'Next: %s/pixi-eden install\n' "$command_bin"
+    fi
+}
+
+install_main

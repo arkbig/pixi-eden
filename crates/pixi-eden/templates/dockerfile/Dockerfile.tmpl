@@ -1,9 +1,10 @@
 # Build context: the project root containing the Pixi definition.
-# The source is not copied into the image; mount it at /workspace:
+# The final image contains only the environment; mount the source at /workspace:
 #   docker build -t my-ci -f Dockerfile .
 #   docker run --rm -v "$PWD":/workspace --user "$(id -u):$(id -g)" my-ci run-tests-command
 
-# Override the Pixi version: --build-args PIXI_VERSION=<version>
+# Select another Pixi environment: --build-arg PIXI_ENVIRONMENT_NAME=<name>
+# Override the Pixi version: --build-arg PIXI_VERSION=<version>
 @@PIXI_VERSION_ARG@@
 
 # -----------------------------------------------------------------------------
@@ -23,7 +24,7 @@ WORKDIR /workspace
 
 RUN mkdir -p "$PIXI_HOME" && \
     pixi config set --global detached-environments "$PIXI_HOME/envs" && \
-    @@INSTALL_COMMAND@@ && \
+    @@INSTALL_COMMAND@@ -e "$PIXI_ENVIRONMENT_NAME" && \
     environment_prefix=$(find "$PIXI_HOME/envs" -mindepth 3 -maxdepth 3 -type d -path "*/envs/$PIXI_ENVIRONMENT_NAME" -print -quit) && \
     : "${environment_prefix:?Pixi $PIXI_ENVIRONMENT_NAME environment was not installed}" && \
     mkdir -p "$environment_prefix/bin" && \

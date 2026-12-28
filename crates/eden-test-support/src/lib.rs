@@ -1,7 +1,8 @@
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
@@ -63,18 +64,7 @@ impl TestContext {
     pub fn fake_command(&self, name: &str, body: &str) -> PathBuf {
         assert_safe_relative_path(Path::new(name));
         let path = self.fake_bin.join(name);
-        fs::write(&path, format!("#!/usr/bin/env bash\nset -eu\n{body}\n"))
-            .expect("write fake command");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut permissions = fs::metadata(&path)
-                .expect("read fake command metadata")
-                .permissions();
-            permissions.set_mode(0o700);
-            fs::set_permissions(&path, permissions).expect("make fake command executable");
-        }
+        write_executable(&path, format!("#!/usr/bin/env bash\nset -eu\n{body}\n"));
         path
     }
 
@@ -100,6 +90,30 @@ impl Drop for TestContext {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).expect("remove isolated test directory");
     }
+}
+
+/// Write a program that can be executed right away, creating its parent directories.
+///
+/// A child process does the writing: a descriptor open for writing in this process could leak
+/// into a child forked by a concurrent test, and executing the file would then fail as busy.
+pub fn write_executable(path: &Path, contents: impl AsRef<[u8]>) {
+    let mut writer = Command::new("sh")
+        .args([
+            "-ec",
+            "mkdir -p -- \"${1%/*}\"; cat >\"$1\"; chmod 755 -- \"$1\"",
+            "sh",
+        ])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start executable writer");
+    writer
+        .stdin
+        .take()
+        .expect("executable writer input")
+        .write_all(contents.as_ref())
+        .expect("write executable");
+    assert!(writer.wait().expect("wait for executable writer").success());
 }
 
 fn assert_safe_relative_path(path: &Path) {

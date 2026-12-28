@@ -61,7 +61,8 @@ flowchart LR
 1. 利用者が`install.sh`でSHA-256検証済みの`pixi-eden`と`eden-home`を配置する。
 2. 利用者が`pixi-eden install`を実行する。
 3. PixiEdenが専用Pixi（`0.87.0`）とdirenv（`2.38.2`）をSHA-256検証付きで導入し、runtime artifactとversion付き`state.json`をatomic transactionで確定する。
-4. 旧Bash版（`pixied`）を検出した場合は警告のみを出し、旧ファイルは一切変更しない。
+4. 更新時は、利用者が`install.sh`を再実行した後に`pixi-eden install --reinstall-mode merge`を実行する。それまでは従来のpayloadで動作を続ける。
+5. 管理ファイルが変更または削除された場合は、`pixi-eden install --reinstall-mode initialize`で修復する。
 
 ### UC-02
 
@@ -78,7 +79,8 @@ Bash/zsh起動時のhookを設定する。
 1. シェルがhook出力を評価する。
 2. `HOME`、`PIXI_HOME`、`PIXI_CACHE_DIR`、`PIXI_NO_PATH_UPDATE=1`、`PATH`、`PIXI_EDEN_ACTIVE_RUNTIME=1`、`PIXI_EDEN_STATE_FILE`が設定される。
 3. 対話シェルかつ`direnv`が利用可能な場合、`direnv hook bash|zsh`が評価される。
-4. state検証に失敗した場合はstdoutへ何も出さず非0終了し、親シェルを部分変更しない。
+4. 評価したシェルが終了するまで、runtimeを使用中とするleaseを保持する。
+5. state検証に失敗した場合はstdoutへ何も出さず非0終了する。評価時にleaseを取得できない場合は警告だけを出す。どちらも親シェルを部分変更しない。
 
 ### UC-04
 
@@ -101,7 +103,7 @@ Bash/zsh起動時のhookを設定する。
 NFSホームと`eden-home`で開発する。
 
 1. 利用者がmachine-localディレクトリを事前作成し、`pixi-eden install --home-mode nfs --local-home <PATH>`を実行する。
-2. PixiEdenがhost-local payload・`PIXI_HOME`・キャッシュをlocal home側へ、machine state・shared immutable release・`current.json`・stable dispatcherをaccount home側へ分離配置する。
+2. PixiEdenがhost-local payload・`PIXI_HOME`・キャッシュをlocal home側へ、machine state・shared immutable release・`current.json`・共有launcherをaccount home側へ分離配置する。
 3. 利用者が`eden-home init --local-home <PATH>`を実行し、account homeの既存シェル設定8ファイルを`$XDG_DATA_HOME/eden-home/source`へ初回シードする。`init.json`、`chezmoi`永続state、キャッシュはlocal home配下に置く。
 4. `pixi-eden shell` / `run`開始時に`eden-home apply`が実行され、dotfilesがlocal homeへ反映される。
 
@@ -111,8 +113,8 @@ NFSホームと`eden-home`で開発する。
 
 1. 利用者が`pixi-eden uninstall`を実行する（アクティブruntime内からは拒否）。
 2. PixiEdenがstate・canonical path・owner・hash・generation・lease・Pixi Global exposureを検証する。
-3. 検証済み管理ファイルだけをquarantine経由で削除する。中断しても再実行で安全に再開できる。
-4. NFS modeでは`load_peer`で他ホストのpeer stateを検証し、peerが残る場合は共有資源を保持し、最後のvalidホストだけが共有dispatcherと`pixi-eden-nfs`を整理する。
+3. すべてのファイルを検証してから、削除対象をmanifestへ記録し、検証済みファイルだけを削除する。中断しても再実行で再開できる。Pixiが作ったpackageやcacheは残し、その場所を表示する。
+4. NFS modeでは`load_peer`で他ホストのpeer stateを検証し、peerが残る場合は共有資源を保持し、最後のvalidホストだけが共有launcherと`pixi-eden-nfs`を整理する。
 
 ### UC-08
 
@@ -138,4 +140,4 @@ Pixi Globalコマンドを公開・解除する。
 1. 利用者が`pixi-eden status`および`pixi-eden version`でstate健全性、artifactハッシュ、外部ツールversion、lease分類、shared/localリリースとdrift、および`eden-home`状態を読み取り専用で確認する。
 2. 2台目のNFSホストは`pixi-eden install`で検証済みshared `current`を再利用してlocal payloadを構築する。
 3. shared release更新後、未更新ホストは自動更新せずdrift警告付きで検証済みlocal payloadを継続利用し、明示的な`install`で更新する。
-4. 利用者が`pixi-eden prune --keep N --yes`を実行すると、`current`、保持数、live peer leaseを保護したうえで未使用immutableリリースをquarantine削除する。
+4. 利用者が`pixi-eden prune --keep N --yes`を実行すると、`current`、保持数、live peer leaseを保護したうえで未使用のimmutableリリースを削除する。

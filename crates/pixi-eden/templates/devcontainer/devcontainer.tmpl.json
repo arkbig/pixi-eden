@@ -4,6 +4,8 @@
         "compose.yaml",
         "compose.override.yaml"
     ],
+    // Personal overrides are not committed, so a fresh clone starts with an empty file.
+    "initializeCommand": "test -e .devcontainer/compose.override.yaml || printf 'services: {}\\n' >.devcontainer/compose.override.yaml",
     "service": "app",
     "workspaceFolder": "/workspace",
     "mounts": [

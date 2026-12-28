@@ -2,12 +2,15 @@ use std::fmt;
 use std::process::ExitStatus;
 
 pub mod atomic;
+pub mod environment;
 pub mod lease;
 pub mod lock;
+pub mod machine;
+pub mod process;
+pub mod prompt;
 pub mod safe_fs;
 pub mod state;
 
-pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILURE: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 
@@ -17,14 +20,13 @@ pub enum ErrorKind {
     Usage,
     System,
     External,
-    NotImplemented,
 }
 
 impl ErrorKind {
     pub const fn exit_code(self) -> i32 {
         match self {
             Self::Usage => EXIT_USAGE,
-            Self::User | Self::System | Self::External | Self::NotImplemented => EXIT_FAILURE,
+            Self::User | Self::System | Self::External => EXIT_FAILURE,
         }
     }
 
@@ -34,7 +36,6 @@ impl ErrorKind {
             Self::Usage => "usage error",
             Self::System => "system error",
             Self::External => "external command error",
-            Self::NotImplemented => "not implemented",
         }
     }
 }
@@ -53,13 +54,6 @@ impl AppError {
             message: message.into(),
             exit_code_override: None,
         }
-    }
-
-    pub fn not_implemented(command: impl fmt::Display) -> Self {
-        Self::new(
-            ErrorKind::NotImplemented,
-            format!("{command} is not implemented yet"),
-        )
     }
 
     pub fn usage(message: impl Into<String>) -> Self {
@@ -101,6 +95,28 @@ impl std::error::Error for AppError {}
 
 pub type AppResult<T = ()> = Result<T, AppError>;
 
+/// Combine an operation with the cleanup that must follow it, reporting both failures.
+pub fn finish_with<T, E: fmt::Display>(
+    result: AppResult<T>,
+    cleanup: Result<(), E>,
+    cleanup_name: &str,
+) -> AppResult<T> {
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(cleanup)) => Err(AppError::new(
+            ErrorKind::System,
+            format!("the operation completed, but {cleanup_name} failed: {cleanup}"),
+        )),
+        (Err(mut original), Err(cleanup)) => {
+            original.message = format!(
+                "{}; {cleanup_name} also failed: {cleanup}",
+                original.message
+            );
+            Err(original)
+        }
+    }
+}
+
 pub fn child_exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| {
         #[cfg(unix)]
@@ -129,8 +145,19 @@ mod tests {
         assert_eq!(ErrorKind::User.exit_code(), EXIT_FAILURE);
         assert_eq!(ErrorKind::System.exit_code(), EXIT_FAILURE);
         assert_eq!(ErrorKind::External.exit_code(), EXIT_FAILURE);
-        assert_eq!(ErrorKind::NotImplemented.exit_code(), EXIT_FAILURE);
         assert_eq!(ErrorKind::Usage.exit_code(), EXIT_USAGE);
+    }
+
+    #[test]
+    fn finish_with_keeps_the_original_failure_and_reports_the_cleanup() {
+        let failed = || AppError::new(ErrorKind::System, "unlock");
+        assert_eq!(finish_with(Ok(1), Ok::<(), AppError>(()), "x").unwrap(), 1);
+        assert!(finish_with(Ok(1), Err(failed()), "x").is_err());
+
+        let error = finish_with::<(), _>(Err(AppError::usage("bad")), Err(failed()), "x");
+        let error = error.unwrap_err();
+        assert_eq!(error.exit_code(), EXIT_USAGE);
+        assert!(error.message().contains("bad") && error.message().contains("unlock"));
     }
 
     #[test]

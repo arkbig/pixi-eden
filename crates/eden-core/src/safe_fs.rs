@@ -138,7 +138,7 @@ pub fn validate_absolute_path(path: &Path) -> Result<(), SafeFsError> {
     Ok(())
 }
 
-pub fn canonicalize(path: &Path) -> Result<PathBuf, SafeFsError> {
+pub(crate) fn canonicalize(path: &Path) -> Result<PathBuf, SafeFsError> {
     validate_absolute_path(path)?;
     path.canonicalize().map_err(|source| SafeFsError::Io {
         action: "canonicalize",
@@ -204,6 +204,42 @@ pub fn validate_owned_regular_file(path: &Path) -> Result<PathBuf, SafeFsError> 
     Ok(canonical)
 }
 
+/// Report whether anything, including a dangling symlink, occupies the path.
+pub fn path_is_occupied(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Read an owned regular file without following symlinks.
+pub fn read_owned_file(path: &Path) -> Result<Vec<u8>, SafeFsError> {
+    use std::io::Read;
+
+    let (parent, name) = split_path(path)?;
+    let mut contents = Vec::new();
+    DirectoryHandle::open(parent)?
+        .open_regular_file(name)?
+        .read_to_end(&mut contents)
+        .map_err(|source| SafeFsError::Io {
+            action: "read",
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(contents)
+}
+
+/// Split an absolute path into its parent directory and its final component.
+pub(crate) fn split_path(path: &Path) -> Result<(&Path, &Path), SafeFsError> {
+    validate_absolute_path(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid_path(path, "path has no parent"))?;
+    let name = path
+        .file_name()
+        .map(Path::new)
+        .ok_or_else(|| invalid_path(path, "path has no file name"))?;
+    validate_single_component(name)?;
+    Ok((parent, name))
+}
+
 pub fn filesystem_kind(path: &Path) -> Result<FilesystemKind, SafeFsError> {
     validate_absolute_path(path)?;
     let stat = statfs(path).map_err(|source| SafeFsError::Io {
@@ -224,6 +260,12 @@ pub fn validate_nfs_local_home(
         return Err(SafeFsError::Conflict {
             path: local_home,
             reason: "local home must differ from account home",
+        });
+    }
+    if stat_without_symlinks(&local_home)?.st_mode & 0o002 != 0 {
+        return Err(SafeFsError::UnsafePermissions {
+            path: local_home,
+            required: "a local home that other users cannot write to",
         });
     }
     match filesystem_kind(&local_home)? {
@@ -322,7 +364,7 @@ impl DirectoryHandle {
         })
     }
 
-    pub fn canonical_path(&self) -> &Path {
+    pub(crate) fn canonical_path(&self) -> &Path {
         &self.canonical
     }
 
@@ -375,7 +417,7 @@ fn invalid_path(path: &Path, reason: &'static str) -> SafeFsError {
     }
 }
 
-pub fn validate_single_component(path: &Path) -> Result<(), SafeFsError> {
+pub(crate) fn validate_single_component(path: &Path) -> Result<(), SafeFsError> {
     let mut components = path.components();
     let Some(Component::Normal(_)) = components.next() else {
         return Err(invalid_path(path, "expected one normal path component"));
@@ -386,7 +428,7 @@ pub fn validate_single_component(path: &Path) -> Result<(), SafeFsError> {
     Ok(())
 }
 
-pub fn stat_without_symlinks(path: &Path) -> Result<Stat, SafeFsError> {
+pub(crate) fn stat_without_symlinks(path: &Path) -> Result<Stat, SafeFsError> {
     statat(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW).map_err(|source| SafeFsError::Io {
         action: "inspect without following symlinks",
         path: path.to_path_buf(),
@@ -406,7 +448,7 @@ fn validate_owner(path: &Path, stat: &Stat) -> Result<(), SafeFsError> {
     Ok(())
 }
 
-pub fn same_inode(left: &Stat, right: &Stat) -> bool {
+pub(crate) fn same_inode(left: &Stat, right: &Stat) -> bool {
     left.st_dev == right.st_dev && left.st_ino == right.st_ino
 }
 
@@ -522,6 +564,12 @@ mod tests {
             local_home
         );
         assert!(validate_nfs_local_home(context.home(), context.home()).is_err());
+
+        std::fs::set_permissions(&local_home, PermissionsExt::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            validate_nfs_local_home(context.home(), &local_home),
+            Err(SafeFsError::UnsafePermissions { .. })
+        ));
     }
 
     #[test]

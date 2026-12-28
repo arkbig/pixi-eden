@@ -43,8 +43,8 @@ struct InitArgs {
 
 #[derive(Debug, Args)]
 struct ApplyArgs {
-    /// Override the local home recorded during initialization.
-    #[arg(long, value_name = "PATH", hide = true)]
+    /// Initialized machine-local home, HOME by default.
+    #[arg(long, value_name = "PATH")]
     local_home: Option<PathBuf>,
     /// Atomically record the structured apply result for pixi-eden integration.
     #[arg(long, value_name = "PATH", hide = true)]
@@ -59,8 +59,8 @@ struct ApplyArgs {
 
 #[derive(Debug, Args)]
 struct StatusArgs {
-    /// Override the local home containing initialization state.
-    #[arg(long, value_name = "PATH", hide = true)]
+    /// Initialized machine-local home, HOME by default.
+    #[arg(long, value_name = "PATH")]
     local_home: Option<PathBuf>,
 }
 

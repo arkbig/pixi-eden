@@ -33,14 +33,14 @@ PixiEdenは、共有または低速なhomeを使う非特権ユーザーでも�
 - バイナリ埋め込みテンプレートによるプロジェクト連携生成（`direnv`、`devcontainer`、`dockerfile`）
 - 検証済みPixi GlobalコマンドおよびDocker CLIプラグインの公開・解除（`expose` / `unexpose`）
 - 読み取り専用診断（`status`、`version`）およびNFS共有リリース整理（`prune`）
-- 所有境界・ハッシュ・lease検証とquarantineによる安全な`uninstall`
+- 所有境界・ハッシュ・leaseを検証する安全な`uninstall`
 
 ### 対象外
 
 - macOSおよびWindows（OS境界のみ分離し、初回対応範囲に含めない）
 - システム全体へのPixiや開発ツールの導入
 - Bash/zsh以外のshell hook
-- 既存のPixi、`PIXI_HOME`、Pixi Global環境、shell設定、旧Bash版（`pixied`）資源の自動変更・削除
+- 既存のPixi、`PIXI_HOME`、Pixi Global環境、shell設定の自動変更・削除
 - home全体、credential、`.config`全体、Pixi cache、machine-local payload、短時間lock、実行中leaseの共有
 - `pixi-eden status`のJSON出力およびcondaパッケージ配布（初回スコープ外）
 
@@ -51,15 +51,15 @@ PixiEdenは、共有または低速なhomeを使う非特権ユーザーでも�
 - 対応するx86_64 Linux環境で、非特権ユーザーの権限だけで専用runtimeをインストールして利用できる。
 - Bashまたはzsh hookの評価後、専用の`HOME`、`PIXI_HOME`、`PIXI_CACHE_DIR`、`PIXI_NO_PATH_UPDATE=1`、`PATH`が有効になり、既存Pixi環境を参照しない。
 - `pixi-eden run <command...>`をTTYの有無にかかわらず引数配列のまま実行でき、終了status（signal終了は`128 + signal`）を呼び出し元へ返す。
-- NFS modeのdotfiles管理は`eden-home`と`chezmoi`へ委譲し、account homeに存在する8つのshell設定ファイルだけを初回シードし、永続stateとキャッシュはmachine-local home配下に限定する。`shell` / `run`は`eden-home apply --result-file`の結果に基づき、conflictは警告継続、安全性異常や`chezmoi`異常終了は起動停止とする。
+- NFS modeのdotfiles管理は`eden-home`と`chezmoi`へ委譲し、account homeに存在する8つのshell設定ファイルだけを初回シードし、永続stateとキャッシュはmachine-local home配下に限定する。`shell` / `run`は`eden-home apply --result-file`の結果に基づき、conflict（`eden-home`が管理していない既存ファイルを含む）は既存ファイルを残して警告継続、安全性異常や`chezmoi`異常終了は起動停止とする。
 - `pixi-eden generate direnv`で、direnvネイティブの`layout pixi`を使う`.envrc`を生成できる。未管理の既存`.envrc`は変更せず保護し、管理済み`.envrc`のmanaged blockのみidempotentに更新する。`generate direnv --force`はusage error（終了コード2）とする。`pixi.toml` / `pyproject.toml`および`pixi.lock`の更新時は手動の`direnv allow`を要求する。
 - `pixi-eden generate devcontainer`および`dockerfile`で、バイナリ埋め込みテンプレートから再現可能なコンテナ定義とルート`.dockerignore`を生成できる。既存ファイルに変更がある場合は既定でエラー停止し、`--force`で一世代`.bak`バックアップを作成し、既存`.bak`衝突時は上書きせず停止する。
 - `pixi-eden expose`はNFS modeで共有account home・symlink経由・NFSファイルシステム上の宛先を拒否し、host-localな代替先を案内する。`unexpose`は管理済みかつ未変更のexposureだけを削除し、Pixiパッケージは削除しない。
-- `pixi-eden uninstall`はstate・path・owner・hash・generation・leaseを検証し、所有資源だけをquarantine経由で削除する。NFSでは他ホストのvalidなpeer stateが存在する限り共有資源を保持し、最後のvalidホストだけが共有リリースを整理する。
+- `pixi-eden uninstall`はstate・path・owner・hash・generation・leaseを検証し、PixiEdenが導入したファイルだけを削除する。NFSでは他ホストのvalidなpeer stateが存在する限り共有資源を保持し、最後のvalidホストだけが共有リリースを整理する。
 
 ## 再現範囲
 
-machine間で共有または再現されるのは、PixiEdenの共有リリース・registry・stable dispatcher、固定外部ツールversion、プロジェクトの`pixi.toml` / `pyproject.toml`・`pixi.lock`、生成した連携ファイル、および`eden-home`の`$XDG_DATA_HOME/eden-home/source`である。machine-local payload、専用`PIXI_HOME`、キャッシュ、`chezmoi`永続stateとキャッシュ、実行中leaseは各machineのlocal領域へ分離する。
+machine間で共有または再現されるのは、PixiEdenの共有リリース・registry・launcher、固定外部ツールversion、プロジェクトの`pixi.toml` / `pyproject.toml`・`pixi.lock`、生成した連携ファイル、および`eden-home`の`$XDG_DATA_HOME/eden-home/source`である。machine-local payload、専用`PIXI_HOME`、キャッシュ、`chezmoi`永続stateとキャッシュ、実行中leaseは各machineのlocal領域へ分離する。
 
 ## 動作モードと権限
 
@@ -73,7 +73,7 @@ machine間で共有または再現されるのは、PixiEdenの共有リリー�
 専用環境を有効化したshell（`PIXI_EDEN_ACTIVE_RUNTIME=1`かつ`PIXI_EDEN_STATE_FILE`が設定された状態）からの管理操作では次を満たす。
 
 - AC-1: `PIXI_EDEN_STATE_FILE`が指す検証済みstate fileをidentityのsource of truthとし、`$HOME`（NFSではlocal homeへ切替済み）から再計算しない。
-- AC-2: アクティブruntime内からの破壊的管理操作（`uninstall`および`install --reinstall-mode initialize`）は拒否し、`--force-stale-lease`でも回避できない。
+- AC-2: アクティブruntime内からの`install`と`uninstall`は拒否し、`--force-stale-lease`でも回避できない。
 - AC-3: 読み取り専用操作（`status`、`version`）はアクティブruntime内でも`PIXI_EDEN_STATE_FILE`経由で検証済みstateを正しく参照できる。
 
 ## トレーサビリティ

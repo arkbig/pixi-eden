@@ -5,13 +5,16 @@ on:
   push:
     branches:
       - main
-      - feat/rust-migration
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  check:
+  gate:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +25,18 @@ jobs:
           components: clippy, rustfmt
 
       - name: Install shell tooling
-        run: sudo apt-get update && sudo apt-get install -y shellcheck shfmt
+        run: sudo apt-get update && sudo apt-get install -y shellcheck shfmt zsh
 
-      - name: Run fast verification gate
-        run: bash scripts/verify-release-gate.sh --mode fast
+      - name: Run the full verification gate
+        run: bash scripts/verify-release-gate.sh --mode full
+
+  minimum-rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the minimum supported Rust
+        uses: dtolnay/rust-toolchain@1.85.0
+
+      - name: Build with the minimum supported Rust
+        run: cargo check --workspace --all-targets --locked

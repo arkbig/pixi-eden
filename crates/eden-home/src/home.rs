@@ -1,29 +1,32 @@
 use crate::chezmoi::{ApplyFailureKind, Chezmoi};
-use eden_core::atomic::remove_verified_regular;
-use eden_core::atomic::{AtomicWrite, atomic_write, atomic_write_many};
+use eden_core::atomic::{AtomicWrite, atomic_write};
+use eden_core::environment::{account_home, environment_directory};
 use eden_core::lock::{LockKind, ShortLock};
+use eden_core::prompt::resolve_local_home;
 use eden_core::safe_fs::{
-    DirectoryHandle, ensure_owned_directory, validate_absolute_path, validate_canonical_path,
+    ensure_owned_directory, path_is_occupied, read_owned_file, validate_absolute_path,
     validate_nfs_local_home, validate_owned_directory, validate_owned_regular_file,
 };
-use eden_core::{AppError, AppResult, ErrorKind};
+use eden_core::{AppError, AppResult, ErrorKind, finish_with};
 use serde::{Deserialize, Serialize};
-use std::env;
 use std::fs;
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const INIT_STATE_VERSION: u32 = 1;
-const SOURCE_MARKER: &str = ".source-init-v1";
-const SHELL_FILES: &[(&str, &str)] = &[
-    (".bashrc", "dot_bashrc"),
-    (".bash_profile", "dot_bash_profile"),
-    (".profile", "dot_profile"),
-    (".bash_logout", "dot_bash_logout"),
-    (".zshrc", "dot_zshrc"),
-    (".zprofile", "dot_zprofile"),
-    (".zlogin", "dot_zlogin"),
-    (".zlogout", "dot_zlogout"),
+const SOURCE_STAGE_PREFIX: &str = ".source-stage-";
+const ABANDONED_STAGE_AGE: Duration = Duration::from_secs(60 * 60);
+const SHELL_FILES: [&str; 8] = [
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".bash_logout",
+    ".zshrc",
+    ".zprofile",
+    ".zlogin",
+    ".zlogout",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,133 +38,111 @@ pub struct InitState {
     pub source: PathBuf,
     pub persistent_state: PathBuf,
     pub cache: PathBuf,
-    pub seeded_files: Vec<String>,
+}
+
+/// Machine-local paths owned by eden-home.
+struct LocalPaths {
+    state_root: PathBuf,
+    cache: PathBuf,
+}
+
+impl LocalPaths {
+    fn new(local_home: &Path) -> Self {
+        Self {
+            state_root: local_home.join(".local/state/eden-home"),
+            cache: local_home.join(".cache/eden-home"),
+        }
+    }
+
+    fn state_file(&self) -> PathBuf {
+        self.state_root.join("init.json")
+    }
+
+    fn persistent_state(&self) -> PathBuf {
+        self.state_root.join("chezmoistate.boltdb")
+    }
+
+    fn init_lock(&self) -> PathBuf {
+        self.state_root.join(".init.lock")
+    }
+
+    fn apply_lock(&self) -> PathBuf {
+        self.state_root.join(".apply.lock")
+    }
 }
 
 pub fn init_from_environment(local_home: &Path) -> AppResult<String> {
-    let account_home = environment_path("HOME", None)?;
-    let default_data_home = account_home.join(".local/share");
-    let xdg_data_home = environment_path("XDG_DATA_HOME", Some(&default_data_home))?;
-    if !local_home.exists() {
-        confirm_missing_local_home(local_home)?;
-    }
-    init(&account_home, &xdg_data_home, local_home)
+    let account_home = account_home()?;
+    let xdg_data_home = environment_directory("XDG_DATA_HOME", account_home.join(".local/share"))?;
+    let local_home = resolve_local_home(crate::PROGRAM, &account_home, local_home, true)?;
+    init(&account_home, &xdg_data_home, &local_home)
 }
 
 pub fn init(account_home: &Path, xdg_data_home: &Path, local_home: &Path) -> AppResult<String> {
-    let account_home = validate_owned_directory(account_home).map_err(AppError::from)?;
-    let local_home = validate_nfs_local_home(&account_home, local_home).map_err(AppError::from)?;
-    ensure_owned_directory(xdg_data_home).map_err(AppError::from)?;
-    let xdg_data_home = validate_canonical_path(xdg_data_home).map_err(AppError::from)?;
-    let management_root =
-        ensure_owned_directory(&xdg_data_home.join("eden-home")).map_err(AppError::from)?;
-    let source = management_root.join("source");
+    let account_home = validate_owned_directory(account_home)?;
+    let local_home = validate_nfs_local_home(&account_home, local_home)?;
+    let xdg_data_home = ensure_owned_directory(xdg_data_home)?;
+    let paths = LocalPaths::new(&local_home);
+    ensure_owned_directory(&paths.state_root)?;
+    ensure_owned_directory(&paths.cache)?;
+    let lock = ShortLock::acquire(&paths.init_lock(), LockKind::Registry)?;
+    let result = init_locked(
+        account_home,
+        &xdg_data_home.join("eden-home"),
+        local_home,
+        &paths,
+    );
+    finish_with(result, lock.release(), "init lock release")
+}
 
-    let state_root = ensure_owned_directory(&local_home.join(".local/state/eden-home"))
-        .map_err(AppError::from)?;
-    let cache =
-        ensure_owned_directory(&local_home.join(".cache/eden-home")).map_err(AppError::from)?;
-    let persistent_state = state_root.join("chezmoi-state.json");
-    let state_file = state_root.join("init.json");
-    let lock_path = state_root.join(".init.lock");
-    let lock = match ShortLock::acquire(&lock_path, LockKind::State, "eden-home") {
-        Ok(lock) => lock,
-        Err(eden_core::lock::LockError::Unavailable {
-            status: eden_core::lock::LockStatus::Stale,
-            ..
-        }) => {
-            eden_core::lock::recover_stale_lock(&lock_path).map_err(AppError::from)?;
-            ShortLock::acquire(&lock_path, LockKind::State, "eden-home").map_err(AppError::from)?
-        }
-        Err(error) => return Err(AppError::from(error)),
+fn init_locked(
+    account_home: PathBuf,
+    management_root: &Path,
+    local_home: PathBuf,
+    paths: &LocalPaths,
+) -> AppResult<String> {
+    let state_file = paths.state_file();
+    let state = InitState {
+        state_version: INIT_STATE_VERSION,
+        account_home,
+        local_home,
+        source: management_root.join("source"),
+        persistent_state: paths.persistent_state(),
+        cache: paths.cache.clone(),
     };
-
-    let operation = (|| -> AppResult<String> {
-        let existing_state = if state_file.exists() {
-            Some(load_state(&state_file)?)
-        } else {
-            None
-        };
-        if let Some(state) = &existing_state {
-            validate_state_identity(
-                state,
-                &account_home,
-                &local_home,
-                &source,
-                &persistent_state,
-                &cache,
-            )?;
-            validate_owned_directory(&state.source).map_err(AppError::from)?;
-            remove_source_marker_if_valid(&management_root, &state.source)?;
-            return Ok(format!(
-                "eden-home is already initialized for {}",
-                local_home.display()
-            ));
-        }
-
-        let source_marker = management_root.join(SOURCE_MARKER);
-        let marker_existed = source_marker.exists() || fs::symlink_metadata(&source_marker).is_ok();
-        if marker_existed {
-            validate_source_marker(&source_marker, &source)?;
-        } else if !source.exists() {
-            atomic_write(AtomicWrite::new(
-                &source_marker,
-                source.as_os_str().as_encoded_bytes(),
-                0o600,
-            ))
-            .map_err(AppError::from)?;
-        }
-        let source_existed = source.exists() && !marker_existed;
-        let seeded_files = if source_existed {
-            validate_owned_directory(&source).map_err(AppError::from)?;
-            Vec::new()
-        } else {
-            ensure_owned_directory(&source).map_err(AppError::from)?;
-            seed_source(&account_home, &source, marker_existed)?
-        };
-
-        let state = InitState {
-            state_version: INIT_STATE_VERSION,
-            account_home,
-            local_home: local_home.clone(),
-            source,
-            persistent_state,
-            cache,
-            seeded_files,
-        };
-        let serialized = serde_json::to_vec_pretty(&state).map_err(|error| {
-            AppError::new(
-                ErrorKind::System,
-                format!("could not encode eden-home state: {error}"),
-            )
-        })?;
-        atomic_write(AtomicWrite::new(&state_file, &serialized, 0o600)).map_err(AppError::from)?;
-        remove_source_marker_if_valid(&management_root, &state.source)?;
-        if source_existed {
-            Ok(format!(
-                "eden-home initialized using the existing source at {}",
-                state.source.display()
-            ))
-        } else {
-            Ok(format!(
-                "eden-home initialized for {} ({} files seeded)",
-                local_home.display(),
-                state.seeded_files.len()
-            ))
-        }
-    })();
-    match (operation, lock.release()) {
-        (Ok(result), Ok(())) => Ok(result),
-        (Err(original), Ok(())) => Err(original),
-        (Ok(_), Err(release)) => Err(AppError::new(
-            ErrorKind::System,
-            format!("eden-home init completed but lock release failed: {release}"),
-        )),
-        (Err(original), Err(release)) => Err(AppError::new(
-            original.kind(),
-            format!("{original}; init lock release also failed: {release}"),
-        )),
+    let was_initialized = path_is_occupied(&state_file);
+    if was_initialized {
+        validate_state_identity(&load_state(&state_file)?, &state)?;
     }
+    if was_initialized && path_is_occupied(&state.source) {
+        validate_owned_directory(&state.source)?;
+        return Ok(format!(
+            "eden-home is already initialized for {}",
+            state.local_home.display()
+        ));
+    }
+
+    let seeded = seed_source(&state.account_home, management_root, &state.source)?;
+    let message = match &seeded {
+        Some(files) => format!(
+            "eden-home initialized for {} ({} files seeded into {})",
+            state.local_home.display(),
+            files.len(),
+            state.source.display()
+        ),
+        None => format!(
+            "eden-home initialized using the existing source at {}",
+            state.source.display()
+        ),
+    };
+    let serialized = serde_json::to_vec_pretty(&state).map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not encode eden-home state: {error}"),
+        )
+    })?;
+    atomic_write(AtomicWrite::new(&state_file, &serialized, 0o600))?;
+    Ok(message)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,7 +164,7 @@ pub fn apply_from_environment(
     }
     let local_home = match local_home_override {
         Some(path) => path.to_path_buf(),
-        None => match environment_path("HOME", None) {
+        None => match account_home() {
             Ok(path) => path,
             Err(error) => {
                 record_apply_result(result_file, "safety-failure", error.exit_code())?;
@@ -198,7 +179,7 @@ pub fn apply_from_environment(
             return Err(error);
         }
     };
-    let state_file = local_home.join(".local/state/eden-home/init.json");
+    let state_file = LocalPaths::new(&local_home).state_file();
     let state = match load_state(&state_file) {
         Ok(state) => state,
         Err(error) => {
@@ -232,82 +213,46 @@ fn apply_with_chezmoi(
         record_apply_result(result_file, "safety-failure", error.exit_code())?;
         return Err(error);
     }
-    let state_file = local_home.join(".local/state/eden-home/init.json");
-    let lock_path = state_file
-        .parent()
-        .expect("state file path has a parent")
-        .join(".apply.lock");
-    let lock = match ShortLock::acquire(&lock_path, LockKind::Apply, "eden-home") {
+    let lock_path = LocalPaths::new(local_home).apply_lock();
+    // Concurrent shells wait for each other instead of failing to start.
+    let lock = match ShortLock::acquire(&lock_path, LockKind::Apply) {
         Ok(lock) => lock,
-        Err(eden_core::lock::LockError::Unavailable {
-            status: eden_core::lock::LockStatus::Stale,
-            ..
-        }) => {
-            if let Err(error) =
-                eden_core::lock::recover_stale_lock(&lock_path).map_err(AppError::from)
-            {
-                record_apply_result(result_file, "safety-failure", error.exit_code())?;
-                return Err(error);
-            }
-            match ShortLock::acquire(&lock_path, LockKind::Apply, "eden-home")
-                .map_err(AppError::from)
-            {
-                Ok(lock) => lock,
-                Err(error) => {
-                    record_apply_result(result_file, "safety-failure", error.exit_code())?;
-                    return Err(error);
-                }
-            }
-        }
         Err(error) => {
             let error = AppError::from(error);
             record_apply_result(result_file, "safety-failure", error.exit_code())?;
             return Err(error);
         }
     };
-    let apply = chezmoi.apply_classified(state, force, dry_run);
-    match (apply, lock.release()) {
-        (Ok(()), Ok(())) => {
-            record_apply_result(result_file, "applied", 0)?;
-            Ok(if dry_run {
-                "eden-home apply dry-run completed".to_owned()
-            } else {
-                "eden-home apply completed".to_owned()
-            })
+    let applied = chezmoi.apply(state, force, dry_run);
+    let released = lock.release();
+    let outcome = match (&applied, &released) {
+        (Ok(()), Ok(())) => "applied",
+        (Ok(()), Err(_)) => "safety-failure",
+        (Err((ApplyFailureKind::Conflict, _)), Ok(())) => "conflict",
+        (Err(_), _) => "external-failure",
+    };
+    let result = finish_with(
+        applied.map_err(|(_, error)| error),
+        released,
+        "apply lock release",
+    );
+    let exit_code = result.as_ref().map_or_else(AppError::exit_code, |()| 0);
+    record_apply_result(result_file, outcome, exit_code)?;
+    result.map(|()| {
+        if dry_run {
+            "eden-home apply dry-run completed".to_owned()
+        } else {
+            "eden-home apply completed".to_owned()
         }
-        (Err((kind, original)), Ok(())) => {
-            let outcome = match kind {
-                ApplyFailureKind::Conflict => "conflict",
-                ApplyFailureKind::External => "external-failure",
-            };
-            record_apply_result(result_file, outcome, original.exit_code())?;
-            Err(original)
-        }
-        (Ok(()), Err(release)) => {
-            let error = AppError::new(
-                ErrorKind::System,
-                format!("eden-home apply completed but apply lock release failed: {release}"),
-            );
-            record_apply_result(result_file, "safety-failure", error.exit_code())?;
-            Err(error)
-        }
-        (Err((_, original)), Err(release)) => {
-            let error = AppError::new(
-                ErrorKind::System,
-                format!("{original}; apply lock release also failed: {release}"),
-            );
-            record_apply_result(result_file, "external-failure", error.exit_code())?;
-            Err(error)
-        }
-    }
+    })
 }
 
 fn validate_result_file_path(path: &Path) -> AppResult {
-    validate_absolute_path(path).map_err(AppError::from)?;
+    validate_absolute_path(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| AppError::usage("result file path must have a parent directory"))?;
-    validate_owned_directory(parent).map_err(AppError::from)?;
+    validate_owned_directory(parent)?;
     Ok(())
 }
 
@@ -327,19 +272,19 @@ fn record_apply_result(path: Option<&Path>, outcome: &str, exit_code: i32) -> Ap
             format!("could not encode apply result: {error}"),
         )
     })?;
-    atomic_write(AtomicWrite::new(path, &serialized, 0o600)).map_err(AppError::from)?;
+    atomic_write(AtomicWrite::new(path, &serialized, 0o600))?;
     Ok(())
 }
 
 pub fn status_from_environment(local_home_override: Option<&Path>) -> AppResult<String> {
     let local_home = match local_home_override {
         Some(path) => path.to_path_buf(),
-        None => environment_path("HOME", None)?,
+        None => account_home()?,
     };
-    let state_file = local_home.join(".local/state/eden-home/init.json");
+    let state_file = LocalPaths::new(&local_home).state_file();
     if !state_file.exists() {
         return Ok(format!(
-            "state: uninitialized\nlocal home: {}\ninit state: missing ({})",
+            "state: uninitialized\nlocal home: {}\ninit state: missing ({})\nhint: name an initialized local home with --local-home, or run `eden-home init --local-home PATH`",
             local_home.display(),
             state_file.display()
         ));
@@ -351,7 +296,7 @@ pub fn status_from_environment(local_home_override: Option<&Path>) -> AppResult<
 
 fn status_for_state(state: &InitState, local_home: &Path, chezmoi: &Chezmoi) -> AppResult<String> {
     validate_apply_state(state, local_home)?;
-    let state_file = local_home.join(".local/state/eden-home/init.json");
+    let state_file = LocalPaths::new(local_home).state_file();
     let inspection = match chezmoi.inspect(state) {
         Ok(inspection) => inspection,
         Err(error) => {
@@ -401,7 +346,7 @@ fn status_for_state(state: &InitState, local_home: &Path, chezmoi: &Chezmoi) -> 
 }
 
 fn validate_apply_state(state: &InitState, local_home: &Path) -> AppResult {
-    validate_nfs_local_home(&state.account_home, local_home).map_err(AppError::from)?;
+    validate_nfs_local_home(&state.account_home, local_home)?;
     if state.local_home != local_home {
         return Err(AppError::new(
             ErrorKind::User,
@@ -412,145 +357,172 @@ fn validate_apply_state(state: &InitState, local_home: &Path) -> AppResult {
             ),
         ));
     }
-    validate_owned_directory(&state.source).map_err(AppError::from)?;
-    validate_owned_directory(&state.cache).map_err(AppError::from)?;
+    if !path_is_occupied(&state.source) {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "the source {} is missing; restore it, or seed it again from the account home with `eden-home init --local-home {}`",
+                state.source.display(),
+                local_home.display()
+            ),
+        ));
+    }
+    validate_owned_directory(&state.source)?;
+    validate_owned_directory(&state.cache)?;
     let state_parent = state
         .persistent_state
         .parent()
         .ok_or_else(|| AppError::new(ErrorKind::User, "persistent state path has no parent"))?;
-    validate_owned_directory(state_parent).map_err(AppError::from)?;
+    validate_owned_directory(state_parent)?;
     if state.persistent_state.exists() {
-        validate_owned_regular_file(&state.persistent_state).map_err(AppError::from)?;
+        validate_owned_regular_file(&state.persistent_state)?;
     }
     Ok(())
 }
 
-fn seed_source(account_home: &Path, source: &Path, recovering: bool) -> AppResult<Vec<String>> {
-    let account = DirectoryHandle::open(account_home).map_err(AppError::from)?;
+struct SeedFile {
+    shell_name: &'static str,
+    source_name: String,
+    contents: Vec<u8>,
+}
+
+/// Create the source from the account's shell files, or return `None` when it already exists.
+///
+/// The source is staged completely and renamed into place, so an existing source is always one
+/// that the user may have edited and is never written to.
+fn seed_source(
+    account_home: &Path,
+    management_root: &Path,
+    source: &Path,
+) -> AppResult<Option<Vec<String>>> {
+    if path_is_occupied(source) {
+        validate_owned_directory(source)?;
+        return Ok(None);
+    }
+    let files = read_shell_files(account_home)?;
+    ensure_owned_directory(management_root)?;
+    remove_abandoned_stages(management_root);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let stage = management_root.join(format!(
+        "{SOURCE_STAGE_PREFIX}{}-{stamp}",
+        std::process::id()
+    ));
+    ensure_owned_directory(&stage)?;
+    let promoted = write_stage(&stage, &files).and_then(|()| {
+        // Another host sharing the account home may have promoted its source first. Renaming
+        // over it fails unless it is empty, which leaves nothing to lose.
+        match fs::rename(&stage, source) {
+            Ok(()) => Ok(true),
+            Err(_) if path_is_occupied(source) => {
+                validate_owned_directory(source)?;
+                Ok(false)
+            }
+            Err(error) => Err(system_error("create", source, error)),
+        }
+    });
+    if !matches!(promoted, Ok(true)) {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    Ok(promoted?.then(|| {
+        files
+            .iter()
+            .map(|file| file.shell_name.to_owned())
+            .collect()
+    }))
+}
+
+fn write_stage(stage: &Path, files: &[SeedFile]) -> AppResult {
+    for file in files {
+        let path = stage.join(&file.source_name);
+        atomic_write(AtomicWrite::new(&path, &file.contents, 0o600))?;
+    }
+    Ok(())
+}
+
+/// Read every seed file before creating anything, so that an unsafe file changes nothing.
+fn read_shell_files(account_home: &Path) -> AppResult<Vec<SeedFile>> {
     let mut files = Vec::new();
-    for (shell_name, source_name) in SHELL_FILES {
-        let shell_path = account_home.join(shell_name);
-        match fs::symlink_metadata(&shell_path) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => {
-                return Err(AppError::new(
-                    ErrorKind::User,
-                    format!("unsafe shell source file type: {}", shell_path.display()),
-                ));
-            }
-
+    for shell_name in SHELL_FILES {
+        let path = account_home.join(shell_name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(AppError::new(
-                    ErrorKind::System,
-                    format!("could not inspect {}: {error}", shell_path.display()),
-                ));
-            }
+            Err(error) => return Err(system_error("inspect", &path, error)),
+        };
+        if !metadata.is_file() {
+            return Err(AppError::new(
+                ErrorKind::User,
+                format!("unsafe shell source file type: {}", path.display()),
+            ));
         }
-        let mut file = account
-            .open_regular_file(Path::new(shell_name))
-            .map_err(AppError::from)?;
-        let mut contents = Vec::new();
-        file.read_to_end(&mut contents).map_err(|error| {
-            AppError::new(
-                ErrorKind::System,
-                format!("could not read {}: {error}", shell_path.display()),
-            )
-        })?;
-        files.push((source.join(source_name), contents, shell_name.to_owned()));
+        let contents = read_owned_file(&path)?;
+        let is_private = metadata.permissions().mode() & 0o077 == 0;
+        files.push(SeedFile {
+            shell_name,
+            source_name: source_name(shell_name, is_private, contents.is_empty()),
+            contents,
+        });
     }
+    Ok(files)
+}
 
-    let writes: Vec<_> = files
-        .iter()
-        .map(|(path, contents, _)| AtomicWrite::new(path, contents, 0o600))
-        .collect();
-    if recovering {
-        for (path, _, _) in &files {
-            reconcile_seed_backup(path)?;
+/// Encode a target name and its attributes as a chezmoi source name.
+///
+/// Without `empty_`, chezmoi treats an empty source file as a request to delete the target.
+fn source_name(shell_name: &str, is_private: bool, is_empty: bool) -> String {
+    format!(
+        "{}{}dot_{}",
+        if is_private { "private_" } else { "" },
+        if is_empty { "empty_" } else { "" },
+        shell_name.trim_start_matches('.')
+    )
+}
+
+/// Remove stages left by a crashed init, sparing those that another host may be writing.
+fn remove_abandoned_stages(management_root: &Path) {
+    let Ok(entries) = fs::read_dir(management_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_stage = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(SOURCE_STAGE_PREFIX);
+        let is_abandoned = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| {
+                modified
+                    .elapsed()
+                    .is_ok_and(|elapsed| elapsed >= ABANDONED_STAGE_AGE)
+            });
+        if is_stage && is_abandoned {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
-    atomic_write_many(&writes).map_err(AppError::from)?;
-    for (path, _, _) in &files {
-        remove_seed_backup(path)?;
-    }
-    Ok(files
-        .into_iter()
-        .map(|(_, _, shell_name)| shell_name.to_owned())
-        .collect())
 }
 
-fn reconcile_seed_backup(path: &Path) -> AppResult {
-    let backup = append_suffix(path, ".bak");
-    if !backup.exists() && fs::symlink_metadata(&backup).is_err() {
-        return Ok(());
-    }
-    if path.exists() || fs::symlink_metadata(path).is_ok() {
-        let hash = eden_core::state::sha256_file(&backup).map_err(AppError::from)?;
-        remove_verified_regular(&backup, &hash).map_err(AppError::from)
-    } else {
-        let hash = eden_core::state::sha256_file(&backup).map_err(AppError::from)?;
-        eden_core::atomic::restore_verified_backup(path, &backup, &hash, None)
-            .map_err(AppError::from)
-    }
-}
-
-fn remove_seed_backup(path: &Path) -> AppResult {
-    let backup = append_suffix(path, ".bak");
-    if !backup.exists() && fs::symlink_metadata(&backup).is_err() {
-        return Ok(());
-    }
-    let hash = eden_core::state::sha256_file(&backup).map_err(AppError::from)?;
-    remove_verified_regular(&backup, &hash).map_err(AppError::from)
-}
-
-fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut value = path.as_os_str().to_os_string();
-    value.push(suffix);
-    PathBuf::from(value)
-}
-
-fn validate_source_marker(marker: &Path, source: &Path) -> AppResult {
-    validate_owned_regular_file(marker).map_err(AppError::from)?;
-    let contents = fs::read(marker).map_err(|error| {
-        AppError::new(
-            ErrorKind::System,
-            format!(
-                "could not read source transaction marker {}: {error}",
-                marker.display()
-            ),
-        )
-    })?;
-    if contents != source.as_os_str().as_encoded_bytes() {
-        return Err(AppError::new(
-            ErrorKind::User,
-            "source transaction marker points to a different path",
-        ));
-    }
-    Ok(())
-}
-
-fn remove_source_marker_if_valid(management_root: &Path, source: &Path) -> AppResult {
-    let marker = management_root.join(SOURCE_MARKER);
-    if !marker.exists() && fs::symlink_metadata(&marker).is_err() {
-        return Ok(());
-    }
-    validate_source_marker(&marker, source)?;
-    let hash = eden_core::state::sha256_file(&marker).map_err(AppError::from)?;
-    remove_verified_regular(&marker, &hash).map_err(AppError::from)
+fn system_error(action: &str, path: &Path, error: io::Error) -> AppError {
+    AppError::new(
+        ErrorKind::System,
+        format!("could not {action} {}: {error}", path.display()),
+    )
 }
 
 fn load_state(path: &Path) -> AppResult<InitState> {
-    validate_owned_regular_file(path).map_err(AppError::from)?;
-    let (parent, name) = split_file(path)?;
-    let directory = DirectoryHandle::open(parent).map_err(AppError::from)?;
-    let mut file = directory.open_regular_file(name).map_err(AppError::from)?;
-    let mut serialized = Vec::new();
-    file.read_to_end(&mut serialized).map_err(|error| {
-        AppError::new(
-            ErrorKind::System,
-            format!("could not read {}: {error}", path.display()),
-        )
-    })?;
+    if !path_is_occupied(path) {
+        return Err(AppError::new(
+            ErrorKind::User,
+            format!(
+                "{} does not exist; initialize with `eden-home init --local-home PATH`, and name an initialized local home with --local-home",
+                path.display()
+            ),
+        ));
+    }
+    let serialized = read_owned_file(path)?;
     let state: InitState = serde_json::from_slice(&serialized).map_err(|error| {
         AppError::new(
             ErrorKind::User,
@@ -569,24 +541,17 @@ fn load_state(path: &Path) -> AppResult<InitState> {
     Ok(state)
 }
 
-fn validate_state_identity(
-    state: &InitState,
-    account_home: &Path,
-    local_home: &Path,
-    source: &Path,
-    persistent_state: &Path,
-    cache: &Path,
-) -> AppResult {
+fn validate_state_identity(saved: &InitState, expected: &InitState) -> AppResult {
     let paths = [
-        (&state.account_home, account_home, "account home"),
-        (&state.local_home, local_home, "local home"),
-        (&state.source, source, "source"),
+        (&saved.account_home, &expected.account_home, "account home"),
+        (&saved.local_home, &expected.local_home, "local home"),
+        (&saved.source, &expected.source, "source"),
         (
-            &state.persistent_state,
-            persistent_state,
+            &saved.persistent_state,
+            &expected.persistent_state,
             "persistent state",
         ),
-        (&state.cache, cache, "cache"),
+        (&saved.cache, &expected.cache, "cache"),
     ];
     for (saved, expected, label) in paths {
         if saved != expected {
@@ -603,114 +568,10 @@ fn validate_state_identity(
     Ok(())
 }
 
-fn environment_path(name: &str, default: Option<&Path>) -> AppResult<PathBuf> {
-    let value = match env::var_os(name) {
-        Some(value) => PathBuf::from(value),
-        None => default
-            .map(Path::to_path_buf)
-            .ok_or_else(|| AppError::new(ErrorKind::User, format!("{name} is not set")))?,
-    };
-    if !value.is_absolute() {
-        return Err(AppError::new(
-            ErrorKind::Usage,
-            format!("{name} must be an absolute path: {}", value.display()),
-        ));
-    }
-    Ok(value)
-}
-
-fn confirm_missing_local_home(local_home: &Path) -> AppResult {
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-        return Err(AppError::new(
-            ErrorKind::User,
-            format!(
-                "local home must exist before non-interactive init: {}",
-                local_home.display()
-            ),
-        ));
-    }
-    create_missing_local_home_after_confirmation(local_home, io::stdin().lock(), io::stderr())
-}
-
-fn create_missing_local_home_after_confirmation(
-    local_home: &Path,
-    mut input: impl BufRead,
-    mut output: impl Write,
-) -> AppResult {
-    writeln!(output, "[eden-home] local home does not exist.").map_err(|error| {
-        AppError::new(
-            ErrorKind::System,
-            format!("could not write confirmation prompt: {error}"),
-        )
-    })?;
-    write!(output, "Create {}? [y/N] ", local_home.display()).map_err(|error| {
-        AppError::new(
-            ErrorKind::System,
-            format!("could not write confirmation prompt: {error}"),
-        )
-    })?;
-    output.flush().map_err(|error| {
-        AppError::new(
-            ErrorKind::System,
-            format!("could not flush confirmation prompt: {error}"),
-        )
-    })?;
-    let mut answer = String::new();
-    input.read_line(&mut answer).map_err(|error| {
-        AppError::new(
-            ErrorKind::User,
-            format!("could not read confirmation: {error}"),
-        )
-    })?;
-    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        return Err(AppError::new(
-            ErrorKind::User,
-            "local home creation was declined",
-        ));
-    }
-    let parent = local_home
-        .parent()
-        .ok_or_else(|| AppError::new(ErrorKind::Usage, "local home has no parent directory"))?;
-    let canonical_parent = fs::canonicalize(parent).map_err(|error| {
-        AppError::new(
-            ErrorKind::User,
-            format!(
-                "could not resolve local home parent {}: {error}",
-                parent.display()
-            ),
-        )
-    })?;
-    if canonical_parent != parent {
-        return Err(AppError::new(
-            ErrorKind::User,
-            format!("local home parent is not canonical: {}", parent.display()),
-        ));
-    }
-    fs::create_dir(local_home).map_err(|error| {
-        AppError::new(
-            ErrorKind::System,
-            format!("could not create {}: {error}", local_home.display()),
-        )
-    })?;
-    Ok(())
-}
-
-fn split_file(path: &Path) -> AppResult<(&Path, &Path)> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| AppError::new(ErrorKind::User, "state path has no parent"))?;
-    let name = path
-        .file_name()
-        .map(Path::new)
-        .ok_or_else(|| AppError::new(ErrorKind::User, "state path has no file name"))?;
-    Ok((parent, name))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use eden_test_support::TestContext;
-    use std::os::unix::fs::PermissionsExt;
 
     fn paths(context: &TestContext) -> (PathBuf, PathBuf, PathBuf) {
         let account_home = context.home().to_path_buf();
@@ -724,20 +585,38 @@ mod tests {
     fn init_seeds_eight_existing_files_and_is_idempotent() {
         let context = TestContext::new();
         let (account_home, xdg_data_home, local_home) = paths(&context);
-        for (name, _) in SHELL_FILES {
+        for name in SHELL_FILES {
             std::fs::write(account_home.join(name), format!("source {name}")).unwrap();
         }
 
         init(&account_home, &xdg_data_home, &local_home).unwrap();
         let state_file = local_home.join(".local/state/eden-home/init.json");
         let state = load_state(&state_file).unwrap();
-        assert_eq!(state.seeded_files.len(), SHELL_FILES.len());
         assert_eq!(
             std::fs::read(state.source.join("dot_bashrc")).unwrap(),
             b"source .bashrc"
         );
         init(&account_home, &xdg_data_home, &local_home).unwrap();
         assert_eq!(load_state(&state_file).unwrap(), state);
+    }
+
+    #[test]
+    fn a_lost_source_is_seeded_again() {
+        let context = TestContext::new();
+        fs::write(context.home().join(".bashrc"), "echo bash").unwrap();
+        let data_home = context.root().join("data");
+        let local_home = context.root().join("local");
+        fs::create_dir(&local_home).unwrap();
+        init(context.home(), &data_home, &local_home).unwrap();
+        fs::remove_dir_all(data_home.join("eden-home")).unwrap();
+        let state = load_state(&LocalPaths::new(&local_home).state_file()).unwrap();
+        let error = validate_apply_state(&state, &local_home).unwrap_err();
+        assert!(error.message().contains("eden-home init --local-home"));
+
+        init(context.home(), &data_home, &local_home).unwrap();
+
+        validate_apply_state(&state, &local_home).unwrap();
+        assert!(state.source.join("dot_bashrc").exists());
     }
 
     #[test]
@@ -755,36 +634,85 @@ mod tests {
     }
 
     #[test]
-    fn rejects_symlink_and_special_source_files_before_seeding() {
+    fn unsafe_shell_files_are_rejected_before_anything_is_created() {
         let context = TestContext::new();
         let (account_home, xdg_data_home, local_home) = paths(&context);
+        let bashrc = account_home.join(".bashrc");
+        let rejected = || {
+            assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
+            assert!(!xdg_data_home.join("eden-home").exists());
+        };
+
         let target = context.write_fixture("target", "target");
-        std::os::unix::fs::symlink(target, account_home.join(".bashrc")).unwrap();
+        std::os::unix::fs::symlink(target, &bashrc).unwrap();
+        rejected();
 
-        assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
-        assert!(!xdg_data_home.join("eden-home/source/dot_bashrc").exists());
-        assert!(xdg_data_home.join("eden-home/source").exists());
-        assert!(xdg_data_home.join("eden-home/.source-init-v1").exists());
+        std::fs::remove_file(&bashrc).unwrap();
+        std::fs::write(&bashrc, b"unreadable").unwrap();
+        std::fs::set_permissions(&bashrc, fs::Permissions::from_mode(0o0)).unwrap();
+        rejected();
 
-        std::fs::remove_file(account_home.join(".bashrc")).unwrap();
-        std::fs::write(account_home.join(".bashrc"), b"unreadable").unwrap();
-        std::fs::set_permissions(
-            account_home.join(".bashrc"),
-            fs::Permissions::from_mode(0o0),
-        )
-        .unwrap();
-        assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
-        assert!(xdg_data_home.join("eden-home/source").exists());
-
-        std::fs::remove_file(account_home.join(".bashrc")).unwrap();
+        std::fs::remove_file(&bashrc).unwrap();
         rustix::fs::mkfifoat(
             rustix::fs::CWD,
             account_home.join(".profile"),
             rustix::fs::Mode::from_raw_mode(0o600),
         )
         .unwrap();
+        rejected();
+    }
+
+    #[test]
+    fn a_source_written_by_hand_after_a_failed_init_is_preserved() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        let bashrc = account_home.join(".bashrc");
+        std::os::unix::fs::symlink("elsewhere", &bashrc).unwrap();
         assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
-        assert!(xdg_data_home.join("eden-home/source").exists());
+
+        let source = ensure_owned_directory(&xdg_data_home.join("eden-home/source")).unwrap();
+        std::fs::write(source.join("dot_bashrc"), b"by hand").unwrap();
+        std::fs::remove_file(&bashrc).unwrap();
+        std::fs::write(&bashrc, b"account").unwrap();
+        init(&account_home, &xdg_data_home, &local_home).unwrap();
+
+        assert_eq!(
+            std::fs::read(source.join("dot_bashrc")).unwrap(),
+            b"by hand"
+        );
+    }
+
+    #[test]
+    fn seeding_preserves_privacy_and_emptiness() {
+        let context = TestContext::new();
+        let (account_home, xdg_data_home, local_home) = paths(&context);
+        for (name, contents, mode) in [
+            (".bashrc", "public", 0o644),
+            (".profile", "secret", 0o600),
+            (".zshrc", "", 0o644),
+            (".zlogin", "", 0o600),
+        ] {
+            let path = account_home.join(name);
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        init(&account_home, &xdg_data_home, &local_home).unwrap();
+
+        let mut names: Vec<_> = std::fs::read_dir(xdg_data_home.join("eden-home/source"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "dot_bashrc",
+                "empty_dot_zshrc",
+                "private_dot_profile",
+                "private_empty_dot_zlogin"
+            ]
+        );
     }
 
     #[test]
@@ -793,41 +721,6 @@ mod tests {
         let xdg_data_home = context.root().join("xdg-data-init");
 
         assert!(init(context.home(), &xdg_data_home, context.home()).is_err());
-    }
-
-    #[test]
-    fn interactive_confirmation_creates_only_after_approval() {
-        let context = TestContext::new();
-        let local_home = context.root().join("interactive-local-home");
-        let mut prompt = Vec::new();
-
-        create_missing_local_home_after_confirmation(&local_home, b"yes\n".as_slice(), &mut prompt)
-            .unwrap();
-
-        assert!(local_home.is_dir());
-        assert!(String::from_utf8(prompt).unwrap().contains("Create"));
-    }
-
-    #[test]
-    fn concurrent_apply_is_rejected_without_running_chezmoi() {
-        let context = TestContext::new();
-        let (account_home, xdg_data_home, local_home) = paths(&context);
-        init(&account_home, &xdg_data_home, &local_home).unwrap();
-        let state = load_state(&local_home.join(".local/state/eden-home/init.json")).unwrap();
-        let lock = ShortLock::acquire(
-            &local_home.join(".local/state/eden-home/.apply.lock"),
-            LockKind::Apply,
-            "eden-home",
-        )
-        .unwrap();
-        let fake = context.fake_command("chezmoi", "printf 'should not run' >&2; exit 99");
-
-        let error =
-            apply_with_chezmoi(&state, &local_home, &Chezmoi::new(fake), None, false, false)
-                .unwrap_err();
-
-        assert_eq!(error.exit_code(), 1);
-        lock.release().unwrap();
     }
 
     #[test]
@@ -844,6 +737,9 @@ if [ "${{1:-}}" = "--version" ]; then
   printf 'chezmoi version v2.75.0\n'
   exit 0
 fi
+case "$*" in
+  *" status") exit 0 ;;
+esac
 printf '%s\n' "$*" >> '{}'
 source_path=
 destination_path=
@@ -889,41 +785,52 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
     }
 
     #[test]
-    fn init_resumes_a_source_directory_left_by_an_interruption() {
+    fn init_replaces_only_abandoned_stages() {
         let context = TestContext::new();
         let (account_home, xdg_data_home, local_home) = paths(&context);
         std::fs::write(account_home.join(".bashrc"), b"seeded").unwrap();
-        let management_root = ensure_owned_directory(&xdg_data_home.join("eden-home")).unwrap();
-        let source = ensure_owned_directory(&management_root.join("source")).unwrap();
-        std::fs::write(source.join("dot_bashrc"), b"partial").unwrap();
-        std::fs::write(source.join("dot_bashrc.bak"), b"older").unwrap();
-        atomic_write(AtomicWrite::new(
-            &management_root.join(SOURCE_MARKER),
-            source.as_os_str().as_encoded_bytes(),
-            0o600,
-        ))
-        .unwrap();
+        let root = ensure_owned_directory(&xdg_data_home.join("eden-home")).unwrap();
+        let abandoned = ensure_owned_directory(&root.join(".source-stage-1-1")).unwrap();
+        std::fs::write(abandoned.join("dot_bashrc"), b"partial").unwrap();
+        std::fs::File::open(&abandoned)
+            .unwrap()
+            .set_modified(SystemTime::now() - 2 * ABANDONED_STAGE_AGE)
+            .unwrap();
+        let recent = ensure_owned_directory(&root.join(".source-stage-2-2")).unwrap();
 
         init(&account_home, &xdg_data_home, &local_home).unwrap();
 
-        assert_eq!(std::fs::read(source.join("dot_bashrc")).unwrap(), b"seeded");
-        assert!(!source.join("dot_bashrc.bak").exists());
-        assert!(!management_root.join(SOURCE_MARKER).exists());
+        assert_eq!(
+            std::fs::read(root.join("source/dot_bashrc")).unwrap(),
+            b"seeded"
+        );
+        assert!(!abandoned.exists());
+        assert!(recent.exists());
     }
 
     #[test]
-    fn concurrent_init_is_rejected_without_changing_source() {
+    fn concurrent_inits_on_two_hosts_share_one_complete_source() {
         let context = TestContext::new();
-        let (account_home, xdg_data_home, local_home) = paths(&context);
-        std::fs::write(account_home.join(".bashrc"), b"seeded").unwrap();
-        let state_root =
-            ensure_owned_directory(&local_home.join(".local/state/eden-home")).unwrap();
-        let lock = ShortLock::acquire(&state_root.join(".init.lock"), LockKind::State, "eden-home")
-            .unwrap();
+        let account_home = context.home();
+        let xdg_data_home = context.root().join("xdg-data-init");
+        for name in SHELL_FILES {
+            std::fs::write(account_home.join(name), name).unwrap();
+        }
+        std::thread::scope(|scope| {
+            for host in ["a", "b", "c", "d"] {
+                let local_home = context.root().join(host);
+                std::fs::create_dir(&local_home).unwrap();
+                let xdg_data_home = &xdg_data_home;
+                scope.spawn(move || init(account_home, xdg_data_home, &local_home).unwrap());
+            }
+        });
 
-        assert!(init(&account_home, &xdg_data_home, &local_home).is_err());
-        assert!(!xdg_data_home.join("eden-home/source/dot_bashrc").exists());
-        lock.release().unwrap();
+        let root = xdg_data_home.join("eden-home");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(root.join("source")).unwrap().count(),
+            SHELL_FILES.len()
+        );
     }
 
     #[test]
@@ -943,40 +850,27 @@ cp "$source_path/dot_bashrc" "$destination_path/.bashrc"
     }
 
     #[test]
-    fn apply_recovers_a_verified_stale_short_lock() {
+    fn concurrent_applies_wait_for_each_other() {
         let context = TestContext::new();
         let (account_home, xdg_data_home, local_home) = paths(&context);
         init(&account_home, &xdg_data_home, &local_home).unwrap();
-        let state = load_state(&local_home.join(".local/state/eden-home/init.json")).unwrap();
-        let lock_path = local_home.join(".local/state/eden-home/.apply.lock");
-        std::fs::create_dir(&lock_path).unwrap();
-        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .unwrap()
-            .trim()
-            .to_owned();
-        let record = serde_json::json!({
-            "token": "stale-apply",
-            "kind": "apply",
-            "machine_id": "eden-home",
-            "pid": 999_999_999,
-            "boot_id": boot_id,
-            "process_start_ticks": 1,
-            "owner_uid": eden_core::safe_fs::current_uid(),
-            "acquired_unix_ms": 1
-        });
-        std::fs::write(
-            lock_path.join("record.json"),
-            serde_json::to_vec(&record).unwrap(),
-        )
-        .unwrap();
-        let fake = context.fake_command(
+        let state = load_state(&LocalPaths::new(&local_home).state_file()).unwrap();
+        let busy = context.root().join("busy");
+        let program = context.fake_command(
             "chezmoi",
-            "if [ \"${1:-}\" = --version ]; then printf 'chezmoi version v2.75.0\\n'; fi",
+            &format!(
+                "case \"$*\" in --version) printf 'chezmoi version v2.75.0\\n' ;; *\" status\") ;; *) mkdir '{0}'; sleep 0.02; rmdir '{0}' ;; esac",
+                busy.display()
+            ),
         );
-
-        apply_with_chezmoi(&state, &local_home, &Chezmoi::new(fake), None, false, true).unwrap();
-
-        assert!(!lock_path.exists());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let chezmoi = Chezmoi::new(program.clone());
+                    apply_with_chezmoi(&state, &local_home, &chezmoi, None, false, false).unwrap();
+                });
+            }
+        });
     }
 
     #[test]
@@ -993,7 +887,9 @@ if [ "${1:-}" = "--version" ]; then
   exit 0
 fi
 case "$*" in
+  *" managed --include=dirs") exit 0 ;;
   *" status") printf 'MM .bashrc\n'; exit 0 ;;
+  *" state dump --format=json") printf '{"entryState":{}}'; exit 0 ;;
   *) exit 1 ;;
 esac
 "#,
@@ -1021,6 +917,9 @@ if [ "${1:-}" = "--version" ]; then
   printf 'chezmoi version v2.75.0\n'
   exit 0
 fi
+case "$*" in
+  *" managed --include=dirs" | *" status") exit 0 ;;
+esac
 exit 1
 "#,
         );

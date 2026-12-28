@@ -1,6 +1,12 @@
 use crate::home::InitState;
+use eden_core::state::{sha256_bytes, sha256_file};
 use eden_core::{AppError, AppResult, ErrorKind};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const EXPECTED_VERSION: &str = "2.75.0";
@@ -34,171 +40,293 @@ impl Chezmoi {
         }
     }
 
-    pub fn verify_version(&self) -> AppResult {
-        let output = Command::new(&self.program)
-            .arg("--version")
-            .output()
-            .map_err(|error| {
-                AppError::new(
-                    ErrorKind::External,
-                    format!("could not execute chezmoi: {error}"),
-                )
-            })?;
-        if !output.status.success() {
-            return Err(AppError::external("chezmoi --version", output.status));
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if !stdout.starts_with(&format!("chezmoi version v{EXPECTED_VERSION}")) {
-            return Err(AppError::new(
-                ErrorKind::External,
-                format!(
-                    "incompatible chezmoi version; expected v{EXPECTED_VERSION}, found {}",
-                    stdout.trim()
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn apply(&self, state: &InitState, force: bool, dry_run: bool) -> AppResult {
-        self.apply_classified(state, force, dry_run)
-            .map_err(|(_, error)| error)
-    }
-
-    pub fn apply_classified(
+    /// Apply the source, refusing to touch any local file that chezmoi did not write.
+    pub fn apply(
         &self,
         state: &InitState,
         force: bool,
         dry_run: bool,
     ) -> Result<(), (ApplyFailureKind, AppError)> {
-        if let Err(error) = self.verify_version() {
-            return Err((ApplyFailureKind::External, error));
+        let external = |error| (ApplyFailureKind::External, error);
+        self.compatible_version().map_err(external)?;
+        if !force {
+            let changes = self.local_changes(state).map_err(external)?;
+            if !changes.conflicts.is_empty() {
+                return Err(conflict(state, &changes.conflicts));
+            }
+            // chezmoi would stop at a difference in permissions alone.
+            if !changes.permissions.is_empty() && !dry_run {
+                let mut command = self.command(state);
+                command
+                    .args([
+                        "--force=true",
+                        "apply",
+                        "--recursive=false",
+                        "--include=dirs,files",
+                    ])
+                    .args(&changes.permissions);
+                run(command).map_err(external)?;
+            }
         }
-        let status = Command::new(&self.program)
-            .args(build_apply_arguments(state, force, dry_run))
-            .env("HOME", &state.local_home)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(|error| {
-                (
-                    ApplyFailureKind::External,
-                    AppError::new(
-                        ErrorKind::External,
-                        format!("could not execute chezmoi apply: {error}"),
-                    ),
-                )
-            })?;
-        if status.success() {
-            Ok(())
-        } else {
-            let error = AppError::external("chezmoi apply", status);
-            let kind =
-                if !force && error.exit_code() == 1 && self.detect_destination_conflict(state) {
-                    ApplyFailureKind::Conflict
-                } else {
-                    ApplyFailureKind::External
-                };
-            Err((kind, error))
-        }
-    }
-
-    fn detect_destination_conflict(&self, state: &InitState) -> bool {
-        let Ok(status_output) = self.read_only_command(state, &["status"], "chezmoi status") else {
-            return false;
+        let mut command = self.command(state);
+        command
+            // A dry run changes nothing, and the conflicts were ruled out above.
+            .args((force || dry_run).then_some("--force=true"))
+            .args(dry_run.then_some("--dry-run=true"))
+            .arg("apply")
+            .stdin(Stdio::inherit());
+        let Err(error) = run(command) else {
+            return Ok(());
         };
-        status_output
-            .lines()
-            .any(|line| line.as_bytes().first().is_some_and(|byte| *byte != b' '))
+        // A local file may have been edited since the check above.
+        if !force {
+            if let Ok(changes) = self.local_changes(state) {
+                if !changes.conflicts.is_empty() {
+                    return Err(conflict(state, &changes.conflicts));
+                }
+            }
+        }
+        Err(external(error))
     }
 
     pub fn inspect(&self, state: &InitState) -> AppResult<ChezmoiInspection> {
-        let version = self.version_line()?;
-        if !version.starts_with(&format!("chezmoi version v{EXPECTED_VERSION}")) {
-            return Err(AppError::new(
-                ErrorKind::External,
-                format!(
-                    "incompatible chezmoi version; expected v{EXPECTED_VERSION}, found {}",
-                    version.trim()
-                ),
-            ));
-        }
-        let managed = self.read_only_command(state, &["managed"], "chezmoi managed")?;
-        let changes = self.read_only_command(state, &["status"], "chezmoi status")?;
         Ok(ChezmoiInspection {
-            version,
-            managed,
-            changes,
+            version: self.compatible_version()?,
+            managed: self.read(state, &["managed"])?,
+            changes: self.read(state, &["status"])?,
         })
     }
 
-    fn version_line(&self) -> AppResult<String> {
+    /// Find the local differences that applying the source would overwrite.
+    fn local_changes(&self, state: &InitState) -> AppResult<LocalChanges> {
+        let managed = self.read(state, &["managed", "--include=dirs"])?;
+        let directories: BTreeSet<_> = managed.lines().collect();
+        // chezmoi fails instead of reporting a file where the source has a directory.
+        let blocked: Vec<_> = directories
+            .iter()
+            .filter(|target| {
+                fs::metadata(state.local_home.join(target)).is_ok_and(|metadata| !metadata.is_dir())
+            })
+            .map(|target| (*target).to_owned())
+            .collect();
+        if !blocked.is_empty() {
+            return Ok(LocalChanges {
+                conflicts: blocked,
+                permissions: Vec::new(),
+            });
+        }
+        let mut changes = LocalChanges::default();
+        let status = self.read(state, &["status"])?;
+        if status.is_empty() {
+            return Ok(changes);
+        }
+        let dump = self.read(state, &["state", "dump", "--format=json"])?;
+        let written: StateDump = serde_json::from_str(&dump).map_err(|error| {
+            AppError::new(
+                ErrorKind::External,
+                format!("could not decode chezmoi persistent state: {error}"),
+            )
+        })?;
+        for (local, apply, target) in status.lines().filter_map(parse_status_line) {
+            if matches!(apply, ' ' | 'R') || (local, apply) == (' ', 'A') {
+                continue;
+            }
+            let path = state.local_home.join(target);
+            let is_directory = fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir());
+            if apply == 'M'
+                && (is_directory && directories.contains(target)
+                    || !is_directory && self.has_source_contents(state, &path))
+            {
+                changes.permissions.push(path);
+            } else if local != ' ' || !written.is_intact(&path) {
+                changes.conflicts.push(target.to_owned());
+            }
+        }
+        Ok(changes)
+    }
+
+    /// Whether a local file differs from the source in nothing but its permissions.
+    fn has_source_contents(&self, state: &InitState, path: &Path) -> bool {
+        let Ok(local) = sha256_file(path) else {
+            return false;
+        };
+        self.command(state)
+            .arg("cat")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| output.status.success() && sha256_bytes(&output.stdout) == local)
+    }
+
+    fn compatible_version(&self) -> AppResult<String> {
         let output = Command::new(&self.program)
             .arg("--version")
             .output()
-            .map_err(|error| {
-                AppError::new(
-                    ErrorKind::External,
-                    format!("could not execute chezmoi: {error}"),
-                )
-            })?;
+            .map_err(|error| execution_error("chezmoi", error))?;
         if !output.status.success() {
             return Err(AppError::external("chezmoi --version", output.status));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let compatible = version
+            .strip_prefix("chezmoi version v")
+            .and_then(|version| version.split([',', ' ']).next())
+            == Some(EXPECTED_VERSION);
+        if !compatible {
+            return Err(AppError::new(
+                ErrorKind::External,
+                format!(
+                    "incompatible chezmoi version; expected v{EXPECTED_VERSION}, found {version}"
+                ),
+            ));
+        }
+        Ok(version)
     }
 
-    fn read_only_command(
-        &self,
-        state: &InitState,
-        command: &[&str],
-        label: &str,
-    ) -> AppResult<String> {
-        let output = Command::new(&self.program)
-            .args(build_global_arguments(state))
-            .args(command)
-            .env("HOME", &state.local_home)
+    fn read(&self, state: &InitState, arguments: &[&str]) -> AppResult<String> {
+        let label = format!("chezmoi {}", arguments.join(" "));
+        let output = self
+            .command(state)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
             .output()
-            .map_err(|error| {
-                AppError::new(
-                    ErrorKind::External,
-                    format!("could not execute {label}: {error}"),
-                )
-            })?;
+            .map_err(|error| execution_error(&label, error))?;
         if !output.status.success() {
             return Err(AppError::external(label, output.status));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        // Leading spaces are significant in the status format.
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_owned())
+    }
+
+    /// Build a command confined to the eden-home source, state, and configuration.
+    fn command(&self, state: &InitState) -> Command {
+        let mut command = Command::new(&self.program);
+        command
+            .arg("--config")
+            .arg(state.persistent_state.with_file_name("chezmoi.toml"))
+            .arg("--source")
+            .arg(&state.source)
+            .arg("--destination")
+            .arg(&state.local_home)
+            .arg("--persistent-state")
+            .arg(&state.persistent_state)
+            .arg("--cache")
+            .arg(&state.cache)
+            .args([
+                "--error-on-conflict=true",
+                "--less-interactive=true",
+                "--no-tty=true",
+            ])
+            .env("HOME", &state.local_home)
+            .env("XDG_CONFIG_HOME", state.local_home.join(".config"))
+            .env("XDG_DATA_HOME", state.local_home.join(".local/share"))
+            .env("XDG_STATE_HOME", state.local_home.join(".local/state"))
+            .env("XDG_CACHE_HOME", state.local_home.join(".cache"));
+        command
     }
 }
 
-fn build_apply_arguments(state: &InitState, force: bool, dry_run: bool) -> Vec<OsString> {
-    let mut arguments = build_global_arguments(state);
-    if force {
-        arguments.push(OsString::from("--force=true"));
-    }
-    if dry_run {
-        arguments.push(OsString::from("--dry-run=true"));
-    }
-    arguments.push(OsString::from("apply"));
-    arguments
+/// Differences between the local home and the source that chezmoi does not resolve by itself.
+#[derive(Debug, Default)]
+struct LocalChanges {
+    /// Targets whose local contents would be lost.
+    conflicts: Vec<String>,
+    /// Targets that differ in permissions alone.
+    permissions: Vec<PathBuf>,
 }
 
-fn build_global_arguments(state: &InitState) -> Vec<OsString> {
-    vec![
-        OsString::from("--source"),
-        state.source.as_os_str().to_owned(),
-        OsString::from("--destination"),
-        state.local_home.as_os_str().to_owned(),
-        OsString::from("--persistent-state"),
-        state.persistent_state.as_os_str().to_owned(),
-        OsString::from("--cache"),
-        state.cache.as_os_str().to_owned(),
-        OsString::from("--error-on-conflict=true"),
-        OsString::from("--no-tty=true"),
-    ]
+/// What chezmoi recorded about the targets that it wrote.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StateDump {
+    #[serde(default)]
+    entry_state: BTreeMap<PathBuf, WrittenEntry>,
+}
+
+#[derive(Deserialize)]
+struct WrittenEntry {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(rename = "contentsSHA256")]
+    contents_sha256: Option<String>,
+}
+
+impl StateDump {
+    /// Whether chezmoi wrote everything at this path and nobody changed it since.
+    ///
+    /// chezmoi replaces or removes a directory with all of its contents, but reports only the
+    /// directory itself.
+    fn is_intact(&self, path: &Path) -> bool {
+        let (Ok(metadata), Some(entry)) = (fs::symlink_metadata(path), self.entry_state.get(path))
+        else {
+            return false;
+        };
+        if metadata.is_dir() {
+            entry.kind == "dir"
+                && fs::read_dir(path).is_ok_and(|mut entries| {
+                    entries.all(|entry| entry.is_ok_and(|entry| self.is_intact(&entry.path())))
+                })
+        } else if metadata.is_symlink() {
+            entry.kind == "symlink"
+                && fs::read_link(path).is_ok_and(|link| {
+                    entry.contents_sha256.as_deref()
+                        == Some(&sha256_bytes(link.as_os_str().as_bytes()))
+                })
+        } else {
+            entry.kind == "file"
+                && sha256_file(path)
+                    .is_ok_and(|actual| entry.contents_sha256.as_deref() == Some(&actual))
+        }
+    }
+}
+
+/// Split a line of `chezmoi status` into its two columns and the target.
+///
+/// The first column is the difference between what chezmoi last wrote and the local target, and
+/// the second one is what applying would do. chezmoi reports nothing in the first column for a
+/// target that it never wrote.
+fn parse_status_line(line: &str) -> Option<(char, char, &str)> {
+    let mut columns = line.chars();
+    Some((columns.next()?, columns.next()?, line.get(3..)?))
+}
+
+/// Run `chezmoi apply` with its output visible.
+fn run(mut command: Command) -> AppResult {
+    let status = command
+        .status()
+        .map_err(|error| execution_error("chezmoi apply", error))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(AppError::external("chezmoi apply", status))
+    }
+}
+
+fn conflict(state: &InitState, conflicts: &[String]) -> (ApplyFailureKind, AppError) {
+    (ApplyFailureKind::Conflict, conflict_error(state, conflicts))
+}
+
+fn conflict_error(state: &InitState, conflicts: &[String]) -> AppError {
+    AppError::new(
+        ErrorKind::User,
+        format!(
+            "local files in {} differ from the source and were not written by eden-home: {}; nothing was applied. Merge your changes into {}, or discard them with `eden-home apply --local-home {} --force`",
+            state.local_home.display(),
+            conflicts.join(", "),
+            state.source.display(),
+            state.local_home.display()
+        ),
+    )
+}
+
+fn execution_error(label: &str, error: std::io::Error) -> AppError {
+    AppError::new(
+        ErrorKind::External,
+        format!("could not execute {label}: {error}"),
+    )
 }
 
 #[cfg(test)]
@@ -206,7 +334,6 @@ mod tests {
     use super::*;
     use eden_core::child_exit_code;
     use eden_test_support::TestContext;
-    use std::fs;
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
 
@@ -226,73 +353,207 @@ mod tests {
             source,
             persistent_state,
             cache,
-            seeded_files: Vec::new(),
+        }
+    }
+
+    /// A fake that answers `status` and `state dump` and delegates `apply` to the given script.
+    ///
+    /// The source has one directory, `.dir`, and every file in it contains `source`.
+    fn fake(context: &TestContext, status: &str, written: &str, apply: &str) -> Chezmoi {
+        Chezmoi::new(context.fake_command(
+            "chezmoi",
+            &format!(
+                r#"
+if [ "${{1:-}}" = "--version" ]; then
+  printf 'chezmoi version v2.75.0, commit abc\n'
+  exit 0
+fi
+case "$*" in
+  *" managed --include=dirs") echo .dir ;;
+  *" cat "*) printf source ;;
+  *" status") printf '%s' '{status}' ;;
+  *" state dump --format=json") printf '%s' '{{"configState":{{}},"entryState":{{{written}}}}}' ;;
+  *) {apply} ;;
+esac
+"#
+            ),
+        ))
+    }
+
+    #[test]
+    fn confines_chezmoi_to_the_eden_home_configuration() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let log = context.root().join("log");
+        let apply = format!(
+            "{{ printf '<%s>\n' \"$@\"; printf 'config=%s home=%s\n' \"$XDG_CONFIG_HOME\" \"$HOME\"; }} > '{}'",
+            log.display()
+        );
+
+        fake(&context, "", "", &apply)
+            .apply(&state, true, true)
+            .unwrap();
+
+        let log = fs::read_to_string(log).unwrap();
+        let local_home = state.local_home.display();
+        for expected in [
+            format!("<--config>\n<{local_home}/chezmoi.toml>\n"),
+            format!("<--source>\n<{}>\n", state.source.display()),
+            format!("<--destination>\n<{local_home}>\n"),
+            format!(
+                "<--persistent-state>\n<{}>\n",
+                state.persistent_state.display()
+            ),
+            format!("<--cache>\n<{}>\n", state.cache.display()),
+            "<--less-interactive=true>\n".to_owned(),
+            "<--force=true>\n<--dry-run=true>\n<apply>\n".to_owned(),
+            format!("config={local_home}/.config home={local_home}\n"),
+        ] {
+            assert!(log.contains(&expected), "missing {expected:?} in {log}");
+        }
+    }
+
+    fn written(entries: &[(&Path, &str, Option<&str>)]) -> String {
+        entries
+            .iter()
+            .map(|(path, kind, contents)| {
+                let contents = contents
+                    .map(|contents| {
+                        format!(
+                            ",\"contentsSHA256\":\"{}\"",
+                            sha256_bytes(contents.as_bytes())
+                        )
+                    })
+                    .unwrap_or_default();
+                format!("\"{}\":{{\"type\":\"{kind}\"{contents}}}", path.display())
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    fn only_contents_that_would_be_lost_are_conflicts() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let home = &state.local_home;
+        for (name, contents) in [
+            (".written", "old"),
+            (".unmanaged", "mine"),
+            (".edited", "mine"),
+            (".same", "source"),
+            (".removed", "mine"),
+        ] {
+            fs::write(home.join(name), contents).unwrap();
+        }
+        fs::create_dir(home.join(".dir")).unwrap();
+        let status = " M .written\n M .unmanaged\n A .new\n R script.sh\nMM .edited\nDA .deleted\nMM .same\n M .dir\n D .removed";
+        let entries = written(&[(&home.join(".written"), "file", Some("old"))]);
+
+        let changes = fake(&context, status, &entries, "exit 9")
+            .local_changes(&state)
+            .unwrap();
+
+        assert_eq!(
+            changes.conflicts,
+            [".unmanaged", ".edited", ".deleted", ".removed"]
+        );
+        assert_eq!(changes.permissions, [home.join(".same"), home.join(".dir")]);
+    }
+
+    #[test]
+    fn a_directory_is_replaced_only_when_nothing_in_it_is_the_users() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let old = state.local_home.join(".old");
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("file"), "old").unwrap();
+        std::os::unix::fs::symlink("file", old.join("link")).unwrap();
+        let entries = written(&[
+            (&old, "dir", None),
+            (&old.join("file"), "file", Some("old")),
+            (&old.join("link"), "symlink", Some("file")),
+        ]);
+        for status in [" M .old", " D .old"] {
+            let conflicts = || {
+                fake(&context, status, &entries, "exit 9")
+                    .local_changes(&state)
+                    .unwrap()
+                    .conflicts
+            };
+            assert!(conflicts().is_empty());
+
+            fs::write(old.join("mine"), "").unwrap();
+            assert_eq!(conflicts(), [".old"]);
+            fs::remove_file(old.join("mine")).unwrap();
+
+            fs::write(old.join("file"), "edited").unwrap();
+            assert_eq!(conflicts(), [".old"]);
+            fs::write(old.join("file"), "old").unwrap();
         }
     }
 
     #[test]
-    fn constructs_fixed_arguments_as_an_array() {
+    fn a_file_in_place_of_a_directory_is_a_conflict() {
         let context = TestContext::new();
         let state = state(&context);
-        let arguments = build_apply_arguments(&state, true, true);
-        let arguments: Vec<_> = arguments
-            .iter()
-            .map(|value| value.to_string_lossy().into_owned())
-            .collect();
+        fs::write(state.local_home.join(".dir"), "mine").unwrap();
 
-        assert_eq!(
-            arguments,
-            [
-                "--source",
-                state.source.to_str().unwrap(),
-                "--destination",
-                state.local_home.to_str().unwrap(),
-                "--persistent-state",
-                state.persistent_state.to_str().unwrap(),
-                "--cache",
-                state.cache.to_str().unwrap(),
-                "--error-on-conflict=true",
-                "--no-tty=true",
-                "--force=true",
-                "--dry-run=true",
-                "apply",
-            ]
-        );
+        let (kind, error) = fake(&context, "unreachable", "", "exit 9")
+            .apply(&state, false, false)
+            .unwrap_err();
+
+        assert_eq!(kind, ApplyFailureKind::Conflict);
+        assert!(error.message().contains(".dir"));
+    }
+
+    #[test]
+    fn a_never_written_local_file_stops_the_apply_unless_forced() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let applied = context.root().join("applied");
+        let apply = format!("touch '{}'", applied.display());
+        let runner = fake(&context, " M .bashrc", "", &apply);
+
+        let (kind, error) = runner.apply(&state, false, false).unwrap_err();
+        assert_eq!(kind, ApplyFailureKind::Conflict);
+        assert!(error.message().contains(".bashrc"));
+        assert!(!applied.exists());
+
+        runner.apply(&state, true, false).unwrap();
+        assert!(applied.exists());
+    }
+
+    #[test]
+    fn a_failing_script_is_not_a_conflict() {
+        let context = TestContext::new();
+        let (kind, error) = fake(&context, " R fail.sh", "", "exit 1")
+            .apply(&state(&context), false, false)
+            .unwrap_err();
+
+        assert_eq!(kind, ApplyFailureKind::External);
+        assert_eq!(error.exit_code(), 1);
     }
 
     #[test]
     fn rejects_incompatible_chezmoi_before_apply() {
         let context = TestContext::new();
-        let fake = context.fake_command("chezmoi", "printf 'chezmoi version v9.9.9\\n'");
+        let fake = context.fake_command("chezmoi", "printf 'chezmoi version v2.75.01\\n'");
         let runner = Chezmoi::new(fake);
 
-        let error = runner.apply(&state(&context), false, false).unwrap_err();
+        let (_, error) = runner.apply(&state(&context), false, false).unwrap_err();
 
         assert_eq!(error.exit_code(), 1);
         assert!(error.to_string().contains("incompatible chezmoi version"));
     }
 
     #[test]
-    fn returns_external_exit_status_without_shell_reinterpretation() {
+    fn returns_the_external_exit_status() {
         let context = TestContext::new();
-        let fake = context.fake_command(
-            "chezmoi",
-            r#"
-if [ "${1:-}" = "--version" ]; then
-  printf 'chezmoi version v2.75.0\n'
-  exit 0
-fi
-printf '<%s>\n' "$@"
-printf 'conflict\n' >&2
-exit 17
-"#,
-        );
-        let runner = Chezmoi::new(fake);
-
-        let error = runner.apply(&state(&context), false, false).unwrap_err();
+        let (_, error) = fake(&context, "", "", "exit 17")
+            .apply(&state(&context), false, false)
+            .unwrap_err();
 
         assert_eq!(error.exit_code(), 17);
-        assert!(error.to_string().contains("chezmoi apply"));
     }
 
     #[test]
@@ -314,7 +575,7 @@ if [ "${1:-}" = "--version" ]; then
 fi
 case "${*}" in
   *" managed") printf '.bashrc\n.zshrc\n' ;;
-  *" status") printf 'M .bashrc\n' ;;
+  *" status") printf ' M .bashrc\n' ;;
   *) exit 31 ;;
 esac
 "#,
@@ -323,6 +584,6 @@ esac
         let inspection = Chezmoi::new(fake).inspect(&state(&context)).unwrap();
 
         assert_eq!(inspection.managed, ".bashrc\n.zshrc");
-        assert_eq!(inspection.changes, "M .bashrc");
+        assert_eq!(inspection.changes, " M .bashrc");
     }
 }

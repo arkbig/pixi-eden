@@ -5,8 +5,9 @@ umask 022
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 readonly ROOT
-readonly PIXI_EDEN_CLI="${PIXI_EDEN_BIN:-$ROOT/target/release/pixi-eden}"
-readonly EDEN_HOME_CLI="${EDEN_HOME_BIN:-$ROOT/target/release/eden-home}"
+readonly TARGET="${CARGO_BUILD_TARGET:-x86_64-unknown-linux-gnu}"
+readonly PIXI_EDEN_CLI="$ROOT/dist/pixi-eden-$TARGET"
+readonly EDEN_HOME_CLI="$ROOT/dist/eden-home-$TARGET"
 WORK_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pixi-eden-contract.XXXXXX")
 readonly WORK_ROOT
 
@@ -66,43 +67,44 @@ contract_assert_status() {
     printf '[contract] PASS %s (exit=%s)\n' "$label" "$actual"
 }
 
-[ -x "$PIXI_EDEN_CLI" ] || contract_fail "missing pixi-eden binary: $PIXI_EDEN_CLI"
-[ -x "$EDEN_HOME_CLI" ] || contract_fail "missing eden-home binary: $EDEN_HOME_CLI"
+if [ ! -x "$PIXI_EDEN_CLI" ] || [ ! -x "$EDEN_HOME_CLI" ]; then
+    contract_fail 'dist is missing; run scripts/package-release.sh first'
+fi
 
-# 1. help exits 0 with stdout only
+# Help exits 0 with stdout only
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/help" "$WORK_ROOT/help/cwd" "$WORK_ROOT/help/res" --help
 contract_assert_status "pixi-eden-help" 0 "$WORK_ROOT/help/res"
 if [ ! -s "$WORK_ROOT/help/res.out" ] || [ -s "$WORK_ROOT/help/res.err" ]; then
     contract_fail "pixi-eden --help must write only to stdout"
 fi
 
-contract_invoke "$EDEN_HOME_CLI" "$WORK_ROOT/ho-help" "$WORK_ROOT/ho-help/cwd" "$WORK_ROOT/ho-help/res" --help
-contract_assert_status "eden-home-help" 0 "$WORK_ROOT/ho-help/res"
-if [ ! -s "$WORK_ROOT/ho-help/res.out" ] || [ -s "$WORK_ROOT/ho-help/res.err" ]; then
+contract_invoke "$EDEN_HOME_CLI" "$WORK_ROOT/eh-help" "$WORK_ROOT/eh-help/cwd" "$WORK_ROOT/eh-help/res" --help
+contract_assert_status "eden-home-help" 0 "$WORK_ROOT/eh-help/res"
+if [ ! -s "$WORK_ROOT/eh-help/res.out" ] || [ -s "$WORK_ROOT/eh-help/res.err" ]; then
     contract_fail "eden-home --help must write only to stdout"
 fi
 
-# 2. unknown options exit 2 with stderr only
+# Unknown options exit 2 with stderr only
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/opt" "$WORK_ROOT/opt/cwd" "$WORK_ROOT/opt/res" install --unknown
 contract_assert_status "pixi-eden-unknown-option" 2 "$WORK_ROOT/opt/res"
 if [ -s "$WORK_ROOT/opt/res.out" ] || [ ! -s "$WORK_ROOT/opt/res.err" ]; then
     contract_fail "pixi-eden unknown option must write only to stderr"
 fi
 
-contract_invoke "$EDEN_HOME_CLI" "$WORK_ROOT/ho-opt" "$WORK_ROOT/ho-opt/cwd" "$WORK_ROOT/ho-opt/res" status --unknown
-contract_assert_status "eden-home-unknown-option" 2 "$WORK_ROOT/ho-opt/res"
-if [ -s "$WORK_ROOT/ho-opt/res.out" ] || [ ! -s "$WORK_ROOT/ho-opt/res.err" ]; then
+contract_invoke "$EDEN_HOME_CLI" "$WORK_ROOT/eh-opt" "$WORK_ROOT/eh-opt/cwd" "$WORK_ROOT/eh-opt/res" status --unknown
+contract_assert_status "eden-home-unknown-option" 2 "$WORK_ROOT/eh-opt/res"
+if [ -s "$WORK_ROOT/eh-opt/res.out" ] || [ ! -s "$WORK_ROOT/eh-opt/res.err" ]; then
     contract_fail "eden-home unknown option must write only to stderr"
 fi
 
-# 3. run without command exits 2 with empty stdout
+# Run without command exits 2 with empty stdout
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/run" "$WORK_ROOT/run/cwd" "$WORK_ROOT/run/res" run
 contract_assert_status "run-no-command" 2 "$WORK_ROOT/run/res"
 if [ -s "$WORK_ROOT/run/res.out" ]; then
     contract_fail "run without command must not print to stdout"
 fi
 
-# 4. generate direnv --force exits 2 without creating .envrc
+# Generate direnv --force exits 2 without creating .envrc
 mkdir -p "$WORK_ROOT/dirf/proj"
 printf '[workspace]\nname = "demo"\nchannels = ["conda-forge"]\nplatforms = ["linux-64"]\n' >"$WORK_ROOT/dirf/proj/pixi.toml"
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/dirf" "$WORK_ROOT/dirf/proj" "$WORK_ROOT/dirf/res" generate direnv --force
@@ -111,21 +113,21 @@ if [ -e "$WORK_ROOT/dirf/proj/.envrc" ]; then
     contract_fail "generate direnv --force must not create .envrc"
 fi
 
-# 5. shell without TTY exits 1 with empty stdout
+# Shell without TTY exits 1 with empty stdout
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/sh" "$WORK_ROOT/sh/cwd" "$WORK_ROOT/sh/res" shell
 contract_assert_status "shell-non-tty" 1 "$WORK_ROOT/sh/res"
 if [ -s "$WORK_ROOT/sh/res.out" ]; then
     contract_fail "shell without TTY must not print to stdout"
 fi
 
-# 6. hook bash without installation exits 1 with empty stdout
+# Hook bash without installation exits 1 with empty stdout
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/hk" "$WORK_ROOT/hk/cwd" "$WORK_ROOT/hk/res" hook bash
 contract_assert_status "hook-uninstalled" 1 "$WORK_ROOT/hk/res"
 if [ -s "$WORK_ROOT/hk/res.out" ]; then
     contract_fail "hook failure must not emit partial stdout"
 fi
 
-# 7. generate direnv creates .envrc, preserves user lines, is idempotent, and protects unmanaged .envrc
+# Generate direnv creates .envrc, preserves user lines, is idempotent, and protects unmanaged .envrc
 mkdir -p "$WORK_ROOT/dir/proj"
 printf '[workspace]\nname = "demo"\nchannels = ["conda-forge"]\nplatforms = ["linux-64"]\n' >"$WORK_ROOT/dir/proj/pixi.toml"
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/dir" "$WORK_ROOT/dir/proj" "$WORK_ROOT/dir/res1" generate direnv
@@ -147,7 +149,7 @@ if [ "$(cat "$WORK_ROOT/diru/proj/.envrc")" != $'# unmanaged\nexport KEEP=1' ]; 
     contract_fail "generate direnv modified unmanaged .envrc"
 fi
 
-# 8. generate dockerfile overwrite protection, --force one-generation backup, and .bak collision
+# Generate dockerfile overwrite protection, --force one-generation backup, and .bak collision
 mkdir -p "$WORK_ROOT/df/proj"
 printf '[workspace]\nname = "demo"\nchannels = ["conda-forge"]\nplatforms = ["linux-64"]\n' >"$WORK_ROOT/df/proj/pixi.toml"
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/df" "$WORK_ROOT/df/proj" "$WORK_ROOT/df/res1" generate dockerfile
@@ -171,7 +173,7 @@ if ! cmp -s "$WORK_ROOT/df/proj/Dockerfile.bak" "$WORK_ROOT/df/Dockerfile.bak.be
     contract_fail "generate dockerfile --force overwrote existing Dockerfile.bak"
 fi
 
-# 9. generate devcontainer creates expected files and protects existing files
+# Generate devcontainer creates expected files and protects existing files
 mkdir -p "$WORK_ROOT/dc/proj"
 printf '[workspace]\nname = "demo"\nchannels = ["conda-forge"]\nplatforms = ["linux-64"]\n' >"$WORK_ROOT/dc/proj/pixi.toml"
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/dc" "$WORK_ROOT/dc/proj" "$WORK_ROOT/dc/res1" generate devcontainer
@@ -185,7 +187,7 @@ printf '\n# user edit\n' >>"$WORK_ROOT/dc/proj/.devcontainer/compose.yaml"
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/dc" "$WORK_ROOT/dc/proj" "$WORK_ROOT/dc/res2" generate devcontainer
 contract_assert_status "generate-devcontainer-protect-existing" 1 "$WORK_ROOT/dc/res2"
 
-# 10. unexpose refuses unmanaged destination without removing it
+# Unexpose refuses unmanaged destination without removing it
 mkdir -p "$WORK_ROOT/unex/home"
 printf 'keep-me\n' >"$WORK_ROOT/unex/home/unmanaged"
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/unex" "$WORK_ROOT/unex/home" "$WORK_ROOT/unex/res" unexpose "$WORK_ROOT/unex/home/unmanaged"
@@ -194,12 +196,12 @@ if [ ! -f "$WORK_ROOT/unex/home/unmanaged" ]; then
     contract_fail "unexpose removed unmanaged file"
 fi
 
-# 11. version and status succeed when uninstalled
+# Version and status succeed when uninstalled
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/ver" "$WORK_ROOT/ver/cwd" "$WORK_ROOT/ver/res" version
 contract_assert_status "version-uninstalled" 0 "$WORK_ROOT/ver/res"
 contract_invoke "$PIXI_EDEN_CLI" "$WORK_ROOT/st" "$WORK_ROOT/st/cwd" "$WORK_ROOT/st/res" status
 contract_assert_status "status-uninstalled" 0 "$WORK_ROOT/st/res"
-contract_invoke "$EDEN_HOME_CLI" "$WORK_ROOT/host" "$WORK_ROOT/host/cwd" "$WORK_ROOT/host/res" status
-contract_assert_status "eden-home-status-uninitialized" 0 "$WORK_ROOT/host/res"
+contract_invoke "$EDEN_HOME_CLI" "$WORK_ROOT/eh-st" "$WORK_ROOT/eh-st/cwd" "$WORK_ROOT/eh-st/res" status
+contract_assert_status "eden-home-status-uninitialized" 0 "$WORK_ROOT/eh-st/res"
 
 printf '[contract] ALL CLI CONTRACT CHECKS PASSED\n'

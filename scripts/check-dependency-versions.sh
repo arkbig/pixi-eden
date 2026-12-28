@@ -2,6 +2,26 @@
 
 set -Eeuo pipefail
 
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+readonly ROOT
+
+# @description Print a version constant from the sources.
+# @arg $1 string The source path relative to the repository.
+# @arg $2 string The constant name.
+# @stdout The pinned version.
+# @stderr The missing constant.
+# @exitcode 0 When the constant exists.
+# @exitcode 1 When it does not.
+dep_version_pinned() {
+    local version
+    version=$(sed -n "s/^.*const $2: &str = \"\(.*\)\";\$/\1/p" "$ROOT/$1")
+    [ -n "$version" ] || {
+        printf '[dependency-versions] ERROR %s is missing in %s\n' "$2" "$1" >&2
+        return 1
+    }
+    printf '%s\n' "$version"
+}
+
 # @description Print the latest stable release tag for a GitHub repository.
 # @arg $1 string The GitHub owner/repository pair.
 # @stdout The latest release tag.
@@ -24,6 +44,9 @@ dep_version_report() {
     printf '%-8s pinned=%-10s latest=%s\n' "$tool" "$pinned" "$latest"
 }
 
-dep_version_report Pixi 0.87.0 prefix-dev/pixi
-dep_version_report direnv 2.38.2 direnv/direnv
-dep_version_report chezmoi 2.75.0 twpayne/chezmoi
+pinned=$(dep_version_pinned crates/pixi-eden/src/dependencies.rs PIXI_VERSION)
+dep_version_report Pixi "$pinned" prefix-dev/pixi
+pinned=$(dep_version_pinned crates/pixi-eden/src/dependencies.rs DIRENV_VERSION)
+dep_version_report direnv "$pinned" direnv/direnv
+pinned=$(dep_version_pinned crates/eden-home/src/chezmoi.rs EXPECTED_VERSION)
+dep_version_report chezmoi "$pinned" twpayne/chezmoi

@@ -1,6 +1,6 @@
-use crate::atomic::{AtomicWrite, atomic_write};
+use crate::machine::machine_id_is_safe;
 use crate::safe_fs::{
-    DirectoryHandle, SafeFsError, current_uid, validate_absolute_path, validate_owned_directory,
+    SafeFsError, current_uid, read_owned_file, validate_absolute_path, validate_owned_directory,
     validate_owned_regular_file,
 };
 use crate::{AppError, ErrorKind};
@@ -53,14 +53,13 @@ pub struct State {
     pub pixi: Artifact,
     pub direnv: Artifact,
     pub generation: u64,
-    pub release: Option<ReleaseMetadata>,
+    pub release: ReleaseMetadata,
     pub managed_roots: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
 pub enum StateError {
     Decode(serde_json::Error),
-    Encode(serde_json::Error),
     Invalid(&'static str),
     UnknownVersion(u32),
     HashMismatch {
@@ -83,7 +82,6 @@ impl fmt::Display for StateError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Decode(error) => write!(formatter, "could not decode state: {error}"),
-            Self::Encode(error) => write!(formatter, "could not encode state: {error}"),
             Self::Invalid(reason) => write!(formatter, "invalid state: {reason}"),
             Self::UnknownVersion(version) => {
                 write!(formatter, "unsupported state version: {version}")
@@ -129,57 +127,38 @@ impl From<StateError> for AppError {
             | StateError::HashMismatch { .. }
             | StateError::OutsideManagedRoot { .. } => ErrorKind::User,
             StateError::Filesystem(_) => ErrorKind::System,
-            StateError::Encode(_) | StateError::Io { .. } => ErrorKind::System,
+            StateError::Io { .. } => ErrorKind::System,
         };
         Self::new(kind, error.to_string())
     }
 }
 
 impl State {
+    /// Validate the installation and the integrity of every payload artifact.
+    ///
+    /// The launcher is excluded because `install.sh` updates it independently of the payload that
+    /// it dispatches to.
     pub fn validate(&self, expected_state_dir: &Path) -> Result<(), StateError> {
-        if self.state_version != STATE_VERSION {
-            return Err(StateError::UnknownVersion(self.state_version));
-        }
-        if self.generation == 0 {
-            return Err(StateError::Invalid("generation must be positive"));
-        }
-        if !machine_id_is_safe(&self.machine_id) {
-            return Err(StateError::Invalid("machine ID is unsafe"));
-        }
-        validate_owned_directory(expected_state_dir)?;
-        validate_canonical_equal(&self.state_dir, expected_state_dir, "state_dir")?;
-
+        self.validate_declaration(expected_state_dir)?;
         for path in [
             &self.account_home,
             &self.local_home,
             &self.data_dir,
             &self.config_dir,
-            &self.state_dir,
             &self.pixi_home,
-        ] {
+        ]
+        .into_iter()
+        .chain(&self.managed_roots)
+        {
             validate_owned_directory(path)?;
-        }
-        if self.home_mode == HomeMode::Nfs && self.account_home == self.local_home {
-            return Err(StateError::Invalid(
-                "NFS local home must differ from account home",
-            ));
-        }
-
-        if self.managed_roots.is_empty() {
-            return Err(StateError::Invalid("managed_roots is empty"));
-        }
-        for root in &self.managed_roots {
-            validate_owned_directory(root)?;
         }
         for artifact in [
             &self.binary,
-            &self.launcher,
             &self.runtime_artifact,
             &self.pixi,
             &self.direnv,
         ] {
-            validate_managed_path(&artifact.path, &self.managed_roots)?;
-            validate_artifact(artifact)?;
+            artifact.verify()?;
         }
         Ok(())
     }
@@ -191,13 +170,8 @@ impl State {
         expected_account_home: &Path,
         expected_machine_id: &str,
     ) -> Result<(), StateError> {
-        if self.state_version != STATE_VERSION {
-            return Err(StateError::UnknownVersion(self.state_version));
-        }
-        if self.generation == 0 {
-            return Err(StateError::Invalid("generation must be positive"));
-        }
-        if !machine_id_is_safe(&self.machine_id) || self.machine_id != expected_machine_id {
+        self.validate_declaration(expected_state_dir)?;
+        if self.machine_id != expected_machine_id {
             return Err(StateError::Invalid(
                 "peer machine ID does not match registry entry",
             ));
@@ -205,19 +179,35 @@ impl State {
         if self.home_mode != HomeMode::Nfs {
             return Err(StateError::Invalid("peer state is not NFS mode"));
         }
+        validate_canonical_equal(&self.account_home, expected_account_home, "account_home")
+    }
+
+    /// Validate everything the state claims without requiring its artifacts to be intact.
+    pub fn validate_declaration(&self, expected_state_dir: &Path) -> Result<(), StateError> {
+        if self.state_version != STATE_VERSION {
+            return Err(StateError::UnknownVersion(self.state_version));
+        }
+        if self.generation == 0 {
+            return Err(StateError::Invalid("generation must be positive"));
+        }
+        if !machine_id_is_safe(&self.machine_id) {
+            return Err(StateError::Invalid("machine ID is unsafe"));
+        }
         validate_owned_directory(expected_state_dir)?;
         validate_canonical_equal(&self.state_dir, expected_state_dir, "state_dir")?;
-        validate_canonical_equal(&self.account_home, expected_account_home, "account_home")?;
-
         for path in [
+            &self.account_home,
             &self.local_home,
             &self.data_dir,
             &self.config_dir,
             &self.pixi_home,
-        ] {
-            validate_peer_path(path)?;
+        ]
+        .into_iter()
+        .chain(&self.managed_roots)
+        {
+            validate_normalized_path(path)?;
         }
-        if self.account_home == self.local_home {
+        if self.home_mode == HomeMode::Nfs && self.account_home == self.local_home {
             return Err(StateError::Invalid(
                 "NFS local home must differ from account home",
             ));
@@ -225,80 +215,105 @@ impl State {
         if self.managed_roots.is_empty() {
             return Err(StateError::Invalid("managed_roots is empty"));
         }
-        for root in &self.managed_roots {
-            validate_peer_path(root)?;
+        for artifact in self.artifacts() {
+            artifact.validate_declaration(&self.managed_roots)?;
         }
-        for artifact in [
+        Ok(())
+    }
+
+    pub fn artifacts(&self) -> [&Artifact; 5] {
+        [
             &self.binary,
             &self.launcher,
             &self.runtime_artifact,
             &self.pixi,
             &self.direnv,
-        ] {
-            validate_peer_path(&artifact.path)?;
-            if !self
-                .managed_roots
-                .iter()
-                .any(|root| artifact.path.starts_with(root))
-            {
-                return Err(StateError::OutsideManagedRoot {
-                    path: artifact.path.clone(),
-                });
-            }
-            if artifact.owner_uid != current_uid() {
-                return Err(StateError::Filesystem(SafeFsError::WrongOwner {
-                    path: artifact.path.clone(),
-                    expected: current_uid(),
-                    actual: artifact.owner_uid,
-                }));
-            }
-            if artifact.sha256.len() != 64
-                || !artifact
-                    .sha256
-                    .bytes()
-                    .all(|character| character.is_ascii_hexdigit())
-            {
-                return Err(StateError::Invalid("artifact SHA-256 is malformed"));
-            }
+        ]
+    }
+}
+
+impl Artifact {
+    /// Verify that the file on disk is the recorded one.
+    pub fn verify(&self) -> Result<(), StateError> {
+        validate_owned_regular_file(&self.path)?;
+        let actual = sha256_file(&self.path)?;
+        if actual != self.sha256 {
+            return Err(StateError::HashMismatch {
+                path: self.path.clone(),
+                expected: self.sha256.clone(),
+                actual,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_declaration(&self, roots: &[PathBuf]) -> Result<(), StateError> {
+        validate_managed_path(&self.path, roots)?;
+        if self.owner_uid != current_uid() {
+            return Err(StateError::Filesystem(SafeFsError::WrongOwner {
+                path: self.path.clone(),
+                expected: current_uid(),
+                actual: self.owner_uid,
+            }));
+        }
+        if !sha256_is_well_formed(&self.sha256) {
+            return Err(StateError::Invalid("artifact SHA-256 is malformed"));
         }
         Ok(())
     }
 }
 
-fn validate_peer_path(path: &Path) -> Result<(), StateError> {
-    validate_absolute_path(path)?;
-    if path.components().any(|component| {
-        matches!(
-            component,
-            std::path::Component::CurDir | std::path::Component::ParentDir
-        )
-    }) {
-        return Err(StateError::Invalid(
-            "peer path contains a non-canonical component",
-        ));
-    }
-    #[cfg(unix)]
+pub fn sha256_is_well_formed(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn sha256_bytes(contents: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(contents))
+}
+
+/// Require a normalized path below one of the managed roots.
+pub fn validate_managed_path(path: &Path, roots: &[PathBuf]) -> Result<(), StateError> {
+    validate_normalized_path(path)?;
+    if !roots
+        .iter()
+        .any(|root| path != root && path.starts_with(root))
     {
-        use std::os::unix::ffi::OsStrExt;
-        if path
-            .as_os_str()
-            .as_bytes()
-            .windows(2)
-            .any(|bytes| bytes == b"//")
-            || path.as_os_str().as_bytes().len() > 1
-                && path.as_os_str().as_bytes().last() == Some(&b'/')
-        {
-            return Err(StateError::Invalid(
-                "peer path contains a non-canonical separator",
-            ));
-        }
+        return Err(StateError::OutsideManagedRoot {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+/// Require a lexically normalized absolute path without consulting the filesystem.
+fn validate_normalized_path(path: &Path) -> Result<(), StateError> {
+    validate_absolute_path(path)?;
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str() != path.as_os_str()
+        || path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(StateError::Invalid("path is not normalized"));
     }
     Ok(())
 }
 
 pub fn parse(serialized: &[u8], expected_state_dir: &Path) -> Result<State, StateError> {
-    let state: State = serde_json::from_slice(serialized).map_err(StateError::Decode)?;
+    let state = decode(serialized)?;
     state.validate(expected_state_dir)?;
+    Ok(state)
+}
+
+/// Load the state and verify every payload artifact.
+pub fn load(state_file: &Path, expected_state_dir: &Path) -> Result<State, StateError> {
+    parse(&read(state_file, expected_state_dir)?, expected_state_dir)
+}
+
+/// Load the state without requiring intact artifacts, for repair, removal, and dispatch.
+pub fn load_declared(state_file: &Path, expected_state_dir: &Path) -> Result<State, StateError> {
+    let state = decode(&read(state_file, expected_state_dir)?)?;
+    state.validate_declaration(expected_state_dir)?;
     Ok(state)
 }
 
@@ -308,27 +323,7 @@ pub fn load_peer(
     expected_account_home: &Path,
     expected_machine_id: &str,
 ) -> Result<State, StateError> {
-    validate_canonical_equal(
-        state_file
-            .parent()
-            .ok_or(StateError::Invalid("state file path has no parent"))?,
-        expected_state_dir,
-        "state parent directory",
-    )?;
-    validate_owned_regular_file(state_file)?;
-    let (parent, file_name) = split_file(state_file)?;
-    let handle = DirectoryHandle::open(parent)?;
-    let mut file: File = handle
-        .open_regular_file(file_name)
-        .map_err(StateError::Filesystem)?;
-    let mut serialized = Vec::new();
-    file.read_to_end(&mut serialized)
-        .map_err(|source| StateError::Io {
-            action: "read",
-            path: state_file.to_path_buf(),
-            source,
-        })?;
-    let state: State = serde_json::from_slice(&serialized).map_err(StateError::Decode)?;
+    let state = decode(&read(state_file, expected_state_dir)?)?;
     state.validate_peer(
         expected_state_dir,
         expected_account_home,
@@ -337,35 +332,11 @@ pub fn load_peer(
     Ok(state)
 }
 
-pub fn load(state_file: &Path, expected_state_dir: &Path) -> Result<State, StateError> {
-    validate_canonical_equal(
-        state_file
-            .parent()
-            .ok_or(StateError::Invalid("state file path has no parent"))?,
-        expected_state_dir,
-        "state parent directory",
-    )?;
-    validate_owned_regular_file(state_file)?;
-    let (parent, file_name) = split_file(state_file)?;
-    let handle = DirectoryHandle::open(parent)?;
-    let mut file: File = handle
-        .open_regular_file(file_name)
-        .map_err(StateError::Filesystem)?;
-    let mut serialized = Vec::new();
-    file.read_to_end(&mut serialized)
-        .map_err(|source| StateError::Io {
-            action: "read",
-            path: state_file.to_path_buf(),
-            source,
-        })?;
-    parse(&serialized, expected_state_dir)
+fn decode(serialized: &[u8]) -> Result<State, StateError> {
+    serde_json::from_slice(serialized).map_err(StateError::Decode)
 }
 
-pub fn write(
-    state_file: &Path,
-    expected_state_dir: &Path,
-    state: &State,
-) -> Result<(), StateError> {
+fn read(state_file: &Path, expected_state_dir: &Path) -> Result<Vec<u8>, StateError> {
     validate_canonical_equal(
         state_file
             .parent()
@@ -373,10 +344,7 @@ pub fn write(
         expected_state_dir,
         "state parent directory",
     )?;
-    state.validate(expected_state_dir)?;
-    let serialized = serde_json::to_vec_pretty(state).map_err(StateError::Encode)?;
-    atomic_write(AtomicWrite::new(state_file, &serialized, 0o600))?;
-    Ok(())
+    Ok(read_owned_file(state_file)?)
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, StateError> {
@@ -400,71 +368,6 @@ pub fn sha256_file(path: &Path) -> Result<String, StateError> {
         hasher.update(&buffer[..count]);
     }
     Ok(format!("{:x}", hasher.finalize()))
-}
-
-pub fn machine_id_is_safe(machine_id: &str) -> bool {
-    let mut characters = machine_id.bytes();
-    matches!(characters.next(), Some(first) if first.is_ascii_alphanumeric())
-        && characters.all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, b'.' | b'_' | b'-')
-        })
-}
-
-pub fn fallback_machine_id() -> Option<String> {
-    let hostname = std::fs::read_to_string("/etc/hostname").ok()?;
-    fallback_machine_id_for(current_uid(), &hostname)
-}
-
-fn fallback_machine_id_for(uid: u32, hostname: &str) -> Option<String> {
-    let hostname = hostname.trim();
-    if hostname.is_empty() {
-        return None;
-    }
-    let digest = format!("{:x}", Sha256::digest(hostname.as_bytes()));
-    Some(format!("fallback-{uid}-{}", &digest[..16]))
-}
-
-fn validate_artifact(artifact: &Artifact) -> Result<(), StateError> {
-    validate_owned_regular_file(&artifact.path)?;
-    if artifact.owner_uid != current_uid() {
-        return Err(StateError::Filesystem(SafeFsError::WrongOwner {
-            path: artifact.path.clone(),
-            expected: current_uid(),
-            actual: artifact.owner_uid,
-        }));
-    }
-    if artifact.sha256.len() != 64
-        || !artifact
-            .sha256
-            .bytes()
-            .all(|character| character.is_ascii_hexdigit())
-    {
-        return Err(StateError::Invalid("artifact SHA-256 is malformed"));
-    }
-    let actual = sha256_file(&artifact.path)?;
-    if actual != artifact.sha256 {
-        return Err(StateError::HashMismatch {
-            path: artifact.path.clone(),
-            expected: artifact.sha256.clone(),
-            actual,
-        });
-    }
-    Ok(())
-}
-
-fn validate_managed_path(path: &Path, roots: &[PathBuf]) -> Result<(), StateError> {
-    validate_absolute_path(path).map_err(StateError::Filesystem)?;
-    let canonical = path.canonicalize().map_err(|source| StateError::Io {
-        action: "canonicalize managed path",
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if canonical != path || !roots.iter().any(|root| canonical.starts_with(root)) {
-        return Err(StateError::OutsideManagedRoot {
-            path: path.to_path_buf(),
-        });
-    }
-    Ok(())
 }
 
 fn validate_canonical_equal(
@@ -491,17 +394,6 @@ fn validate_canonical_equal(
         }));
     }
     Ok(())
-}
-
-fn split_file(path: &Path) -> Result<(&Path, &Path), StateError> {
-    let parent = path
-        .parent()
-        .ok_or(StateError::Invalid("state file path has no parent"))?;
-    let name = path
-        .file_name()
-        .map(Path::new)
-        .ok_or(StateError::Invalid("state file path has no file name"))?;
-    Ok((parent, name))
 }
 
 #[cfg(test)]
@@ -566,10 +458,10 @@ mod tests {
                 owner_uid: current_uid(),
             },
             generation: 1,
-            release: Some(ReleaseMetadata {
+            release: ReleaseMetadata {
                 shared_release_version: None,
                 local_payload_version: env!("CARGO_PKG_VERSION").to_owned(),
-            }),
+            },
             managed_roots: vec![
                 data_dir,
                 config_dir,
@@ -586,7 +478,7 @@ mod tests {
         let state = fixture(&context);
         let state_file = state.state_dir.join("state.json");
 
-        write(&state_file, &state.state_dir, &state).unwrap();
+        std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
         let loaded = load(&state_file, &state.state_dir).unwrap();
 
         assert_eq!(loaded, state);
@@ -605,19 +497,6 @@ mod tests {
         value["state_version"] = Value::from(STATE_VERSION);
         value.as_object_mut().unwrap().remove("runtime_artifact");
         assert!(parse(&serde_json::to_vec(&value).unwrap(), &state.state_dir).is_err());
-    }
-
-    #[test]
-    fn fallback_machine_id_is_host_specific() {
-        assert_ne!(
-            fallback_machine_id_for(1000, "host-a"),
-            fallback_machine_id_for(1000, "host-b")
-        );
-        assert_eq!(
-            fallback_machine_id_for(1000, "  host-a\n"),
-            fallback_machine_id_for(1000, "host-a")
-        );
-        assert!(fallback_machine_id_for(1000, "  ").is_none());
     }
 
     #[test]
@@ -655,6 +534,21 @@ mod tests {
     }
 
     #[test]
+    fn launcher_updates_and_damaged_artifacts_stay_addressable() {
+        let context = TestContext::new();
+        let state = fixture(&context);
+        let state_file = state.state_dir.join("state.json");
+        std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+
+        std::fs::write(&state.launcher.path, b"launcher-v2").unwrap();
+        load(&state_file, &state.state_dir).unwrap();
+
+        std::fs::remove_file(&state.pixi.path).unwrap();
+        assert!(load(&state_file, &state.state_dir).is_err());
+        assert_eq!(load_declared(&state_file, &state.state_dir).unwrap(), state);
+    }
+
+    #[test]
     fn loads_peer_nfs_state_whose_local_paths_do_not_exist_locally() {
         let context = TestContext::new();
         let account_home = context.home().to_path_buf();
@@ -662,7 +556,7 @@ mod tests {
         std::fs::create_dir_all(&peer_state_dir).unwrap();
         let peer_local = PathBuf::from("/nonexistent-peer-host-local-home");
         let peer_data = peer_local.join(".local/share/pixi-eden");
-        let peer_config = peer_local.join(".local/config/pixi-eden");
+        let peer_config = peer_local.join(".config/pixi-eden");
         let peer_pixi = peer_data.join("pixi");
         let peer_bin = account_home.join(".local/bin");
         let hash = "a".repeat(64);
@@ -687,10 +581,10 @@ mod tests {
             pixi: peer_artifact(peer_pixi.join("bin/pixi")),
             direnv: peer_artifact(peer_pixi.join("bin/direnv")),
             generation: 1,
-            release: Some(ReleaseMetadata {
+            release: ReleaseMetadata {
                 shared_release_version: Some("0.10.0".to_owned()),
                 local_payload_version: "0.10.0".to_owned(),
-            }),
+            },
             managed_roots: vec![
                 peer_data,
                 peer_config,

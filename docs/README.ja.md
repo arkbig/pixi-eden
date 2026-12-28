@@ -15,7 +15,7 @@ PRD（目的・背景）
 | UC | [use-cases.ja.md](use-cases.ja.md) | アクター、システム境界、主要ゴール、通常フロー |
 | US/AC | [user-stories.ja.md](user-stories.ja.md) | ユーザー価値、UCとの紐付け、受入条件 |
 | ADR | [adr.ja.md](adr.ja.md) | 意思決定の理由、代替案、不採用理由、トレードオフ |
-| 移行・復旧 | [rust-migration.md](rust-migration.md) | 新規導入、旧Bashからの切替、復旧、ロールバック手順 |
+| 運用 | [operations.md](operations.md) | 導入、更新、修復、削除、WSL2 / NFSでの手動検証 |
 
 ## 読み方
 
@@ -38,18 +38,18 @@ CLIパーサー、state形式、所有境界、lock、lease、atomic操作、失
 
 | パス | 責務 |
 | --- | --- |
-| `crates/eden-core` | 共通エラー種別、安全FS検証（`safe_fs`）、atomic書込み・quarantine・rollback（`atomic`）、version付きstateとpeer state検証（`state`）、短時間lock（`lock`）、lease・deleting marker（`lease`） |
+| `crates/eden-core` | 共通エラー種別、安全FS検証（`safe_fs`）、単一・複数ファイルのatomic書込み（`atomic`）、version付きstate（`state`）、短時間lock（`lock`）、process識別（`process`）、lease（`lease`） |
 | `crates/pixi-eden` | `pixi-eden` CLI本体: install/reinstall、uninstall、runtime（`run`・`shell`・`hook`）、プロジェクト連携生成（`generate`）、コマンド・Dockerプラグイン公開（`expose`・`unexpose`）、NFS共有リリース管理（`nfs`）、読み取り専用診断（`status`・`version`） |
 | `crates/eden-home` | 独立した`eden-home` CLI本体: local home検証、8ファイルシード`init`、`chezmoi`プロセス境界、`--result-file`付き`apply`、読み取り専用`status` |
 | `crates/eden-test-support` | 隔離された一時HOME・XDG・PATH・fake commandテスト基盤 |
-| `install.sh` | 公開リリースインストーラー（SHA-256検証、staging、hard-link promotion、inode追跡ロールバック） |
+| `install.sh` | 公開リリースインストーラー（SHA-256を検証し、2つのバイナリを両方とも導入・更新するか、何も変えない） |
 | `scripts/` | パッケージング（`package-release.sh`）、タグ付け（`tag-release.sh`）、外部依存バージョン確認（`check-dependency-versions.sh`）、検証ゲート群（`verify-*.sh`） |
 
 `eden-home`はPixiや`pixi-eden`に一切依存しない。`pixi-eden`から`eden-home`への連携はCLI子プロセスと`--result-file`のみで行う。
 
 ## 開発チェック
 
-ローカルでの高速検証ゲート（`.github/workflows/ci.yml`と同一）は次のコマンドで実行する。
+開発中は高速検証ゲートを実行する。
 
 ```bash
 bash scripts/verify-release-gate.sh --mode fast
@@ -61,14 +61,13 @@ bash scripts/verify-release-gate.sh --mode fast
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace < /dev/null
-cargo build --workspace --release
 bash -n install.sh scripts/*.sh
 shellcheck -x install.sh scripts/*.sh
 shfmt -d -i 4 install.sh scripts/*.sh
 bash scripts/package-release.sh
 ```
 
-契約検証・切替/ロールバック検証・故障注入スイートを含むフルゲートは次で実行する（実Pixi/direnv取得のためネットワーク接続が必要）。
+CIはCLI契約、導入から削除までの一連の動作、故障注入を加えたフルゲートを実行する。zsh、python3、ネットワーク接続が必要である。
 
 ```bash
 bash scripts/verify-release-gate.sh --mode full
@@ -76,7 +75,7 @@ bash scripts/verify-release-gate.sh --mode full
 
 ## NFSアーキテクチャと所有境界
 
-- 共有account home側: `machines/<machine-id>/state.json`、`machines/<machine-id>/leases/`、`releases/<version>-<sha256>/`、`current.json`、およびstable dispatcher（`~/.local/bin/pixi-eden`）のみを置く。
+- 共有account home側: `machines/<machine-id>/state.json`、`machines/<machine-id>/leases/`、`releases/<version>-<sha256>/`、`current.json`、および共有launcher（`~/.local/bin/pixi-eden`）のみを置く。launcherは自ホストのlocal payloadを実行する。
 - host-local側: local payload（`bin/pixi-eden`）、`runtime.json`、専用`PIXI_HOME`、キャッシュ、および`eden-home`の`init.json` / `chezmoi`永続state / キャッシュを置く。
 - peer stateの検査（`prune`や`uninstall`時）は`eden_core::state::load_peer`で行い、他ホストのlocal pathを自ホスト上でstatしない。
 - NFSv4.1で`renameat2(..., RENAME_NOREPLACE)`が`EINVAL`を返す環境では、`eden-core::atomic`が`linkat` + inode再検証 + `unlinkat`へ自動フォールバックする。
@@ -97,7 +96,7 @@ bash scripts/check-dependency-versions.sh
 
 ## リリース手順
 
-1. `Cargo.toml`の`[workspace.package].version`と`install.sh`の既定`PIXI_EDEN_VERSION`を更新してコミットする。
-2. `fast` / `full`ゲート、実Docker・PTY、WSL2、実NFSv4.1 2クライアントE2Eを通過させる。
-3. `bash scripts/tag-release.sh --dry-run`でタグ整合性とclean treeを確認する。
-4. 検証済みコミットSHAを指定して`.github/workflows/release.yml`を実行する（いずれかのゲートが失敗またはskipされた場合、リリースは実行されない）。
+1. `Cargo.toml`の`[workspace.package].version`を更新し、`Cargo.lock`とともにコミットする。
+2. [operations.md](operations.md#verification-before-a-release)の手順で、そのコミットをWSL2とNFSv4.1の2クライアントで検証する。
+3. 必要なら`bash scripts/tag-release.sh --push`でタグを作る。作らない場合はrelease workflowが作成する。
+4. 検証済みコミットSHAを指定し、`publish_release`を有効にして`.github/workflows/release.yml`を実行する。検証を通過した成果物をそのまま公開し、公開済みのリリースは置き換えない。

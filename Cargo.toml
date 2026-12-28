@@ -11,7 +11,7 @@ resolver = "2"
 version = "0.10.0"
 edition = "2024"
 license = "AGPL-3.0-only"
-repository = "https://github.com/arkbig/pixied"
+repository = "https://github.com/arkbig/pixi-eden"
 rust-version = "1.85"
 
 [workspace.dependencies]
@@ -20,9 +20,15 @@ eden-core = { path = "crates/eden-core" }
 eden-test-support = { path = "crates/eden-test-support" }
 flate2 = "1.1"
 rustix = { version = "1.1", features = ["fs", "process"] }
+semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+signal-hook = "0.4"
 tar = "0.4"
 toml = "0.9"
 ureq = "3.1"
+
+# Every command verifies large executables, which unoptimized hashing makes very slow.
+[profile.dev.package.sha2]
+opt-level = 3

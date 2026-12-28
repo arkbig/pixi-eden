@@ -1,18 +1,21 @@
-use crate::runtime::{environment_from_state, shell_quote, state_from_environment};
-use eden_core::atomic::{AtomicWrite, atomic_write, atomic_write_many};
+use crate::dependencies::PIXI_VERSION;
+use crate::paths::{CreatedDirectories, discover};
+use crate::runtime::{activation_exports, shell_quote};
+use crate::{GenerateArgs, GenerateFormat};
+use eden_core::atomic::{AtomicWrite, atomic_write, atomic_write_many, backup_path};
 use eden_core::safe_fs::{
-    ensure_owned_directory, validate_owned_directory, validate_owned_regular_file,
+    path_is_occupied, read_owned_file, validate_owned_directory, validate_owned_regular_file,
 };
+use eden_core::state::State;
 use eden_core::{AppError, AppResult, ErrorKind};
 use std::env;
 use std::fs;
-use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use toml::Value;
 
 const BLOCK_BEGIN: &str = "# >>> pixi-eden managed direnv >>>";
 const BLOCK_END: &str = "# <<< pixi-eden managed direnv <<<";
-const PIXI_VERSION: &str = "0.87.0";
 const DOCKERFILE_TEMPLATE: &str = include_str!("../templates/dockerfile/Dockerfile.tmpl");
 const DOCKERIGNORE_TEMPLATE: &str = include_str!("../templates/dockerfile/.dockerignore.tmpl");
 const DEVCONTAINER_DOCKERFILE_TEMPLATE: &str =
@@ -34,93 +37,66 @@ struct Project {
     lock: PathBuf,
 }
 
-pub fn generate_direnv() -> AppResult<String> {
+pub fn generate(args: &GenerateArgs) -> AppResult<String> {
+    let is_direnv = args.format == GenerateFormat::Direnv;
+    if is_direnv && args.force {
+        return Err(AppError::usage("generate direnv does not accept --force"));
+    }
+    if !is_direnv && args.print_envrc {
+        return Err(AppError::usage(
+            "--print-envrc is available only for direnv",
+        ));
+    }
     let current = env::current_dir().map_err(|error| {
         AppError::new(
             ErrorKind::System,
-            format!("could not resolve current project directory: {error}"),
-        )
-    })?;
-    generate_direnv_from(&current)
-}
-
-fn generate_direnv_from(current: &Path) -> AppResult<String> {
-    let project = discover_project(current)?;
-    let envrc_path = project.root.join(".envrc");
-    let block = managed_block();
-    let contents = match fs::symlink_metadata(&envrc_path) {
-        Ok(metadata) if metadata.is_file() => {
-            validate_owned_regular_file(&envrc_path).map_err(AppError::from)?;
-            let existing = fs::read_to_string(&envrc_path).map_err(|error| {
-                AppError::new(
-                    ErrorKind::System,
-                    format!("could not read {}: {error}", envrc_path.display()),
-                )
-            })?;
-            replace_block(&existing, &block, &envrc_path)?
-        }
-        Ok(_) => {
-            return Err(AppError::new(
-                ErrorKind::User,
-                format!(
-                    "refusing to replace unsafe .envrc: {}",
-                    envrc_path.display()
-                ),
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => format!("{block}\n"),
-        Err(error) => {
-            return Err(AppError::new(
-                ErrorKind::System,
-                format!("could not inspect {}: {error}", envrc_path.display()),
-            ));
-        }
-    };
-    if !project.lock.exists() {
-        eprintln!(
-            "[pixi-eden] WARN pixi.lock is missing; run `pixi lock`, then run `direnv allow` manually"
-        );
-    }
-    if let Ok(existing) = fs::read(&envrc_path) {
-        if existing == contents.as_bytes() {
-            return Ok(format!("Generated {} (unchanged)", envrc_path.display()));
-        }
-    }
-    atomic_write(AtomicWrite::new(&envrc_path, contents.as_bytes(), 0o600))
-        .map_err(AppError::from)?;
-    Ok(format!("Generated {}", envrc_path.display()))
-}
-
-pub fn print_direnv_activation() -> AppResult<String> {
-    let project = discover_project(&env::current_dir().map_err(|error| {
-        AppError::new(
-            ErrorKind::System,
-            format!("could not resolve current project directory: {error}"),
-        )
-    })?)?;
-    let state = state_from_environment()?;
-    activation_for_project(&project, &state)
-}
-
-pub fn generate_container(format: crate::GenerateFormat, force: bool) -> AppResult<String> {
-    let current = env::current_dir().map_err(|error| {
-        AppError::new(
-            ErrorKind::System,
-            format!("could not resolve current project directory: {error}"),
+            format!("could not resolve the current directory: {error}"),
         )
     })?;
     let project = discover_project(&current)?;
-    match format {
-        crate::GenerateFormat::Dockerfile => {
-            generate_container_files(force, dockerfile_outputs(&project))
+    match args.format {
+        GenerateFormat::Direnv if args.print_envrc => {
+            Ok(direnv_activation(&project, &discover()?.load()?))
         }
-        crate::GenerateFormat::Devcontainer => {
-            generate_container_files(force, devcontainer_outputs(&project))
+        GenerateFormat::Direnv => write_envrc(&project),
+        GenerateFormat::Dockerfile => {
+            write_files("Dockerfile", &dockerfile_outputs(&project)?, args.force)
         }
-        crate::GenerateFormat::Direnv => Err(AppError::usage(
-            "direnv must be generated through the direnv integration",
-        )),
+        GenerateFormat::Devcontainer => {
+            write_files("DevContainer", &devcontainer_outputs(&project), args.force)
+        }
     }
+}
+
+/// Create the `.envrc`, or update only the managed block of an existing one.
+fn write_envrc(project: &Project) -> AppResult<String> {
+    let path = project.root.join(".envrc");
+    let block = managed_block();
+    let (existing, mode) = if path_is_occupied(&path) {
+        let contents = read_text(&path)?;
+        let mode = fs::symlink_metadata(&path)
+            .map_err(|error| inspect_error(&path, error))?
+            .permissions()
+            .mode();
+        (Some(contents), mode & 0o777)
+    } else {
+        (None, 0o644)
+    };
+    let contents = match &existing {
+        Some(existing) => replace_block(existing, &block, &path)?,
+        None => format!("{block}\n"),
+    };
+    if !path_is_occupied(&project.lock) {
+        eprintln!(
+            "[{}] WARN pixi.lock is missing; run `pixi lock`, then `direnv allow`",
+            crate::PROGRAM
+        );
+    }
+    if existing.as_ref() == Some(&contents) {
+        return Ok(format!("{} is already up to date", path.display()));
+    }
+    atomic_write(AtomicWrite::new(&path, contents.as_bytes(), mode))?;
+    Ok(format!("Generated {}", path.display()))
 }
 
 #[derive(Debug)]
@@ -130,43 +106,31 @@ struct GeneratedFile {
     mode: u32,
 }
 
-fn dockerfile_outputs(project: &Project) -> Vec<GeneratedFile> {
-    let lock_exists = project.lock.is_file();
-    let install = if lock_exists {
+fn dockerfile_outputs(project: &Project) -> AppResult<Vec<GeneratedFile>> {
+    let has_lock = path_is_occupied(&project.lock);
+    let install = if has_lock {
         "pixi install --locked"
     } else {
         "pixi install"
     };
-    let mut copy_sources = vec![
-        project
-            .manifest
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-    ];
-    if lock_exists {
-        copy_sources.push("pixi.lock".to_owned());
-    }
-    if let Ok(entries) = fs::read_dir(&project.root) {
-        let mut optional: Vec<_> = entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let name = name.to_str()?;
-                if (name.starts_with("README") || name.starts_with("LICENSE"))
-                    && !name.chars().any(char::is_whitespace)
-                {
-                    Some(name.to_owned())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        optional.sort();
-        copy_sources.extend(optional);
-    }
-    let copy = format!("COPY {} ./", copy_sources.join(" "));
+    let copy = if has_local_dependency(&read_manifest(&project.manifest)?) {
+        // Pixi reads the sources of local packages while it installs them.
+        "COPY . .".to_owned()
+    } else {
+        let mut sources = vec![
+            project
+                .manifest
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        if has_lock {
+            sources.push("pixi.lock".to_owned());
+        }
+        sources.extend(package_metadata_files(&project.root)?);
+        format!("COPY {} ./", sources.join(" "))
+    };
     let dockerfile = DOCKERFILE_TEMPLATE
         .replace(
             "@@PIXI_VERSION_ARG@@",
@@ -182,7 +146,7 @@ fn dockerfile_outputs(project: &Project) -> Vec<GeneratedFile> {
         )
         .replace("@@COPY_LINE@@", &copy)
         .replace("@@INSTALL_COMMAND@@", install);
-    vec![
+    Ok(vec![
         GeneratedFile {
             path: project.root.join("Dockerfile"),
             contents: dockerfile.into_bytes(),
@@ -193,7 +157,37 @@ fn dockerfile_outputs(project: &Project) -> Vec<GeneratedFile> {
             contents: DOCKERIGNORE_TEMPLATE.as_bytes().to_vec(),
             mode: 0o644,
         },
-    ]
+    ])
+}
+
+/// List the README and license files that package builds commonly refer to.
+fn package_metadata_files(root: &Path) -> AppResult<Vec<String>> {
+    let mut names: Vec<_> = fs::read_dir(root)
+        .map_err(|error| inspect_error(root, error))?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("README") || name.starts_with("LICENSE"))
+        .filter(|name| !name.contains(char::is_whitespace))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Whether any dependency table refers to a package by a path in the project.
+fn has_local_dependency(value: &Value) -> bool {
+    let Some(table) = value.as_table() else {
+        return false;
+    };
+    table.iter().any(|(key, value)| {
+        let is_local = key.ends_with("dependencies")
+            && value.as_table().is_some_and(|dependencies| {
+                dependencies
+                    .values()
+                    .any(|dependency| dependency.get("path").is_some())
+            });
+        is_local || has_local_dependency(value)
+    })
 }
 
 fn devcontainer_outputs(project: &Project) -> Vec<GeneratedFile> {
@@ -246,142 +240,98 @@ fn devcontainer_outputs(project: &Project) -> Vec<GeneratedFile> {
     ]
 }
 
-fn generate_container_files(force: bool, outputs: Vec<GeneratedFile>) -> AppResult<String> {
-    let mut created_directories = Vec::new();
-    for output in &outputs {
-        let parent = output.path.parent().ok_or_else(|| {
-            AppError::new(
-                ErrorKind::User,
-                format!("generated path has no parent: {}", output.path.display()),
-            )
-        })?;
-        if !parent.exists() {
-            ensure_owned_directory(parent).map_err(AppError::from)?;
-            created_directories.push(parent.to_path_buf());
-        }
-        validate_owned_directory(parent).map_err(AppError::from)?;
-    }
-
-    for output in &outputs {
-        match fs::symlink_metadata(&output.path) {
-            Ok(metadata) if metadata.is_file() => {
-                validate_owned_regular_file(&output.path).map_err(AppError::from)?;
-                let current = fs::read(&output.path).map_err(|error| {
-                    AppError::new(
-                        ErrorKind::System,
-                        format!("could not read {}: {error}", output.path.display()),
-                    )
-                })?;
-                if !force && current != output.contents {
-                    cleanup_created_directories(&created_directories);
-                    return Err(AppError::new(
-                        ErrorKind::User,
-                        format!(
-                            "refusing to overwrite existing file: {} (use --force)",
-                            output.path.display()
-                        ),
-                    ));
-                }
+/// Write every file or none, keeping one backup of each replaced file.
+fn write_files(kind: &str, outputs: &[GeneratedFile], force: bool) -> AppResult<String> {
+    let mut writes = Vec::new();
+    for output in outputs {
+        if path_is_occupied(&output.path) {
+            if read_owned_file(&output.path)? == output.contents {
+                continue;
             }
-            Ok(_) => {
-                cleanup_created_directories(&created_directories);
+            if !force {
                 return Err(AppError::new(
                     ErrorKind::User,
                     format!(
-                        "refusing to replace unsafe generated path: {}",
+                        "refusing to overwrite {}; use --force to replace it and keep a backup",
                         output.path.display()
                     ),
                 ));
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                cleanup_created_directories(&created_directories);
-                return Err(AppError::new(
-                    ErrorKind::System,
-                    format!("could not inspect {}: {error}", output.path.display()),
-                ));
-            }
         }
+        writes.push(AtomicWrite::new(
+            &output.path,
+            &output.contents,
+            output.mode,
+        ));
     }
-    let writes: Vec<_> = outputs
+    let mut created = CreatedDirectories::default();
+    let written = writes
         .iter()
-        .filter_map(|output| {
-            if fs::read(&output.path).ok().as_deref() == Some(output.contents.as_slice()) {
-                None
-            } else {
-                Some(AtomicWrite::new(
-                    &output.path,
-                    &output.contents,
-                    output.mode,
-                ))
-            }
+        .try_for_each(|write| {
+            created
+                .ensure(write.path().parent().expect("outputs are in the project"))
+                .map(drop)
         })
-        .collect();
-    if let Err(error) = atomic_write_many(&writes) {
-        cleanup_created_directories(&created_directories);
-        return Err(AppError::from(error));
+        .and_then(|()| Ok(atomic_write_many(&writes, backup_path)?));
+    if let Err(error) = written {
+        created.remove_empty();
+        return Err(error);
     }
-    let kind = if outputs
-        .iter()
-        .any(|output| output.path.ends_with("devcontainer.json"))
-    {
-        "DevContainer"
-    } else {
-        "Dockerfile"
-    };
-    Ok(format!("Generated {kind} {} file(s)", outputs.len()))
+    Ok(format!("Generated {} {kind} file(s)", writes.len()))
 }
 
-fn cleanup_created_directories(directories: &[PathBuf]) {
-    for directory in directories.iter().rev() {
-        let _ = fs::remove_dir(directory);
-    }
-}
-
-fn activation_for_project(project: &Project, state: &eden_core::state::State) -> AppResult<String> {
-    let runtime = environment_from_state(state);
-    let exports = crate::runtime::activation_exports(&runtime)?;
-    Ok(format!(
+fn direnv_activation(project: &Project, state: &State) -> String {
+    format!(
         "{exports}\
 watch_file {manifest}\n\
 if [ ! -f {lock} ]; then\n\
-  log_error 'pixi.lock is missing; run `pixi lock`, then `direnv allow` manually'\n\
+  log_error 'pixi.lock is missing; run `pixi lock`, then `direnv allow`'\n\
   return 1\n\
 fi\n\
 watch_file {lock}\n\
 layout pixi\n",
+        exports = activation_exports(state),
         manifest = shell_quote(project.manifest.as_os_str()),
         lock = shell_quote(project.lock.as_os_str())
-    ))
+    )
 }
 
+/// Find the nearest project, where `pixi.toml` takes precedence over `pyproject.toml`.
 fn discover_project(start: &Path) -> AppResult<Project> {
-    let mut directory = validate_owned_directory(start).map_err(AppError::from)?;
-    loop {
-        let pixi_manifest = directory.join("pixi.toml");
-        if pixi_manifest.exists() || fs::symlink_metadata(&pixi_manifest).is_ok() {
-            validate_manifest(&pixi_manifest, ManifestKind::Pixi)?;
-            validate_optional_lock(&directory.join("pixi.lock"))?;
+    let start = validate_owned_directory(start)?;
+    for root in start.ancestors() {
+        for name in ["pixi.toml", "pyproject.toml"] {
+            let manifest = root.join(name);
+            if !path_is_occupied(&manifest) {
+                continue;
+            }
+            let value = read_manifest(&manifest)?;
+            let definition = if name == "pixi.toml" {
+                Some(&value)
+            } else {
+                value.get("tool").and_then(|tool| tool.get("pixi"))
+            };
+            let is_workspace = definition.is_some_and(|definition| {
+                ["workspace", "project"]
+                    .iter()
+                    .any(|key| definition.get(key).is_some_and(Value::is_table))
+            });
+            if !is_workspace {
+                return Err(AppError::new(
+                    ErrorKind::User,
+                    format!("{} does not define a Pixi workspace", manifest.display()),
+                ));
+            }
+            let lock = root.join("pixi.lock");
+            if path_is_occupied(&lock) {
+                validate_owned_regular_file(&lock)?;
+            }
             return Ok(Project {
-                root: directory.clone(),
-                lock: directory.join("pixi.lock"),
-                manifest: pixi_manifest,
+                root: root.to_path_buf(),
+                manifest,
+                lock,
             });
         }
-        let pyproject = directory.join("pyproject.toml");
-        if pyproject.exists() || fs::symlink_metadata(&pyproject).is_ok() {
-            validate_manifest(&pyproject, ManifestKind::Pyproject)?;
-            validate_optional_lock(&directory.join("pixi.lock"))?;
-            return Ok(Project {
-                root: directory.clone(),
-                lock: directory.join("pixi.lock"),
-                manifest: pyproject,
-            });
-        }
-        let Some(parent) = directory.parent() else {
-            break;
-        };
-        directory = parent.to_path_buf();
     }
     Err(AppError::new(
         ErrorKind::User,
@@ -392,66 +342,29 @@ fn discover_project(start: &Path) -> AppResult<Project> {
     ))
 }
 
-fn validate_optional_lock(path: &Path) -> AppResult {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => validate_owned_regular_file(path)
-            .map(|_| ())
-            .map_err(AppError::from),
-        Ok(_) => Err(AppError::new(
-            ErrorKind::User,
-            format!("unsafe pixi.lock path: {}", path.display()),
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(AppError::new(
-            ErrorKind::System,
-            format!("could not inspect {}: {error}", path.display()),
-        )),
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum ManifestKind {
-    Pixi,
-    Pyproject,
-}
-
-fn validate_manifest(path: &Path, kind: ManifestKind) -> AppResult {
-    validate_owned_regular_file(path).map_err(AppError::from)?;
-    let contents = fs::read_to_string(path).map_err(|error| {
-        AppError::new(
-            ErrorKind::System,
-            format!("could not read {}: {error}", path.display()),
-        )
-    })?;
-    let value: Value = toml::from_str(&contents).map_err(|error| {
+fn read_manifest(path: &Path) -> AppResult<Value> {
+    toml::from_str(&read_text(path)?).map_err(|error| {
         AppError::new(
             ErrorKind::User,
-            format!(
-                "malformed Pixi project definition {}: {error}",
-                path.display()
-            ),
+            format!("malformed project definition {}: {error}", path.display()),
         )
-    })?;
-    let supported = match kind {
-        ManifestKind::Pixi => {
-            value.get("workspace").is_some_and(Value::is_table)
-                || value.get("project").is_some_and(Value::is_table)
-        }
-        ManifestKind::Pyproject => value
-            .get("tool")
-            .and_then(Value::as_table)
-            .and_then(|tool| tool.get("pixi"))
-            .and_then(Value::as_table)
-            .and_then(|pixi| pixi.get("workspace"))
-            .is_some_and(Value::is_table),
-    };
-    if !supported {
-        return Err(AppError::new(
+    })
+}
+
+fn read_text(path: &Path) -> AppResult<String> {
+    String::from_utf8(read_owned_file(path)?).map_err(|_| {
+        AppError::new(
             ErrorKind::User,
-            format!("unsupported Pixi project definition: {}", path.display()),
-        ));
-    }
-    Ok(())
+            format!("{} is not UTF-8 text", path.display()),
+        )
+    })
+}
+
+fn inspect_error(path: &Path, error: std::io::Error) -> AppError {
+    AppError::new(
+        ErrorKind::System,
+        format!("could not inspect {}: {error}", path.display()),
+    )
 }
 
 fn managed_block() -> String {
@@ -497,10 +410,27 @@ fn replace_block(existing: &str, block: &str, path: &Path) -> AppResult<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eden_core::safe_fs::current_uid;
-    use eden_core::state::{Artifact, HomeMode, ReleaseMetadata, STATE_VERSION, State};
+    use crate::fixture::Fixture;
+    use eden_core::safe_fs::ensure_owned_directory;
     use eden_test_support::TestContext;
     use std::process::Command;
+
+    const MANIFEST: &str = "[workspace]\nname = \"sample\"\n";
+
+    fn project(context: &TestContext, manifest: &str) -> Project {
+        let root = ensure_owned_directory(&context.root().join("project")).unwrap();
+        fs::write(root.join("pixi.toml"), manifest).unwrap();
+        discover_project(&root).unwrap()
+    }
+
+    fn is_valid_bash(path: &Path) -> bool {
+        Command::new("bash")
+            .arg("-n")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    }
 
     #[test]
     fn prefers_pixi_manifest_and_finds_nearest_root() {
@@ -569,204 +499,148 @@ mod tests {
     }
 
     #[test]
-    fn generates_then_updates_only_the_managed_block() {
+    fn every_change_updates_only_the_managed_block() {
         let context = TestContext::new();
-        let root = ensure_owned_directory(&context.root().join("project")).unwrap();
-        std::fs::write(root.join("pixi.toml"), "[workspace]\nname = \"sample\"\n").unwrap();
+        let project = project(&context, MANIFEST);
+        let envrc = project.root.join(".envrc");
+        let mode = || fs::metadata(&envrc).unwrap().permissions().mode() & 0o777;
 
-        generate_direnv_from(&root).unwrap();
-        let envrc = root.join(".envrc");
-        let first = std::fs::read_to_string(&envrc).unwrap();
-        std::fs::write(&envrc, format!("user-prefix\n{first}user-suffix\n")).unwrap();
-        generate_direnv_from(&root).unwrap();
-        let second = std::fs::read_to_string(&envrc).unwrap();
-
-        assert_eq!(second.matches(BLOCK_BEGIN).count(), 1);
-        assert_eq!(second, format!("user-prefix\n{first}user-suffix\n"));
-        assert!(!root.join(".envrc.bak").exists());
-        generate_direnv_from(&root).unwrap();
-        assert!(!root.join(".envrc.bak").exists());
-        assert!(
-            Command::new("bash")
-                .args(["-n", envrc.to_str().unwrap()])
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-
-    #[test]
-    fn activation_watches_manifest_and_lock_and_fails_without_lock() {
-        let context = TestContext::new();
-        let root = ensure_owned_directory(&context.root().join("project")).unwrap();
-        std::fs::write(root.join("pixi.toml"), "[workspace]\nname = \"sample\"\n").unwrap();
-        let project = discover_project(&root).unwrap();
-        let pixi_home = context.root().join("pixi");
-        std::fs::create_dir_all(pixi_home.join("bin")).unwrap();
-        let artifact = |path: PathBuf| Artifact {
-            path,
-            sha256: "0".repeat(64),
-            owner_uid: current_uid(),
-        };
-        let state = State {
-            state_version: STATE_VERSION,
-            machine_id: "test-machine".to_owned(),
-            home_mode: HomeMode::Local,
-            account_home: context.home().to_path_buf(),
-            local_home: context.home().to_path_buf(),
-            data_dir: context.root().join("data"),
-            config_dir: context.root().join("config"),
-            state_dir: context.root().join("state"),
-            pixi_home: pixi_home.clone(),
-            binary: artifact(context.root().join("pixi-eden")),
-            launcher: artifact(context.root().join("launcher/pixi-eden")),
-            runtime_artifact: artifact(context.root().join("runtime")),
-            pixi: artifact(pixi_home.join("bin/pixi")),
-            direnv: artifact(pixi_home.join("bin/direnv")),
-            generation: 1,
-            release: Some(ReleaseMetadata {
-                shared_release_version: None,
-                local_payload_version: "0.10.0".to_owned(),
-            }),
-            managed_roots: vec![context.root().to_path_buf()],
-        };
-
-        let activation = activation_for_project(&project, &state).unwrap();
-
-        assert!(activation.contains("watch_file"));
-        assert!(activation.contains("pixi.toml"));
-        assert!(activation.contains("pixi.lock"));
-        for name in [
-            "HOME",
-            "PIXI_HOME",
-            "PIXI_CACHE_DIR",
-            "PIXI_NO_PATH_UPDATE",
-            "PIXI_EDEN_ACTIVE_RUNTIME",
-            "PIXI_EDEN_STATE_FILE",
-            "PIXI_EDEN_MACHINE_ID",
-        ] {
-            assert!(activation.contains(&format!("export {name}=")));
-        }
-        assert!(activation.contains("return 1"));
-        assert!(activation.contains("layout pixi"));
-        assert!(
-            Command::new("bash")
-                .args(["-n"])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .and_then(|mut child| {
-                    use std::io::Write;
-                    child
-                        .stdin
-                        .take()
-                        .unwrap()
-                        .write_all(activation.as_bytes())?;
-                    child.wait()
-                })
-                .unwrap()
-                .success()
-        );
-    }
-
-    #[test]
-    fn dockerfile_generation_protects_existing_files_and_backs_up_with_force() {
-        let context = TestContext::new();
-        let root = ensure_owned_directory(&context.root().join("docker-project")).unwrap();
-        std::fs::write(root.join("pixi.toml"), "[workspace]\nname = \"sample\"\n").unwrap();
-        let project = discover_project(&root).unwrap();
-
-        generate_container_files(false, dockerfile_outputs(&project)).unwrap();
-        std::fs::write(root.join("Dockerfile"), b"user Dockerfile\n").unwrap();
-        assert!(generate_container_files(false, dockerfile_outputs(&project)).is_err());
-        generate_container_files(true, dockerfile_outputs(&project)).unwrap();
-
-        assert_eq!(
-            std::fs::read(root.join("Dockerfile.bak")).unwrap(),
-            b"user Dockerfile\n"
-        );
-        assert!(
-            std::fs::read_to_string(root.join("Dockerfile"))
-                .unwrap()
-                .contains("ghcr.io/prefix-dev/pixi:${PIXI_VERSION}-trixie")
-        );
-        assert!(
-            std::fs::read_to_string(root.join("Dockerfile"))
-                .unwrap()
-                .contains("mindepth 3 -maxdepth 3")
-        );
-        assert!(
-            std::fs::read_to_string(root.join("Dockerfile"))
-                .unwrap()
-                .contains("mkdir -p \"$environment_prefix/bin\"")
-        );
-        assert!(
-            !std::fs::read_to_string(root.join("Dockerfile"))
-                .unwrap()
-                .contains("pixi.loc[k]")
-        );
-        assert!(!root.join(".dockerignore.bak").exists());
-    }
-
-    #[test]
-    fn devcontainer_generates_executable_post_create_and_all_files() {
-        let context = TestContext::new();
-        let root = ensure_owned_directory(&context.root().join("dev-project")).unwrap();
-        std::fs::write(root.join("pixi.toml"), "[workspace]\nname = \"sample\"\n").unwrap();
-        let project = discover_project(&root).unwrap();
-
-        generate_container_files(false, devcontainer_outputs(&project)).unwrap();
-
-        let devcontainer = root.join(".devcontainer");
-        for name in [
-            "Dockerfile",
-            "devcontainer.json",
-            "compose.yaml",
-            "compose.override.yaml",
-            ".gitignore",
-            "postCreateCommand.sh",
-        ] {
-            assert!(devcontainer.join(name).is_file(), "missing {name}");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
+        write_envrc(&project).unwrap();
+        assert_eq!(mode(), 0o644);
+        assert!(is_valid_bash(&envrc));
+        let block = fs::read_to_string(&envrc).unwrap();
+        fs::set_permissions(&envrc, fs::Permissions::from_mode(0o640)).unwrap();
+        // The second and later changes must not depend on a leftover backup.
+        for old in ["first", "second", "third"] {
+            let outdated = format!("before\n{BLOCK_BEGIN}\n{old}\n{BLOCK_END}\nafter\n");
+            fs::write(&envrc, outdated).unwrap();
+            write_envrc(&project).unwrap();
             assert_eq!(
-                std::fs::metadata(devcontainer.join("postCreateCommand.sh"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o111,
-                0o111
+                fs::read_to_string(&envrc).unwrap(),
+                format!("before\n{block}after\n")
             );
+            assert_eq!(mode(), 0o640);
         }
-        assert!(
-            Command::new("bash")
-                .arg("-n")
-                .arg(devcontainer.join("postCreateCommand.sh"))
-                .status()
-                .unwrap()
-                .success()
+        assert!(!project.root.join(".envrc.bak").exists());
+    }
+
+    #[test]
+    fn activation_watches_the_project_and_requires_a_lock() {
+        let fixture = Fixture::new();
+        let project = project(&fixture.context, MANIFEST);
+
+        let activation = direnv_activation(&project, &fixture.state);
+
+        assert!(activation.starts_with(&activation_exports(&fixture.state)));
+        for expected in [
+            format!("watch_file '{}'", project.manifest.display()),
+            format!("watch_file '{}'", project.lock.display()),
+            "return 1".to_owned(),
+            "layout pixi".to_owned(),
+        ] {
+            assert!(activation.contains(&expected));
+        }
+        assert!(is_valid_bash(
+            &fixture.context.write_fixture("activation", &activation)
+        ));
+    }
+
+    #[test]
+    fn existing_files_are_replaced_only_by_force_and_backed_up_once() {
+        let context = TestContext::new();
+        let project = project(&context, MANIFEST);
+        let dockerfile = project.root.join("Dockerfile");
+        let write =
+            |force| write_files("Dockerfile", &dockerfile_outputs(&project).unwrap(), force);
+
+        write(false).unwrap();
+        write(false).unwrap();
+        fs::write(&dockerfile, b"mine").unwrap();
+        assert!(write(false).is_err());
+        write(true).unwrap();
+        assert_eq!(
+            fs::read(project.root.join("Dockerfile.bak")).unwrap(),
+            b"mine"
+        );
+        assert!(!project.root.join(".dockerignore.bak").exists());
+
+        fs::write(&dockerfile, b"mine again").unwrap();
+        fs::write(project.root.join(".dockerignore"), b"mine").unwrap();
+        assert!(write(true).is_err());
+        assert_eq!(fs::read(&dockerfile).unwrap(), b"mine again");
+        assert_eq!(
+            fs::read(project.root.join(".dockerignore")).unwrap(),
+            b"mine"
         );
     }
 
     #[test]
-    fn backup_collision_preserves_all_generated_files() {
+    fn a_refused_generation_creates_no_directory() {
         let context = TestContext::new();
-        let root = ensure_owned_directory(&context.root().join("collision")).unwrap();
-        std::fs::write(root.join("pixi.toml"), "[workspace]\nname = \"sample\"\n").unwrap();
-        let project = discover_project(&root).unwrap();
-        std::fs::write(root.join("Dockerfile"), b"original").unwrap();
-        std::fs::write(root.join(".dockerignore"), b"original ignore").unwrap();
-        std::fs::write(root.join("Dockerfile.bak"), b"backup collision").unwrap();
+        let project = project(&context, MANIFEST);
+        fs::write(project.root.join(".dockerignore"), b"mine").unwrap();
+        assert!(write_files("DevContainer", &devcontainer_outputs(&project), false).is_err());
+        assert!(!project.root.join(".devcontainer").exists());
+    }
 
-        assert!(generate_container_files(true, dockerfile_outputs(&project)).is_err());
+    fn dockerfile(project: &Project) -> String {
+        String::from_utf8(dockerfile_outputs(project).unwrap().remove(0).contents).unwrap()
+    }
 
-        assert_eq!(std::fs::read(root.join("Dockerfile")).unwrap(), b"original");
-        assert_eq!(
-            std::fs::read(root.join(".dockerignore")).unwrap(),
-            b"original ignore"
-        );
+    #[test]
+    fn the_dockerfile_copies_what_the_installation_needs() {
+        let context = TestContext::new();
+        let sample = project(&context, MANIFEST);
+        fs::write(sample.root.join("README.md"), b"").unwrap();
+        let unlocked = dockerfile(&sample);
+        assert!(unlocked.contains("\nCOPY pixi.toml README.md ./\n"));
+        assert!(unlocked.contains("pixi install -e \"$PIXI_ENVIRONMENT_NAME\""));
+        assert!(!unlocked.contains("@@"));
+
+        fs::write(&sample.lock, b"").unwrap();
+        let locked = dockerfile(&sample);
+        assert!(locked.contains("\nCOPY pixi.toml pixi.lock README.md ./\n"));
+        assert!(locked.contains("pixi install --locked -e \"$PIXI_ENVIRONMENT_NAME\""));
+
+        for local in [
+            "[pypi-dependencies]\nsample = { path = \".\", editable = true }\n",
+            "[feature.dev.pypi-dependencies]\nsample = { path = \"lib\" }\n",
+            "[target.linux-64.dependencies]\nsample = { path = \"lib\" }\n",
+        ] {
+            let project = project(&context, &format!("{MANIFEST}{local}"));
+            assert!(dockerfile(&project).contains("\nCOPY . .\n"), "{local}");
+        }
+    }
+
+    #[test]
+    fn a_cloned_devcontainer_recreates_its_ignored_override() {
+        let context = TestContext::new();
+        let project = project(&context, MANIFEST);
+        write_files("DevContainer", &devcontainer_outputs(&project), false).unwrap();
+        let directory = project.root.join(".devcontainer");
+        let post_create = directory.join("postCreateCommand.sh");
+        assert!(is_valid_bash(&post_create));
+        let mode = fs::metadata(post_create).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0o111);
+
+        let configuration = fs::read_to_string(directory.join("devcontainer.json")).unwrap();
+        let initialize = configuration
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("\"initializeCommand\": "))
+            .unwrap();
+        let initialize: String = serde_json::from_str(initialize.trim_end_matches(',')).unwrap();
+        let override_file = directory.join("compose.override.yaml");
+        let run = || {
+            let status = Command::new("sh")
+                .args(["-c", &initialize])
+                .current_dir(&project.root)
+                .status();
+            assert!(status.unwrap().success());
+            fs::read_to_string(&override_file).unwrap()
+        };
+        let personal = fs::read_to_string(&override_file).unwrap();
+        assert_eq!(run(), personal);
+        fs::remove_file(&override_file).unwrap();
+        assert_eq!(run(), "services: {}\n");
     }
 }

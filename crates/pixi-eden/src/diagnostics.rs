@@ -1,242 +1,164 @@
+use crate::paths::{Installation, discover};
+use crate::runtime::{eden_home_path, require_nfs_home};
+use crate::{PROGRAM, nfs};
 use eden_core::AppResult;
 use eden_core::lease::LeaseRegistry;
-use eden_core::state::{State, load};
-use std::env;
+use eden_core::safe_fs::path_is_occupied;
+use eden_core::state::{Artifact, HomeMode, State};
 use std::path::Path;
 use std::process::Command;
 
-const PROGRAM: &str = "pixi-eden";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn version() -> AppResult<String> {
-    let (state_file, state_dir, exists) = crate::runtime::state_location_from_environment()?;
-    if !exists {
-        return Ok(format!(
-            "{PROGRAM} {}\nlocal payload: not installed",
-            env!("CARGO_PKG_VERSION")
-        ));
-    }
-    version_from_state_file(&state_file, &state_dir)
+    Ok(version_of(&discover()?))
 }
 
-fn version_from_state_file(state_file: &Path, state_dir: &Path) -> AppResult<String> {
-    let cli = format!("{PROGRAM} {}", env!("CARGO_PKG_VERSION"));
-    if !state_file.exists() {
-        return Ok(format!("{cli}\nlocal payload: not installed"));
+fn version_of(installation: &Installation) -> String {
+    let mut lines = vec![format!("{PROGRAM} {VERSION}")];
+    if !path_is_occupied(&installation.state_file()) {
+        lines.push("local payload: not installed".to_owned());
+        return lines.join("\n");
     }
-    match load(state_file, state_dir) {
+    match installation.load() {
         Ok(state) => {
-            let payload = state
-                .release
-                .as_ref()
-                .map(|release| release.local_payload_version.as_str())
-                .unwrap_or("legacy");
-            if state.home_mode == eden_core::state::HomeMode::Nfs {
-                let shared_root = state.account_home.join(".local/state/pixi-eden-nfs");
-                let shared = match crate::nfs::read_current(&shared_root) {
-                    Ok(shared) => shared.current_version,
-                    Err(error) => format!("unavailable ({error})"),
-                };
-                Ok(format!(
-                    "{cli}\nshared release: {shared}\nlocal payload: {payload}"
-                ))
-            } else {
-                Ok(format!("{cli}\nlocal payload: {payload}"))
+            if state.home_mode == HomeMode::Nfs {
+                lines.push(format!("shared release: {}", shared_version(&state)));
             }
+            lines.push(format!(
+                "local payload: {}",
+                state.release.local_payload_version
+            ));
         }
-        Err(error) => Ok(format!("{cli}\nlocal payload: invalid ({error})")),
+        Err(error) => lines.push(format!("local payload: invalid ({error})")),
     }
+    lines.join("\n")
 }
 
 pub fn status() -> AppResult<String> {
-    let (state_file, state_dir, exists) = crate::runtime::state_location_from_environment()?;
-    if !exists {
-        return Ok(format!(
-            "cli: {}\nplatform: {}-{}\nstate: not installed\nstate file: {}",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            state_file.display()
-        ));
-    }
-    status_from_state_file(&state_file, &state_dir)
+    Ok(status_of(&discover()?))
 }
 
-fn status_from_state_file(state_file: &Path, state_dir: &Path) -> AppResult<String> {
+fn status_of(installation: &Installation) -> String {
     let mut lines = vec![
-        format!("cli: {}", env!("CARGO_PKG_VERSION")),
+        format!("cli: {VERSION}"),
         format!(
             "platform: {}-{}",
             std::env::consts::OS,
             std::env::consts::ARCH
         ),
+        format!("state file: {}", installation.state_file().display()),
     ];
-    if !state_file.exists() {
+    if let Some(interruption) = installation.interruption() {
+        lines.push(format!("state: {interruption}"));
+    } else if !path_is_occupied(&installation.state_file()) {
         lines.push("state: not installed".to_owned());
-        lines.push(format!("state file: {}", state_file.display()));
-        return Ok(lines.join("\n"));
-    }
-    match load(state_file, state_dir) {
-        Ok(state) => {
-            lines.push("state: healthy".to_owned());
-            append_healthy_status(&mut lines, &state);
-        }
-        Err(error) => {
-            lines.push(format!("state: invalid ({error})"));
-            lines.push(format!("state file: {}", state_file.display()));
+    } else {
+        match installation.load() {
+            Ok(state) => {
+                lines.push("state: healthy".to_owned());
+                append_healthy_status(&mut lines, &state);
+            }
+            Err(error) => lines.push(format!("state: invalid ({error})")),
         }
     }
-    Ok(lines.join("\n"))
+    lines.join("\n")
 }
 
 fn append_healthy_status(lines: &mut Vec<String>, state: &State) {
-    lines.push(format!(
-        "state file: {}",
-        state.state_dir.join("state.json").display()
-    ));
+    let home_mode = match state.home_mode {
+        HomeMode::Local => "local",
+        HomeMode::Nfs => "nfs",
+    };
     lines.push(format!("machine ID: {}", state.machine_id));
-    lines.push(format!("home mode: {:?}", state.home_mode));
+    lines.push(format!("home mode: {home_mode}"));
+    lines.push(format!("local home: {}", state.local_home.display()));
     lines.push(format!("generation: {}", state.generation));
-    lines.push(format!(
-        "binary: {} ({})",
-        state.binary.path.display(),
-        &state.binary.sha256[..12]
-    ));
-    lines.push(format!(
-        "launcher: {} ({})",
-        state.launcher.path.display(),
-        &state.launcher.sha256[..12]
-    ));
-    lines.push(format!(
-        "runtime artifact: {} ({})",
-        state.runtime_artifact.path.display(),
-        &state.runtime_artifact.sha256[..12]
-    ));
-    lines.push(format!(
-        "Pixi: {} ({})",
-        state.pixi.path.display(),
-        &state.pixi.sha256[..12]
-    ));
-    lines.push(format!(
-        "direnv: {} ({})",
-        state.direnv.path.display(),
-        &state.direnv.sha256[..12]
-    ));
+    for (label, artifact) in [
+        ("binary", &state.binary),
+        ("runtime artifact", &state.runtime_artifact),
+        ("Pixi", &state.pixi),
+        ("direnv", &state.direnv),
+    ] {
+        lines.push(describe(label, artifact));
+    }
+    lines.push(match state.launcher.verify() {
+        Ok(()) => describe("launcher", &state.launcher),
+        Err(_) => format!(
+            "launcher: {} (differs from the installed one; `pixi-eden install --reinstall-mode merge` brings both up to date)",
+            state.launcher.path.display()
+        ),
+    });
     lines.push(format!(
         "Pixi version: {}",
-        external_version(&state.pixi.path, &["--version"])
+        external_version(&state.pixi.path, "--version")
     ));
     lines.push(format!(
         "direnv version: {}",
-        external_version(&state.direnv.path, &["version"])
+        external_version(&state.direnv.path, "version")
     ));
-    if let Some(release) = &state.release {
-        lines.push(format!("local payload: {}", release.local_payload_version));
-        if state.home_mode == eden_core::state::HomeMode::Nfs {
-            let shared_root = state.account_home.join(".local/state/pixi-eden-nfs");
-            match crate::nfs::read_current(&shared_root) {
-                Ok(shared) => {
-                    lines.push(format!("shared release: {}", shared.current_version));
-                    lines.push(format!(
-                        "release drift: {}",
-                        if release.shared_release_version.as_deref()
-                            == Some(shared.current_version.as_str())
-                        {
-                            "none"
-                        } else {
-                            "local payload differs; run `pixi-eden install`"
-                        }
-                    ));
-                }
-                Err(error) => lines.push(format!("shared release: unavailable ({error})")),
-            }
+    lines.push(format!(
+        "local payload: {}",
+        state.release.local_payload_version
+    ));
+    if state.home_mode == HomeMode::Nfs {
+        lines.push(format!("shared release: {}", shared_version(state)));
+        if nfs::drift(state).is_some() {
+            lines.push(format!(
+                "release drift: run `{}`",
+                nfs::update_command(state)
+            ));
         }
-        if state.home_mode == eden_core::state::HomeMode::Nfs {
-            append_eden_home_status(lines, state);
-        }
+        lines.push(format!("eden-home: {}", eden_home_status(state)));
     }
     append_lease_status(lines, state);
 }
 
-fn append_eden_home_status(lines: &mut Vec<String>, state: &State) {
-    let Some(parent) = state.launcher.path.parent() else {
-        lines.push("eden-home: unavailable (launcher has no parent)".to_owned());
-        return;
-    };
-    let eden_home = parent.join("eden-home");
-    if !eden_home.exists() {
-        lines.push(format!("eden-home: missing at {}", eden_home.display()));
-        return;
+fn describe(label: &str, artifact: &Artifact) -> String {
+    format!(
+        "{label}: {} ({})",
+        artifact.path.display(),
+        &artifact.sha256[..12]
+    )
+}
+
+fn shared_version(state: &State) -> String {
+    match nfs::read_current(&nfs::shared_root(&state.account_home)) {
+        Ok(shared) => shared.current_version,
+        Err(error) => format!("unavailable ({error})"),
     }
-    match Command::new(&eden_home).arg("version").output() {
-        Ok(output) if output.status.success() => {
-            let version = String::from_utf8_lossy(&output.stdout);
-            if !version.trim().starts_with("eden-home 0.") {
-                lines.push(format!("eden-home: incompatible ({})", version.trim()));
-                return;
-            }
-            lines.push(format!("eden-home: {}", version.trim()));
-            let status = Command::new(&eden_home)
-                .args(["status", "--local-home"])
-                .arg(&state.local_home)
-                .output();
-            match status {
-                Ok(output) if output.status.success() => {
-                    let output = String::from_utf8_lossy(&output.stdout);
-                    lines.push(format!(
-                        "eden-home state: {}",
-                        if output.contains("state: initialized") {
-                            "initialized"
-                        } else {
-                            "uninitialized"
-                        }
-                    ));
-                }
-                Ok(output) => lines.push(format!(
-                    "eden-home state: unavailable (exit {})",
-                    output.status.code().unwrap_or(1)
-                )),
-                Err(error) => lines.push(format!("eden-home state: unavailable ({error})")),
-            }
-        }
-        Ok(output) => lines.push(format!(
-            "eden-home: incompatible (exit {})",
-            output.status.code().unwrap_or(1)
-        )),
-        Err(error) => lines.push(format!("eden-home: unavailable ({error})")),
+}
+
+fn eden_home_status(state: &State) -> String {
+    match require_nfs_home(state) {
+        Ok(eden_home) => external_version(&eden_home, "version"),
+        Err(error) => format!("{}: {error}", eden_home_path(state).display()),
     }
 }
 
 fn append_lease_status(lines: &mut Vec<String>, state: &State) {
-    let lease_dir = state.state_dir.join("leases");
-    if !lease_dir.exists() {
+    let lease_dir = Installation::new(&state.state_dir).lease_dir();
+    if !path_is_occupied(&lease_dir) {
         lines.push("leases: 0".to_owned());
         return;
     }
-    match LeaseRegistry::new(lease_dir, state.machine_id.clone(), state.generation)
+    match LeaseRegistry::new(lease_dir, &state.machine_id, state.generation)
         .and_then(|registry| registry.list())
     {
         Ok(leases) => {
             lines.push(format!("leases: {}", leases.len()));
-            for lease in leases {
-                lines.push(format!(
-                    "  {} {} generation={} ({:?})",
-                    lease.kind.as_str(),
-                    lease.lease_id,
-                    lease.generation,
-                    lease.status
-                ));
-            }
+            lines.extend(leases.iter().map(|lease| format!("  {lease}")));
         }
         Err(error) => lines.push(format!("leases: unavailable ({error})")),
     }
 }
 
-fn external_version(program: &Path, arguments: &[&str]) -> String {
-    match Command::new(program).args(arguments).output() {
+fn external_version(program: &Path, argument: &str) -> String {
+    match Command::new(program).arg(argument).output() {
         Ok(output) if output.status.success() => {
             String::from_utf8_lossy(&output.stdout).trim().to_owned()
         }
-        Ok(output) => format!("unavailable (exit {})", output.status.code().unwrap_or(1)),
+        Ok(output) => format!("unavailable ({})", output.status),
         Err(error) => format!("unavailable ({error})"),
     }
 }
@@ -244,126 +166,69 @@ fn external_version(program: &Path, arguments: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eden_core::safe_fs::current_uid;
-    use eden_core::state::{Artifact, HomeMode, ReleaseMetadata, STATE_VERSION, sha256_file};
-    use eden_test_support::TestContext;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::fixture::Fixture;
+    use eden_test_support::write_executable;
+    use std::fs;
 
-    fn state(context: &TestContext) -> State {
-        let data = context.root().join("data/pixi-eden");
-        let config = context.root().join("config/pixi-eden");
-        let state_dir = context.root().join("state/pixi-eden");
-        let pixi_home = data.join("pixi");
-        for directory in [
-            data.join("bin"),
-            config.clone(),
-            state_dir.clone(),
-            pixi_home.join("bin"),
-            context.home().join(".local/bin"),
+    #[test]
+    fn a_healthy_installation_reports_versions_and_leases() {
+        let fixture = Fixture::new();
+        let installation = fixture.installation();
+        fs::create_dir(installation.lease_dir()).unwrap();
+        let registry = LeaseRegistry::new(installation.lease_dir(), "test-machine", 1).unwrap();
+        let lease = registry.acquire(eden_core::lease::LeaseKind::Run).unwrap();
+
+        let status = status_of(&installation);
+
+        for expected in [
+            "state: healthy",
+            "home mode: local",
+            "Pixi version: pixi 0.87.0",
+            "direnv version: 2.38.2",
+            "generation: 1",
+            &fixture.state.pixi.sha256[..12],
+            "leases: 1",
+            &lease.record().lease_id,
         ] {
-            std::fs::create_dir_all(directory).unwrap();
+            assert!(status.contains(expected), "missing {expected} in {status}");
         }
-        let paths = [
-            data.join("bin/pixi-eden"),
-            context.home().join(".local/bin/pixi-eden"),
-            config.join("runtime.json"),
-            pixi_home.join("bin/pixi"),
-            pixi_home.join("bin/direnv"),
-        ];
-        for path in &paths {
-            if path.ends_with("pixi") {
-                std::fs::write(path, "#!/bin/sh\nprintf 'pixi 0.87.0\\\\n'\n").unwrap();
-            } else if path.ends_with("direnv") {
-                std::fs::write(path, "#!/bin/sh\nprintf '2.38.2\\\\n'\n").unwrap();
-            } else {
-                std::fs::write(path, b"artifact").unwrap();
-            }
-            let mut permissions = std::fs::metadata(path).unwrap().permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(path, permissions).unwrap();
-        }
-        let artifact = |path: &Path| Artifact {
-            path: path.to_path_buf(),
-            sha256: sha256_file(path).unwrap(),
-            owner_uid: current_uid(),
-        };
-        let state = State {
-            state_version: STATE_VERSION,
-            machine_id: "test-machine".to_owned(),
-            home_mode: HomeMode::Local,
-            account_home: context.home().to_path_buf(),
-            local_home: context.home().to_path_buf(),
-            data_dir: data.clone(),
-            config_dir: config.clone(),
-            state_dir: state_dir.clone(),
-            pixi_home: pixi_home.clone(),
-            binary: artifact(&paths[0]),
-            launcher: artifact(&paths[1]),
-            runtime_artifact: artifact(&paths[2]),
-            pixi: artifact(&paths[3]),
-            direnv: artifact(&paths[4]),
-            generation: 1,
-            release: Some(ReleaseMetadata {
-                shared_release_version: None,
-                local_payload_version: "0.10.0".to_owned(),
-            }),
-            managed_roots: vec![
-                data,
-                config,
-                state_dir.clone(),
-                pixi_home,
-                context.home().join(".local/bin"),
-            ],
-        };
-        eden_core::state::write(&state_dir.join("state.json"), &state_dir, &state).unwrap();
-        state
+        assert!(version_of(&installation).ends_with(&format!("local payload: {VERSION}")));
+        fs::write(&fixture.state.launcher.path, b"updated").unwrap();
+        assert!(status_of(&installation).contains("launcher: "));
+        assert!(status_of(&installation).contains("--reinstall-mode merge"));
     }
 
     #[test]
-    fn reports_healthy_state_versions_hashes_and_generation() {
-        let context = TestContext::new();
-        let state = state(&context);
+    fn missing_damaged_and_interrupted_installations_are_reported() {
+        let fixture = Fixture::new();
+        let installation = fixture.installation();
+        fs::write(&fixture.state.pixi.path, b"changed").unwrap();
+        assert!(status_of(&installation).contains("--reinstall-mode initialize"));
+        assert!(version_of(&installation).contains("local payload: invalid"));
 
-        let state_file = state.state_dir.join("state.json");
-        let report = status_from_state_file(&state_file, &state.state_dir).unwrap();
-        let version = version_from_state_file(&state_file, &state.state_dir).unwrap();
+        fs::write(installation.uninstall_file(), b"{}").unwrap();
+        assert!(status_of(&installation).contains("uninstall was interrupted"));
 
-        assert!(report.contains("state: healthy"));
-        assert!(report.contains("Pixi version: pixi 0.87.0"));
-        assert!(report.contains("direnv version: 2.38.2"));
-        assert!(report.contains("generation: 1"));
-        assert!(report.contains(&state.pixi.sha256[..12]));
-        assert!(version.contains("local payload: 0.10.0"));
+        let missing = Installation::new(fixture.context.root().join("missing"));
+        assert!(status_of(&missing).contains("state: not installed"));
+        assert!(version_of(&missing).contains("local payload: not installed"));
     }
 
     #[test]
-    fn reports_invalid_state_without_failing() {
-        let context = TestContext::new();
-        let state_dir = context.root().join("invalid-state");
-        std::fs::create_dir(&state_dir).unwrap();
-        std::fs::write(state_dir.join("state.json"), b"{invalid").unwrap();
+    fn nfs_status_reports_drift_and_eden_home() {
+        let fixture = Fixture::nfs();
+        let installation = fixture.installation();
+        let shared_root = nfs::shared_root(fixture.context.home());
+        nfs::publish(&shared_root, "99.0.0", b"newer").unwrap();
+        let status = status_of(&installation);
+        assert!(status.contains("shared release: 99.0.0"));
+        assert!(status.contains("run `pixi-eden install --home-mode nfs"));
+        assert!(status.contains("eden-home is required"));
 
-        let state_file = state_dir.join("state.json");
-        let report = status_from_state_file(&state_file, &state_dir).unwrap();
-        let version = version_from_state_file(&state_file, &state_dir).unwrap();
-
-        assert!(report.contains("state: invalid"));
-        assert!(version.contains("local payload: invalid"));
-    }
-
-    #[test]
-    fn nfs_status_reports_missing_eden_home() {
-        let context = TestContext::new();
-        let mut state = state(&context);
-        state.home_mode = HomeMode::Nfs;
-        let mut lines = Vec::new();
-
-        append_eden_home_status(&mut lines, &state);
-
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with("eden-home: missing"))
+        write_executable(
+            &eden_home_path(&fixture.state),
+            "#!/bin/sh\necho eden-home 0\n",
         );
+        assert!(status_of(&installation).contains("not initialized"));
     }
 }

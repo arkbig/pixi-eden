@@ -1,4 +1,4 @@
-use eden_test_support::TestContext;
+use eden_test_support::{TestContext, write_executable};
 use std::fs;
 use std::process::Output;
 
@@ -40,10 +40,9 @@ fn reports_uninitialized_status_as_a_readable_result() {
 #[test]
 fn runs_as_a_standalone_binary_from_an_empty_directory() {
     let context = TestContext::new();
-    let standalone_dir = context.root().join("standalone");
-    let standalone_binary = standalone_dir.join("eden-home");
-    fs::create_dir(&standalone_dir).expect("create standalone directory");
-    fs::copy(env!("CARGO_BIN_EXE_eden-home"), &standalone_binary).expect("copy standalone binary");
+    let standalone_binary = context.root().join("standalone/eden-home");
+    let program = fs::read(env!("CARGO_BIN_EXE_eden-home")).expect("read eden-home");
+    write_executable(&standalone_binary, program);
 
     let help = context
         .isolated_command(&standalone_binary)

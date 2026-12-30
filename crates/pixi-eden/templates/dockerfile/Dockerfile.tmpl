@@ -1,0 +1,76 @@
+# Build context: the project root containing the Pixi definition.
+# The final image contains only the environment; mount the source at /workspace:
+#   docker build -t my-ci -f Dockerfile .
+#   docker run --rm -v "$PWD":/workspace --user "$(id -u):$(id -g)" my-ci run-tests-command
+#
+# Run the command directly, as above, when you can. That does not set CONDA_PREFIX or the
+# [activation.env] variables, and it cannot run Pixi tasks by name. For those, use
+# `pixi run --as-is <task>`, adding `-e <name>` for an environment other than default.
+# Plain `pixi run` can fail with "Permission denied", for example when the project is an editable
+# dependency of itself. --as-is uses the image as it is, so rebuild after dependency changes.
+#
+# If the project had no .pixi/envs on the host, any `pixi run` leaves a symlink there that points
+# into /opt/pixi, and `pixi install` on the host fails with "File exists". Remove only the link:
+#   rm .pixi/envs
+
+# .git stays out of the build context, so setuptools-scm and tools built on it cannot read the
+# version. Pass it to the build instead:
+#   docker build --build-arg SETUPTOOLS_SCM_PRETEND_VERSION=1.2.3 -t my-ci -f Dockerfile .
+
+# Select another Pixi environment: --build-arg PIXI_ENVIRONMENT_NAME=<name>
+# Override the Pixi version: --build-arg PIXI_VERSION=<version>
+@@PIXI_VERSION_ARG@@
+
+# -----------------------------------------------------------------------------
+# Builder stage: install the project environment
+# -----------------------------------------------------------------------------
+@@BUILDER_FROM@@
+
+ARG PIXI_ENVIRONMENT_NAME=default
+
+ENV PIXI_HOME=/opt/pixi
+ENV PIXI_ENVIRONMENT_NAME=${PIXI_ENVIRONMENT_NAME}
+
+WORKDIR /workspace
+
+# Add necessary sources for pixi install
+@@COPY_LINE@@
+
+# Set only for the installation, and only when you pass it. See the top of this file.
+ARG SETUPTOOLS_SCM_PRETEND_VERSION
+
+RUN mkdir -p "$PIXI_HOME" && \
+    pixi config set --global detached-environments "$PIXI_HOME/envs" && \
+    @@INSTALL_COMMAND@@ -e "$PIXI_ENVIRONMENT_NAME" && \
+    environment_prefix=$(find "$PIXI_HOME/envs" -mindepth 3 -maxdepth 3 -type d -path "*/envs/$PIXI_ENVIRONMENT_NAME" -print -quit) && \
+    : "${environment_prefix:?Pixi $PIXI_ENVIRONMENT_NAME environment was not installed}" && \
+    mkdir -p "$environment_prefix/bin" && \
+    environment_bin="$environment_prefix/bin" && \
+    rm -rf "$PIXI_HOME/envs/bin" && \
+    ln -s -- "$environment_bin" "$PIXI_HOME/envs/bin"
+
+# -----------------------------------------------------------------------------
+# Runtime stage: run the project as the configured non-root user
+# -----------------------------------------------------------------------------
+@@RUNNER_FROM@@
+
+ARG PIXI_ENVIRONMENT_NAME=default
+ARG APP_UID=1000
+ARG APP_GID=1000
+
+ENV PIXI_HOME=/opt/pixi
+ENV PIXI_ENVIRONMENT_NAME=${PIXI_ENVIRONMENT_NAME}
+# Pixi writes its cache here, also for a --user that the image does not know.
+ENV HOME=/home/app
+ENV PATH=${PIXI_HOME}/envs/bin:${PIXI_HOME}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN if ! getent group "${APP_GID}" >/dev/null; then \
+        groupadd --gid "${APP_GID}" app; \
+    fi && \
+    if ! getent passwd "${APP_UID}" >/dev/null; then \
+        useradd --uid "${APP_UID}" --gid "${APP_GID}" --no-create-home --home-dir "$HOME" app; \
+    fi && \
+    install -d -m 1777 "$HOME"
+WORKDIR /workspace
+COPY --from=builder ${PIXI_HOME} ${PIXI_HOME}
+USER ${APP_UID}:${APP_GID}

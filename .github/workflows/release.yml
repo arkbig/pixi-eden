@@ -1,39 +1,106 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish GitHub Release v<version> after every check succeeds"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  gate:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Build release archive
-        run: bash scripts/package-release.sh
-
-      - name: Verify tag matches the packaged version
-        env:
-          TAG: ${{ github.ref_name }}
+      # A skipped publish job would leave the run green, so the run fails here instead.
+      - name: Refuse to publish from a branch other than main
+        if: ${{ inputs.publish_release && github.ref != 'refs/heads/main' }}
         run: |
-          version=$(sed -n 's/^PIXIED_VERSION="\([^"]*\)"/\1/p' bin/pixied | head -n 1)
-          if [ "$TAG" != "v$version" ]; then
-            echo "tag $TAG does not match the packaged version v$version" >&2
-            echo "bump PIXIED_VERSION in bin/pixied or create the tag with scripts/tag-release.sh" >&2
-            exit 1
+          echo "::error::only the main branch publishes a release, not $GITHUB_REF"
+          exit 1
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Install shell tooling
+        run: sudo apt-get update && sudo apt-get install -y shellcheck shfmt zsh
+
+      - name: Run the full verification gate
+        run: bash scripts/verify-release-gate.sh --mode full
+
+      - name: Verify the shell, direnv, Dockerfile, and DevContainer with real tools
+        run: bash scripts/verify-real-tools.sh
+
+      # NFS clients of Linux 7.0 ask for directory delegations, and the NFS-Ganesha 4.3 of the
+      # verification makes them fail `stat` with EREMOTEIO. Older kernels lack the parameter.
+      - name: Disable NFS directory delegations
+        run: |
+          set -Eeuo pipefail
+          sudo modprobe nfsv4
+          parameter=/sys/module/nfsv4/parameters/directory_delegations
+          if [ -e "$parameter" ]; then
+            echo N | sudo tee "$parameter"
           fi
 
-      - name: Create or update release
+      - name: Verify two clients on an NFSv4.1 server
+        run: bash scripts/verify-nfs.sh
+
+      # The published files are the verified ones, not a rebuild.
+      - name: Keep the verified artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: [gate]
+    if: ${{ inputs.publish_release && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Fetch the verified artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --generate-notes
+          set -Eeuo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+          tag="v$version"
+          (cd dist && sha256sum -c ./*.sha256)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "ERROR: $tag is already released; bump the version in Cargo.toml" >&2
+            exit 1
           fi
-          gh release upload "$TAG" dist/pixied.tar.gz dist/pixied.tar.gz.sha256 --clobber
+          # The peeled entry of an annotated tag follows the tag object itself.
+          tagged=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n 1 | cut -f 1)
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "ERROR: $tag points to $tagged, not to $GITHUB_SHA" >&2
+            exit 1
+          fi
+          options=(--target "$GITHUB_SHA" --title "PixiEden $version" --generate-notes)
+          # install.sh installs the latest release, which must not be a pre-release.
+          if [[ "$version" = *-* ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$tag" dist/* "${options[@]}"

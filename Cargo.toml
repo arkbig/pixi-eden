@@ -1,0 +1,34 @@
+[workspace]
+members = [
+    "crates/eden-core",
+    "crates/eden-home",
+    "crates/eden-test-support",
+    "crates/pixi-eden",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.10.0"
+edition = "2024"
+license = "BSD-3-Clause"
+repository = "https://github.com/arkbig/pixi-eden"
+rust-version = "1.85"
+
+[workspace.dependencies]
+clap = { version = "4.5", features = ["derive"] }
+eden-core = { path = "crates/eden-core" }
+eden-test-support = { path = "crates/eden-test-support" }
+flate2 = "1.1"
+rustix = { version = "1.1", features = ["event", "fs", "pipe", "process"] }
+semver = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+signal-hook = "0.4"
+tar = "0.4"
+toml = "0.9"
+ureq = { version = "3.1", features = ["platform-verifier"] }
+
+# Every command verifies large executables, which unoptimized hashing makes very slow.
+[profile.dev.package.sha2]
+opt-level = 3

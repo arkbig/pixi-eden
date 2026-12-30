@@ -1,0 +1,24 @@
+# Build context: the project root. A Dockerfile may copy the whole project to
+# install local packages, so host-local state, caches, and secrets are excluded.
+
+# A `**/` prefix also matches in subdirectories.
+
+# Host-local secret files.
+**/.envrc
+**/.env
+**/.env.*
+!**/.env.example
+
+# Pixi and direnv working state.
+**/.pixi/
+**/.venv/
+**/.direnv/
+
+# Version control and editor noise.
+.git/
+
+# Common caches and build outputs.
+**/__pycache__/
+**/*.pyc
+**/node_modules/
+dist/

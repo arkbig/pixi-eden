@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/arkbig/pixi-eden/main/install.sh | 
 
 ### Build and Install from Source
 
-Building requires Rust 1.85 or later.
+Building requires Rust 1.85 or later, a C linker, and `jq` (on Ubuntu: `sudo apt-get install build-essential jq`).
 
 ```bash
 bash scripts/package-release.sh

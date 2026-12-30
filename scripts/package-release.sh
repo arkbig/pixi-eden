@@ -96,6 +96,9 @@ package_licenses() {
 
 [ -n "$VERSION" ] ||
     package_die 'workspace version is missing in Cargo.toml'
+# The license texts come last, so a missing tool would otherwise show only after a long build.
+command -v jq >/dev/null 2>&1 ||
+    package_die 'jq is required'
 rm -rf -- "$DIST"
 mkdir -p "$DIST"
 package_binary pixi-eden

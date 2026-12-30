@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/arkbig/pixi-eden/main/install.sh | 
 
 ### ソースからビルドしてインストールする
 
-ビルドにはRust 1.85以降が必要です。
+ビルドにはRust 1.85以降、Cのlinker、`jq`が必要です（Ubuntuでは`sudo apt-get install build-essential jq`）。
 
 ```bash
 bash scripts/package-release.sh

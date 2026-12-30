@@ -18,6 +18,18 @@ const STATE_FILE: &str = "state.json";
 const TRANSACTION_FILE: &str = "install-transaction.json";
 const UNINSTALL_FILE: &str = "uninstall.json";
 
+/// Read the program that is running, even if its file was replaced or removed since.
+///
+/// The path is a symbolic link, which the functions for managed files refuse.
+pub fn running_program() -> AppResult<Vec<u8>> {
+    fs::read("/proc/self/exe").map_err(|error| {
+        AppError::new(
+            ErrorKind::System,
+            format!("could not read the running pixi-eden: {error}"),
+        )
+    })
+}
+
 /// The directory that records one installation, whether or not it exists yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installation {

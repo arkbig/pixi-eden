@@ -100,24 +100,15 @@ impl Chezmoi {
             )
             .arg("apply")
             .stdin(Stdio::inherit());
-        let applied = if dry_run {
+        // A failure from here on is never a conflict, even if local files differ now: a script may
+        // have changed them before it failed, and other targets may have been applied already. The
+        // check above finds a real conflict on the next apply.
+        if dry_run {
             preview(command)
         } else {
             run(command).map(|()| Vec::new())
-        };
-        let error = match applied {
-            Ok(preview) => return Ok(preview),
-            Err(error) => error,
-        };
-        // A local file may have been edited since the check above.
-        if !force {
-            if let Ok(changes) = self.local_changes(state) {
-                if !changes.conflicts.is_empty() {
-                    return Err(conflict(state, &changes.conflicts));
-                }
-            }
         }
-        Err(external(error))
+        .map_err(external)
     }
 
     pub fn inspect(&self, state: &InitState) -> AppResult<ChezmoiInspection> {
@@ -593,6 +584,32 @@ esac
 
         assert_eq!(kind, ApplyFailureKind::External);
         assert_eq!(error.exit_code(), 1);
+    }
+
+    #[test]
+    fn a_script_that_changes_a_managed_file_and_fails_is_not_a_conflict() {
+        let context = TestContext::new();
+        let state = state(&context);
+        let bashrc = state.local_home.join(".bashrc");
+        // The status reports the file as changed locally once the script has run.
+        let status = format!(
+            "'\"$([ ! -e '{}' ] || echo 'MM .bashrc')\"'",
+            bashrc.display()
+        );
+        let runner = fake(
+            &context,
+            &status,
+            "",
+            &format!("echo mine >'{}'; exit 3", bashrc.display()),
+        );
+
+        let (kind, error) = runner.apply(&state, false, false).unwrap_err();
+
+        assert_eq!(kind, ApplyFailureKind::External);
+        assert_eq!(error.exit_code(), 3);
+        // The change is one for the next apply, which stops before it starts.
+        let (kind, _) = runner.apply(&state, false, false).unwrap_err();
+        assert_eq!(kind, ApplyFailureKind::Conflict);
     }
 
     #[test]

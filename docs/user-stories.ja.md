@@ -180,7 +180,7 @@ NFSホームを使う開発者として、高I/Oデータをhost-localへ隔離�
 
 1. **Given** `pixi.toml`または`pyproject.toml`がある
    **When** `pixi-eden generate direnv`を実行する
-   **Then** native `layout pixi`と`watch_file`を含む`.envrc`を生成し、`pixi.lock`欠落時は`pixi lock`と手動`direnv allow`手順をstderrへ案内する。未管理既存`.envrc`は変更せず拒否し、`--force`は終了コード2とする。
+   **Then** native `layout pixi`と`watch_file`を含む`.envrc`を生成し、`pixi.lock`欠落時は`pixi lock`と手動`direnv allow`手順をstderrへ案内する。`.envrc`の前提を満たさない場合、`direnv exec`はcommandを実行せず失敗する。未管理既存`.envrc`は変更せず拒否し、`--force`は終了コード2とする。
 2. **Given** `generate dockerfile`または`generate devcontainer`を実行する
    **When** 既存ファイルが変更されている
    **Then** `--force`なしではエラー停止し、`--force`で一世代`.bak`を作成し、既存`.bak`がある場合は上書きせず停止する。複数ファイル生成の途中失敗時は全ファイルをrollbackする。

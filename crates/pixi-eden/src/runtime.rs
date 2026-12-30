@@ -14,18 +14,21 @@ use eden_core::safe_fs::{
 };
 use eden_core::state::{HomeMode, State, sha256_bytes};
 use eden_core::{AppError, AppResult, ErrorKind, finish_with};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
+use rustix::io::{Errno, ioctl_fionread};
+use rustix::pipe::{PipeFlags, pipe_with};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{IsTerminal, Write};
-use std::os::fd::{AsFd, AsRawFd};
+use std::io::{IsTerminal, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HOOK_LEASE_VARIABLE: &str = "PIXI_EDEN_HOOK_LEASE_ID";
@@ -186,13 +189,8 @@ fn prepare_nfs_home(state: &State) -> AppResult {
         "eden-home-apply-{}-{stamp}.json",
         std::process::id()
     ));
-    // The standard output of `run` belongs to its command, so eden-home writes to standard error.
-    // It does so directly: reading a pipe would also wait for whatever a script left running.
-    let report = std::io::stderr()
-        .as_fd()
-        .try_clone_to_owned()
-        .map_or_else(|_| Stdio::null(), Stdio::from);
-    let status = Command::new(&eden_home)
+    let mut apply = Command::new(&eden_home);
+    apply
         .arg("apply")
         .arg("--local-home")
         .arg(&state.local_home)
@@ -204,15 +202,14 @@ fn prepare_nfs_home(state: &State) -> AppResult {
             STATE_FILE_VARIABLE,
             Installation::new(&state.state_dir).state_file(),
         )
-        .stdin(Stdio::null())
-        .stdout(report)
-        .status()
-        .map_err(|error| {
-            AppError::new(
-                ErrorKind::External,
-                format!("could not execute {}: {error}", eden_home.display()),
-            )
-        })?;
+        .stdin(Stdio::null());
+    // The standard output of `run` belongs to its command, so everything goes to standard error.
+    let status = run_piped(apply, std::io::stderr()).map_err(|error| {
+        AppError::new(
+            ErrorKind::External,
+            format!("could not execute {}: {error}", eden_home.display()),
+        )
+    })?;
     let Some(result) = take_apply_result(&result_file)? else {
         return Err(if status.success() {
             AppError::new(
@@ -239,6 +236,48 @@ fn prepare_nfs_home(state: &State) -> AppResult {
             ),
         )),
         _ => Err(AppError::external("eden-home apply", status)),
+    }
+}
+
+/// Run a command to its end and forward its output, both streams in order.
+///
+/// chezmoi queries a terminal that it writes to, and discards what the user typed meanwhile, so
+/// the command gets a pipe. Processes that it leaves running do not delay the return. Their
+/// output is forwarded in the background for as long as this process runs.
+fn run_piped(
+    mut command: Command,
+    mut output: impl Write + Send + 'static,
+) -> std::io::Result<ExitStatus> {
+    const POLL_INTERVAL: Timespec = Timespec {
+        tv_sec: 0,
+        tv_nsec: 50_000_000,
+    };
+    let (reader, writer) = pipe_with(PipeFlags::CLOEXEC)?;
+    let mut reader = File::from(reader);
+    command.stdout(writer.try_clone()?).stderr(writer);
+    let mut child = command.spawn()?;
+    // The command holds the write ends, and the pipe ends only when all of them are closed.
+    drop(command);
+    let mut buffer = [0; 8192];
+    loop {
+        let exited = child.try_wait()?;
+        if let Some(status) = exited {
+            // What the child wrote is in the pipe by now.
+            let written = ioctl_fionread(&reader)?;
+            let _ = std::io::copy(&mut (&reader).take(written), &mut output);
+            std::thread::spawn(move || std::io::copy(&mut reader, &mut output));
+            return Ok(status);
+        }
+        let mut readable = [PollFd::new(&reader, PollFlags::IN)];
+        match poll(&mut readable, Some(&POLL_INTERVAL)) {
+            Ok(0) | Err(Errno::INTR) => continue,
+            result => result?,
+        };
+        match reader.read(&mut buffer)? {
+            0 => return child.wait(),
+            // An unwritable standard error must not stop the command.
+            length => drop(output.write_all(&buffer[..length])),
+        }
     }
 }
 

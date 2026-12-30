@@ -396,18 +396,18 @@ fn write_files(
 }
 
 fn direnv_activation(project: &Project, state: &State) -> String {
-    // A failing .envrc keeps what it has exported, so every check comes before the exports. The
-    // watches come first so that direnv reloads after the cause of a failure is fixed.
+    // direnv ignores what a .envrc returns, and `direnv exec` would run its command without the
+    // project environment, so a failed check exits. Every check comes before the exports.
     format!(
         "watch_file {manifest}\n\
 watch_file {lock}\n\
 if ! declare -F layout_pixi >/dev/null; then\n\
   log_error 'this direnv has no `layout pixi`; use direnv {DIRENV_VERSION} of the PixiEden runtime (`pixi-eden hook` or `pixi-eden shell`)'\n\
-  return 1\n\
+  exit 1\n\
 fi\n\
 if [ ! -f {lock} ]; then\n\
   log_error 'pixi.lock is missing; run `pixi lock`, then `direnv allow`'\n\
-  return 1\n\
+  exit 1\n\
 fi\n\
 {exports}\
 layout pixi\n",
@@ -503,9 +503,9 @@ fn managed_block() -> String {
         "{BLOCK_BEGIN}\n\
 if ! command -v pixi-eden >/dev/null 2>&1; then\n\
   log_error 'pixi-eden is required for this .envrc'\n\
-  return 1\n\
+  exit 1\n\
 fi\n\
-activation=\"$(pixi-eden generate direnv --print-envrc)\" || return 1\n\
+activation=\"$(pixi-eden generate direnv --print-envrc)\" || exit 1\n\
 eval \"$activation\"\n\
 {BLOCK_END}"
     )
@@ -666,7 +666,7 @@ mod tests {
             activation_exports(&fixture.state),
             format!("watch_file '{}'", project.manifest.display()),
             format!("watch_file '{}'", project.lock.display()),
-            "return 1".to_owned(),
+            "exit 1".to_owned(),
             "layout pixi".to_owned(),
         ] {
             assert!(activation.contains(&expected));
@@ -688,9 +688,10 @@ mod tests {
 log_error() { echo \"$*\" >&2; }\n\
 layout() { \"layout_$1\"; }\n";
         let evaluate = |layout: &str| {
+            // Like direnv, this dumps the environment in a trap and ignores what sourcing returns.
             let script = format!(
-                "{stubs}{layout}\n. \"$1\"\necho \"status $?\"\n\
-echo \"home $HOME\"\necho \"runtime ${{PIXI_EDEN_ACTIVE_RUNTIME-unset}}\"\n"
+                "{stubs}{layout}\nreport() {{ echo \"status $?\"; echo \"home $HOME\"; \
+echo \"runtime ${{PIXI_EDEN_ACTIVE_RUNTIME-unset}}\"; }}\ntrap report EXIT\n. \"$1\"\ntrue\n"
             );
             let output = Command::new("bash")
                 .args(["-c", &script, "bash"])
@@ -699,7 +700,6 @@ echo \"home $HOME\"\necho \"runtime ${{PIXI_EDEN_ACTIVE_RUNTIME-unset}}\"\n"
                 .env_remove("PIXI_EDEN_ACTIVE_RUNTIME")
                 .output()
                 .unwrap();
-            assert!(output.status.success());
             (
                 String::from_utf8(output.stdout).unwrap(),
                 String::from_utf8(output.stderr).unwrap(),

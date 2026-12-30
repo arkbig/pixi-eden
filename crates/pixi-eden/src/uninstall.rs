@@ -8,7 +8,7 @@ use eden_core::prompt::confirm;
 use eden_core::safe_fs::{
     FilesystemKind, filesystem_kind, path_is_occupied, read_owned_file, try_path_is_occupied,
 };
-use eden_core::state::{HomeMode, State, sha256_file, sha256_is_well_formed};
+use eden_core::state::{HomeMode, State, sha256_bytes, sha256_file, sha256_is_well_formed};
 use eden_core::{AppError, AppResult, ErrorKind, finish_with};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -44,8 +44,8 @@ pub fn uninstall(args: &UninstallArgs) -> AppResult<String> {
             ),
         ));
     }
-    let running_sha256 = sha256_file(Path::new("/proc/self/exe")).ok();
-    uninstall_from(&installation, args, running_sha256.as_deref())
+    let running_sha256 = sha256_bytes(&paths::running_program()?);
+    uninstall_from(&installation, args, Some(&running_sha256))
 }
 
 fn uninstall_from(
@@ -323,7 +323,6 @@ mod tests {
     use super::*;
     use crate::fixture::Fixture;
     use eden_core::lease::LeaseKind;
-    use eden_core::state::sha256_bytes;
 
     const YES: UninstallArgs = UninstallArgs {
         yes: true,

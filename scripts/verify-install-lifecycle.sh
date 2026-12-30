@@ -144,4 +144,12 @@ lifecycle_install_binaries "$DIST"
 lifecycle_run pixi-eden install >/dev/null
 lifecycle_expect 'state: healthy' pixi-eden status
 lifecycle_pass 'the runtime can be installed again'
+
+lifecycle_install_binaries "$WORK_ROOT/update"
+lifecycle_run pixi-eden uninstall --yes >/dev/null ||
+    lifecycle_fail 'uninstall failed after an update that merge had not completed'
+remaining=$(cd "$ACCOUNT_HOME" && find . ! -type d | sort)
+[ "$remaining" = $'./.bashrc\n./.local/bin/eden-home' ] ||
+    lifecycle_fail "uninstall after an update left unexpected files: $remaining"
+lifecycle_pass 'uninstall works between an update and merge'
 printf '[lifecycle] ALL INSTALL LIFECYCLE CHECKS PASSED\n'

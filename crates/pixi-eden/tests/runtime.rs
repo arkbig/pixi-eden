@@ -496,6 +496,21 @@ fn a_changed_payload_is_not_executed_by_the_launcher() {
 }
 
 #[test]
+fn uninstall_accepts_the_running_launcher_that_an_update_replaced() {
+    let installed = Installed::new();
+    let launcher = &installed.state.launcher.path;
+    let updated = [fs::read(launcher).unwrap().as_slice(), b"updated"].concat();
+    fs::remove_file(launcher).unwrap();
+    write_executable(launcher, updated);
+
+    let output = installed.command(&["uninstall", "--yes"]).output().unwrap();
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!launcher.exists());
+    assert!(!installed.state.state_dir.exists());
+}
+
+#[test]
 fn uninstall_without_yes_and_without_a_terminal_changes_nothing() {
     let installed = Installed::new();
     let before = installed.snapshot();
@@ -689,13 +704,14 @@ fn a_run_does_not_wait_for_what_the_apply_left_running() {
     let installed = Installed::nfs();
     let pid_file = installed.context.root().join("background");
     installed.fake_eden_home(&format!(
-        "sleep 60 &\necho $! >'{}'\necho from-apply\necho \"state=$PIXI_EDEN_STATE_FILE\"\ncat",
+        "sleep 60 &\necho $! >'{}'\necho from-apply\n\
+[ ! -p /dev/stdout ] || [ ! -p /dev/stderr ] || echo piped >&2\necho \"state=$PIXI_EDEN_STATE_FILE\"\ncat",
         pid_file.display()
     ));
     let log = installed.context.root().join("log");
     let started = Instant::now();
 
-    // A pipe for standard error would stay open as long as the background process.
+    // The background process must not hold the output that the test reads to its end.
     let mut child = installed
         .command(&["run", "cat"])
         .env("PIXI_EDEN_MACHINE_ID", "test-machine")
@@ -715,7 +731,8 @@ fn a_run_does_not_wait_for_what_the_apply_left_running() {
     assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
     // Standard input and output belong to the command.
     assert_eq!(text(&output.stdout), "input\n");
-    assert!(log.contains("from-apply\n"), "{log}");
+    // chezmoi would query a terminal, and discard what the user typed meanwhile.
+    assert!(log.contains("from-apply\npiped\n"), "{log}");
     let state_file = installed.state.state_dir.join("state.json");
     assert!(
         log.contains(&format!("state={}\n", state_file.display())),

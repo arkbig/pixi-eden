@@ -83,12 +83,7 @@ pub fn install(args: &InstallArgs) -> AppResult<String> {
     }
     paths::refuse_active_runtime("install")?;
     let request = Request::from_environment(args)?;
-    let binary = fs::read("/proc/self/exe").map_err(|error| {
-        AppError::new(
-            ErrorKind::System,
-            format!("could not read the running pixi-eden: {error}"),
-        )
-    })?;
+    let binary = paths::running_program()?;
     let payload = Payload {
         version: env!("CARGO_PKG_VERSION"),
         binary: &binary,
